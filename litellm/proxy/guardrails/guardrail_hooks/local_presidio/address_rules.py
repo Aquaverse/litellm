@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from types import MappingProxyType
+from typing import Final
+
+from .lexicons import BASE_ZH_ADDRESS_EXCLUDED_WORDS
+from .models import DetectedEntity, PatternSpec
+
+USA_CODE: Final = "US"
+SG_CODE: Final = "SG"
+
+FAKE_ADDRESS_TEMPLATES: Final[Mapping[str, tuple[str, int]]] = MappingProxyType(
+    {
+        USA_CODE: ("{n} Oakwood Avenue", 742),
+        SG_CODE: ("Mandalay Road {n}, #01-01", 35),
+        "JP": ("{n}-1-2 Aobadai", 3),
+        "CN": ("光华路{n}号", 101),
+        "GB": ("{n} Maple Road", 12),
+        "CA": ("{n} Birch Street", 100),
+        "AU": ("{n} Cedar Avenue", 50),
+        "DE": ("Lindenstraße {n}", 10),
+        "FR": ("{n} Rue des Lilas", 8),
+        "IN": ("{n} Nehru Street", 20),
+    }
+)
+
+ADDRESS_COUNTRY_HINTS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    (SG_CODE, ("singapore", "新加坡")),
+    ("JP", ("japan", "日本", "tokyo", "东京", "osaka", "大阪")),
+    ("GB", ("united kingdom", "英国", "london", "伦敦", " england", " wales")),
+    ("CA", ("canada", "加拿大", "toronto", "多伦多", "vancouver", "温哥华")),
+    ("AU", ("australia", "澳大利亚", "澳洲", "sydney", "悉尼", "melbourne", "墨尔本")),
+    ("DE", ("germany", "德国", "berlin", "柏林", "munich", "慕尼黑")),
+    ("FR", ("france", "法国", "paris", "巴黎")),
+    ("IN", ("india", "印度", "new delhi", "新德里", "mumbai", "孟买")),
+    ("CN", ("中国", "北京市", "上海市", "广东省", "浙江省", "江苏省")),
+)
+
+CN_CITY_ALIASES: Final[tuple[str, ...]] = (
+    "北京",
+    "上海",
+    "天津",
+    "重庆",
+    "武汉",
+    "广州",
+    "深圳",
+    "南京",
+    "杭州",
+    "成都",
+    "西安",
+    "苏州",
+    "青岛",
+    "长沙",
+    "郑州",
+    "厦门",
+    "宁波",
+    "合肥",
+)
+CN_DISTRICT_ALIASES: Final[tuple[str, ...]] = (
+    "武昌",
+    "汉口",
+    "汉阳",
+    "硚口",
+    "洪山",
+    "江岸",
+    "江汉",
+    "青山",
+    "浦东",
+    "海淀",
+    "朝阳",
+    "东城",
+    "西城",
+    "天河",
+    "南山",
+    "福田",
+)
+_ALL_CN_ALIASES: Final[tuple[str, ...]] = CN_CITY_ALIASES + CN_DISTRICT_ALIASES
+
+_ZH: Final = r"[一-龥]"
+_ZH_ADMIN: Final = rf"(?:{_ZH}{{1,6}}(?:自治区|特别行政区|省|市|(?<!社)区|县|旗|街道|镇|乡))"
+_ZH_ROAD: Final = rf"(?:{_ZH}{{1,8}}(?:大道|街道|路|街|巷|弄|胡同))"
+_ZH_NUMBER: Final = r"(?:\s?\d{1,5}(?:[-－]\d{1,5})?\s?号(?:院|楼)?)"
+_ZH_PLACE: Final = rf"(?:{_ZH}{{2,10}}(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场|苑|村|城))"
+_ZH_BUILDING: Final = (
+    r"(?:\s?\d{1,3}\s?(?:栋|幢|座|号楼|楼)(?:\s?\d{1,2}\s?单元)?(?:\s?\d{1,2}\s?层)?"
+    r"(?:\s?\d{1,5}\s?(?:室|号房))?|\s?\d{1,2}\s?单元(?:\s?\d{1,5}\s?(?:室|号房))?)"
+)
+
+_EN_STREET_WORD: Final = r"(?:Street|Avenue|Road|Boulevard|Lane|Drive|Court|Way|Place|Terrace|Highway|Parkway)"
+_EN_STREET_ABBR: Final = r"(?:St|Ave|Rd|Blvd|Ln|Dr|Ct|Pl|Hwy|Pkwy)"
+_EN_STREET_SUFFIX: Final = rf"(?:{_EN_STREET_WORD}|{_EN_STREET_ABBR}(?=[ \t]*[,.]|[ \t]*$))"
+_EN_ADDRESS_LEAD: Final = (
+    r"(?:(?:\d{1,3}(?:st|nd|rd|th)?\s+)?(?:Floor|Fl|Suite|Ste|Apt)\.?,?\s+"
+    r"(?:[A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+)*\s*,\s*)?)?"
+)
+_EN_ADDRESS_STREET: Final = rf"(?:Blk\.?\s+)?\d{{1,6}}[A-Z]?\s+(?:[A-Z][a-z]+\.?\s+){{1,3}}{_EN_STREET_SUFFIX}\b\.?"
+_EN_ADDRESS_UNIT: Final = r"(?:,?\s+(?:Apt|Apartment|Suite|Ste|Unit|Floor|Fl|#)\.?\s*#?\w+(?:-\w+)?)?"
+_EN_ADDRESS_CITY: Final = r"(?:,\s*[A-Z][a-z]+(?:\s[A-Z][a-z]+)*){0,2}"
+_EN_ADDRESS_POSTAL: Final = (
+    r"(?:,?\s*(?:[A-Z]{2}\s+)?\d{4,6}(?:-\d{2,4})?"
+    r"|,?\s+[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})?"
+)
+
+_DE_ADDRESS_TOKEN: Final = r"[A-ZÄÖÜ][A-Za-zäöüßÄÖÜ'.-]*"
+DE_STREET_SUFFIX: Final = r"(?i:Straße|Strasse|Str\.?|Weg|Platz|Allee|Gasse|Damm|Ring|Park|Ufer|Promenade)"
+_DE_STREET_NAME: Final = rf"(?:{_DE_ADDRESS_TOKEN}[ \t]+){{0,2}}(?:{_DE_ADDRESS_TOKEN})?{DE_STREET_SUFFIX}"
+_DE_PLZ: Final = r"(?<!\d)[1-9]\d{4}(?!\d)"
+_DE_CITY_WORD: Final = r"[A-ZÄÖÜ][a-zäöüß]{2,}(?:-[A-ZÄÖÜ][a-zäöüß]{1,})?(?![a-zäöüß/-])"
+_DE_CITY_PART: Final = rf"(?:(?:am|an|im|bei|von)[ \t]+)?{_DE_CITY_WORD}"
+_DE_CITY_TAIL: Final = rf"{_DE_CITY_PART}(?:[ \t]+{_DE_CITY_PART}){{0,2}}"
+DE_POSTAL_CITY: Final = rf"{_DE_PLZ}[ \t]+{_DE_CITY_TAIL}"
+_DE_GLUED_HOUSE_PLZ_CITY: Final = rf"\d{{1,4}}(?=\d{{5}}[ \t]+{_DE_CITY_PART})\d{{5}}[ \t]+{_DE_CITY_TAIL}"
+_DE_ADDRESS: Final = (
+    rf"{_DE_STREET_NAME}[ \t]*(?:{_DE_GLUED_HOUSE_PLZ_CITY}|\d{{1,4}}[a-zA-Z]?(?:[ \t]+{DE_POSTAL_CITY})?)"
+)
+
+DE_ADDRESS_TRAILING_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "Krankenkasse",
+        "Steuerklasse",
+        "Kinder",
+        "Kirche",
+        "Beginn",
+        "Eintritt",
+        "Angaben",
+        "Beschäftigung",
+        "Anschrift",
+        "Personal",
+        "Mitarbeiter",
+        "Arbeitnehmer",
+        "Arbeitgeber",
+        "Geburtsdatum",
+        "Versicherungsnummer",
+        "Steuer",
+        "Freibetrag",
+        "Bank",
+        "Konto",
+        "Informationen",
+        "Gehalt",
+        "Summe",
+        "Netto",
+        "Brutto",
+        "Urlaub",
+        "Resturlaub",
+        "Steuertage",
+        "Lohnsteuer",
+        "Kirchensteuer",
+    }
+)
+
+ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
+    PatternSpec(
+        name="zh_address_with_road",
+        regex=rf"(?:{_ZH_ADMIN}){{0,4}}{_ZH_ROAD}(?:{_ZH_NUMBER})?(?:{_ZH_PLACE})?(?:{_ZH_BUILDING})?",
+        score=0.85,
+    ),
+    PatternSpec(
+        name="zh_address_with_place",
+        regex=rf"(?:{_ZH_ADMIN}){{0,4}}{_ZH_PLACE}(?:{_ZH_BUILDING})?",
+        score=0.8,
+    ),
+    PatternSpec(
+        name="en_street_address",
+        regex=_EN_ADDRESS_LEAD + _EN_ADDRESS_STREET + _EN_ADDRESS_UNIT + _EN_ADDRESS_CITY + _EN_ADDRESS_POSTAL,
+        score=0.85,
+    ),
+    PatternSpec(name="en_po_box", regex=r"\b(?:P\.?\s?O\.?\s+Box)\s+\d{1,6}\b", score=0.85),
+    PatternSpec(name="de_street_address", regex=_DE_ADDRESS, score=0.85),
+    PatternSpec(name="de_postal_city", regex=DE_POSTAL_CITY, score=0.8),
+)
+
+_ZH_ADDRESS_LEADING_NOISE: Final = "在于到去从往住的是与及或位我你他她它这那哪条讨论研究分析"
+_ZH_ADDRESS_HARD_SIGNAL: Final = re.compile(
+    r"\d|号院|号楼|单元|室|小区|大厦|大楼|广场|花园|公寓|家园|园区|商场|苑|村|城"
+)
+DOCUMENT_X_PLACEHOLDER_RE: Final = re.compile(r"(?i)(?<![A-Za-z])X+(?![A-Za-z])")
+ADDRESS_PLACEHOLDER_MARKER_RE: Final = re.compile(
+    r"(?i)(?:\b(?:sample|example|beispiel|exemple)\b|示例|某(?:路|街|区|号))"
+)
+_CN_ADMIN_TOKEN_RE: Final = re.compile(r"[\u4e00-\u9fff]{1,8}?(?:特别行政区|自治区|自治州|省|市|区|县)")
+_DE_SPAN_HINT_RE: Final = re.compile(
+    r"(?i:straße|strasse|\bstr\.|\bweg\b|\bplatz\b|\bgasse\b|\ballee\b)|(?<!\d)\d{5}(?!\d)"
+)
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def is_non_address_word(
+    text: str,
+    start: int,
+    end: int,
+    extra_excluded: AbstractSet[str] = frozenset(),
+) -> bool:
+    span: Final = text[start:end]
+    if _ZH_ADDRESS_HARD_SIGNAL.search(span):
+        return False
+    excluded: Final = BASE_ZH_ADDRESS_EXCLUDED_WORDS | extra_excluded
+    if any(span.endswith(word) for word in excluded):
+        return True
+    return end < len(text) and any(text[start : end + 1].endswith(word) for word in excluded)
+
+
+def _trim_de_trailing_labels(text: str, start: int, end: int) -> int:
+    current_end = end  # rebind-ok: loop shrinks span end past trailing payroll labels
+    while True:
+        tail = re.search(r"[ \t]+([A-ZÄÖÜ][a-zäöüß]{2,})$", text[start:current_end])
+        if not tail or tail.group(1) not in DE_ADDRESS_TRAILING_LABELS:
+            return current_end
+        current_end = start + tail.start()
+
+
+def trim_address_span(
+    text: str,
+    start: int,
+    end: int,
+    extra_excluded: AbstractSet[str] = frozenset(),
+) -> tuple[int, int]:
+    head: Final = text[start : min(end, start + 8)]
+    cut: Final = max((head.rfind(ch) for ch in _ZH_ADDRESS_LEADING_NOISE), default=-1)
+    after_noise: Final = start + cut + 1 if cut >= 0 and _has_cjk(head) else start
+
+    chinese_span: Final = text[after_noise:end]
+    alias_positions: Final = tuple(pos for alias in _ALL_CN_ALIASES if (pos := chinese_span.find(alias)) >= 0)
+    first_alias: Final = min(alias_positions) if alias_positions else -1
+    has_outer_admin: Final = first_alias > 0 and chinese_span[:first_alias].endswith(
+        ("省", "自治区", "特别行政区", "自治州", "市", "中国")
+    )
+    cur_start: Final = (
+        after_noise + first_alias if _has_cjk(chinese_span) and first_alias > 0 and not has_outer_admin else after_noise
+    )
+
+    cur_end = end  # rebind-ok: trims trailing sentence periods
+    while cur_end > cur_start and text[cur_end - 1] == ".":
+        cur_end -= 1
+
+    mid_span: Final = text[cur_start:cur_end]
+    trimmed_end: Final = (
+        _trim_de_trailing_labels(text, cur_start, cur_end)
+        if not _has_cjk(mid_span) and _DE_SPAN_HINT_RE.search(mid_span)
+        else cur_end
+    )
+
+    final_span: Final = text[cur_start:trimmed_end]
+    if _has_cjk(final_span) and len(final_span.strip()) < 3:
+        return cur_start, cur_start
+    if is_non_address_word(text, cur_start, trimmed_end, extra_excluded):
+        return cur_start, cur_start
+    return cur_start, trimmed_end
+
+
+def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
+    flags: Final = re.DOTALL | re.MULTILINE
+    for pattern in ADDRESS_PATTERNS:
+        for match in re.finditer(pattern.regex, text, flags):
+            if match.end() > match.start():
+                yield DetectedEntity(match.start(), match.end(), "STREET_ADDRESS", pattern.score)
+
+
+def find_addresses(text: str, *, enabled: bool = True) -> tuple[DetectedEntity, ...]:
+    if not enabled:
+        return ()
+    return tuple(_iter_address_matches(text))
+
+
+def detect_address_country(address: str) -> str:
+    lowered: Final = address.lower()
+    for code, hints in ADDRESS_COUNTRY_HINTS:
+        if any(hint in lowered for hint in hints):
+            return code
+    if re.search(r"(?:straße|strasse|weg|platz|allee|gasse|damm)\b|str\.", lowered) or re.search(
+        r"(?<!\d)\d{5}(?!\d)[ \t]+[A-ZÄÖÜ]", address
+    ):
+        return "DE"
+    if re.search(r"[\u4e00-\u9fff]", address):
+        return "CN"
+    return USA_CODE
+
+
+def address_kind(address: str) -> str:
+    has_street: Final = bool(
+        re.search(
+            r"(?:straße|strasse|weg|platz|allee|gasse|damm|ring|park|ufer|promenade)\b|"
+            r"(?:str|st|rd|ave|ln|blvd)\.|[路街道巷]\d*号?",
+            address,
+            flags=re.IGNORECASE,
+        )
+    )
+    has_locality: Final = bool(
+        re.search(r"(?<!\d)\d{4,6}(?!\d)[ \t,]+[A-ZÄÖÜ]", address)
+        or re.search(r"[\u4e00-\u9fff]{2,8}(?:省|市|自治区|特别行政区)", address)
+    )
+    has_building: Final = bool(
+        re.search(
+            r"(?:小区|花园|公寓|家园|园区|大厦|广场|苑|村|城|\d+(?:栋|幢|座|号楼|单元|层|室|号房|号院))",
+            address,
+        )
+    )
+    if has_street and not has_locality:
+        return "street_fragment"
+    if has_locality and not has_street and not has_building:
+        return "locality_fragment"
+    return "full"
+
+
+def de_locality_name(address: str) -> str:
+    match: Final = re.search(DE_POSTAL_CITY, address)
+    raw: Final = (match.group(0) if match else address).strip().strip(",")
+    without_plz: Final = re.sub(r"^[1-9]\d{4}[ \t,]+", "", raw)
+    return re.sub(r"[ \t]+", " ", without_plz).strip().casefold()
+
+
+def valid_de_street_fragment(value: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"[A-ZÄÖÜ][A-Za-zÄÖÜäöüß'.-]*(?:[ \t]+[A-ZÄÖÜ]?[A-Za-zÄÖÜäöüß'.-]+){0,3}[ \t]+\d{1,4}[A-Za-z]?",
+            value.strip(),
+        )
+    )
+
+
+def _iter_cn_admin_tokens(value: str) -> Iterator[str]:
+    cursor = 0  # rebind-ok: sequential regex scan cursor
+    while match := _CN_ADMIN_TOKEN_RE.match(value, cursor):
+        yield match.group(0)
+        cursor = match.end()
+
+
+def cn_explicit_admin_parts(address: str) -> tuple[str, ...]:
+    value: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", address)
+    parts: Final = tuple(_iter_cn_admin_tokens(value))
+    if parts:
+        return parts
+    found: Final = tuple((pos, alias) for alias in _ALL_CN_ALIASES if (pos := value.find(alias)) >= 0)
+    if found:
+        _, earliest_alias = min(found, key=lambda item: item[0])
+        return (earliest_alias,)
+    return ()
+
+
+def cn_explicit_admin_prefix(address: str) -> str:
+    return "".join(cn_explicit_admin_parts(address))
+
+
+def explicit_address_locality(country: str, original: str) -> str:
+    cleaned: Final = original.strip().strip(",，")
+    if not cleaned:
+        return ""
+    if country == "CN":
+        admin: Final = cn_explicit_admin_prefix(cleaned)
+        postal: Final = re.search(r"(?<!\d)[1-9]\d{5}(?!\d)", cleaned)
+        return admin + (f" {postal.group(0)}" if postal else "")
+    if country == "DE":
+        de_match: Final = re.search(DE_POSTAL_CITY, cleaned)
+        return de_match.group(0).strip(" ,") if de_match else ""
+    if country == SG_CODE:
+        sg_postal: Final = re.search(r"(?<!\d)\d{6}(?!\d)", cleaned)
+        if re.search(r"(?i)\bSingapore\b", cleaned):
+            return "Singapore" + (f" {sg_postal.group(0)}" if sg_postal else "")
+        return sg_postal.group(0) if sg_postal else ""
+    if country in {USA_CODE, "CA", "AU"}:
+        us_match: Final = re.search(
+            r",\s*([^,]{2,40}),\s*([A-Z]{2,3})(?:\s+([A-Z0-9][A-Z0-9 -]{2,9}))?\s*$",
+            cleaned,
+        )
+        if us_match:
+            state_postal: Final = " ".join(filter(None, (us_match.group(2), us_match.group(3))))
+            return ", ".join(filter(None, (us_match.group(1).strip(), state_postal)))
+    return ""
+
+
+def is_locality_only_address(country: str, original: str) -> bool:
+    cleaned: Final = original.strip().strip(",，")
+    if country == "CN":
+        without_country: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", cleaned)
+        without_postal: Final = re.sub(r"(?<!\d)[1-9]\d{5}(?!\d)", "", without_country)
+        cursor = 0  # rebind-ok: sequential regex scan cursor
+        found = False  # rebind-ok: tracks whether at least one admin token matched
+        while match := _CN_ADMIN_TOKEN_RE.match(without_postal, cursor):
+            found = True
+            cursor = match.end()
+        return found and not without_postal[cursor:].strip(" \t,，。")
+    if country == "DE":
+        return bool(re.fullmatch(rf"\s*(?:{DE_POSTAL_CITY})\s*", cleaned))
+    return False
+
+
+def _safe_address_locality(locality: str, n: int) -> str:
+    return re.sub(r"(?i)\b[A-Z0-9-]*X+[A-Z0-9-]*\b", f"postal-code reference {n + 1:06d}", locality)
+
+
+def address_comparison_key(value: str) -> str:
+    return "".join(char.casefold() for char in value if char.isalnum())
+
+
+def address_sensitive_detail(country: str, value: str) -> str:
+    whole: Final = address_comparison_key(value)
+    locality: Final = address_comparison_key(explicit_address_locality(country, value))
+    without_loc: Final = whole[: -len(locality)] if locality and whole.endswith(locality) else whole
+    if country != "CN":
+        return without_loc
+    admin: Final = address_comparison_key(cn_explicit_admin_prefix(value))
+    without_admin: Final = without_loc[len(admin) :] if admin and without_loc.startswith(admin) else without_loc
+    return re.sub(r"[1-9]\d{5}", "", without_admin)
+
+
+def address_named_detail(country: str, value: str) -> str:
+    return "".join(char for char in address_sensitive_detail(country, value) if not char.isdigit())
+
+
+def same_explicit_address_locality(country: str, original: str, value: str) -> bool:
+    if country == "CN":
+        if cn_explicit_admin_parts(original) != cn_explicit_admin_parts(value):
+            return False
+        orig_postal: Final = re.findall(r"(?<!\d)[1-9]\d{5}(?!\d)", original)
+        repl_postal: Final = re.findall(r"(?<!\d)[1-9]\d{5}(?!\d)", value)
+        return orig_postal == repl_postal
+    return address_comparison_key(explicit_address_locality(country, original)) == address_comparison_key(
+        explicit_address_locality(country, value)
+    )
+
+
+def fake_address(country: str, n: int, original: str = "") -> str:
+    template, base_no = FAKE_ADDRESS_TEMPLATES.get(country, FAKE_ADDRESS_TEMPLATES[USA_CODE])
+    street: Final = template.format(n=base_no + n)
+    locality: Final = _safe_address_locality(explicit_address_locality(country, original), n)
+    if not locality:
+        return street
+    if country == "CN":
+        admin, _, postal = locality.partition(" ")
+        return f"{admin}{street}" + (f" {postal}" if postal else "")
+    return f"{street}, {locality}"
