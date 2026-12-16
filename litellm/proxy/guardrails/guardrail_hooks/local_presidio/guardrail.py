@@ -1,0 +1,1363 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import re
+import time
+from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, replace
+from enum import Enum
+from itertools import chain
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
+
+from fastapi import HTTPException
+
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.caching import DualCache
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.guardrails import GuardrailEventHooks, Mode
+from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
+    LocalPresidioGuardrailConfigModel,
+)
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
+
+from .config import LocalPresidioConfig
+from .dual_check import (
+    DualCheckEngine,
+    enforce_local_only_boundaries,
+    verify_internal_context_or_raise,
+)
+from .errors import (
+    AuditWriteFailure,
+    PolicyRelaxationFailure,
+    RecipientPolicyViolationError,
+    RecipientPolicyViolationFailure,
+    raise_guardrail_blocked,
+)
+from .image_redactor import (
+    OcrManager,
+    add_ocr_table_person_spans,
+    apply_image_redactions,
+    enforce_non_text_policy,
+    raise_blocked,
+)
+from .lexicons import (
+    BASE_EXCLUDED_WORDS,
+    HIGH_RISK_ENTITY_TYPES,
+    IRREVERSIBLE_ENTITY_TYPES,
+    load_public_persons,
+)
+from .model_replacer import OpenAICompatibleReplacementProvider, generate_model_replacements
+from .models import (
+    AnalyzerProtocol,
+    AuditSinkProtocol,
+    DecisionState,
+    GenderDetectorProtocol,
+    GuardrailAuditRecord,
+    ImageJob,
+    ModelReplacementProviderProtocol,
+    OcrBackendProtocol,
+    OcrLine,
+    PdfRendererProtocol,
+    PrivacyPolicyReceipt,
+    ReplacementEdit,
+    RestoreMap,
+    SemanticClassifierProtocol,
+    SpanTuple,
+    TextSegment,
+)
+from .notices import (
+    OPENCLAW_IMAGE_RESULT_PREFIX,
+    apply_mandatory_request_protection,
+    build_replacement_notice,
+    clean_request_history,
+    direct_user_notice_ranges,
+    is_synthetic_user_message,
+    latest_direct_user_index,
+    message_text_values,
+    notice_turn_key,
+    notice_value_fingerprint,
+    pick_notice_lang,
+    range_is_within_any,
+)
+from .pdf_processor import enforce_multimodal_admission, finalize_pdf_jobs, prepare_pdf_jobs
+from .protocol_adapter import (
+    compute_payload_version,
+    extract_protocol_payload,
+    redact_and_verify_l4_secrets,
+    restore_payload_texts,
+    scan_raw_leaves_for_secrets,
+    snapshot_payload_texts,
+)
+from .recipient_policy import (
+    DefaultMetadataAuditSink,
+    DeploymentRecipientProfile,
+    RequestPrivacyConstraints,
+    evaluate_recipient_compliance,
+    extract_privacy_constraints,
+)
+from .recognizers import PiiDetector, catalog_metadata_ranges, overlaps_ranges
+from .restorer import (
+    append_notice_to_response,
+    attach_privacy_receipt,
+    detach_response,
+    restore_response,
+    restore_sensitive_text,
+    restore_stream_chunk_with_state,
+)
+from .state_store import InflightRequestSnapshot, PresidioStateStore
+from .surrogates import ConversationAnonymizer
+from .tiered_policy import (
+    EffectiveRequestPolicy,
+    PolicyAction,
+    apply_segment_with_policy,
+    detect_custom_category_spans,
+    evaluate_policy_intersection,
+    prepare_structured_records_if_aggregated,
+    process_structured_records_in_payload,
+    resolve_effective_action,
+)
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.utils import CallTypes
+
+
+class _UnsetModelProvider(Enum):
+    UNSET = "UNSET"
+
+
+@dataclass(frozen=True, slots=True)
+class LocalPresidioDependencies:
+    analyzer: AnalyzerProtocol | None = None
+    gender_detector: GenderDetectorProtocol | None = None
+    model_replacement_provider: ModelReplacementProviderProtocol | None | _UnsetModelProvider = (
+        _UnsetModelProvider.UNSET
+    )
+    ocr_backend: OcrBackendProtocol | None = None
+    dual_cache: DualCache | None = None
+    semantic_classifier: SemanticClassifierProtocol | None = None
+    audit_sink: AuditSinkProtocol | None = None
+    pdf_renderer: PdfRendererProtocol | None = None
+
+
+def _ensure_bidirectional_hooks(
+    event_hook: GuardrailEventHooks | Sequence[GuardrailEventHooks | str] | Mode | str | None,
+) -> GuardrailEventHooks | list[GuardrailEventHooks] | Mode:  # mutable-ok: CustomGuardrail expects list
+    if event_hook is None:
+        return [GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call, GuardrailEventHooks.logging_only]
+    if isinstance(event_hook, Mode):
+        return event_hook
+    raw_items: Final = [event_hook] if isinstance(event_hook, (str, GuardrailEventHooks)) else list(event_hook)
+    coerced: Final[list[GuardrailEventHooks]] = [  # mutable-ok: normalizes configured hook list
+        item if isinstance(item, GuardrailEventHooks) else GuardrailEventHooks(item) for item in raw_items
+    ]
+    if GuardrailEventHooks.pre_call in coerced and GuardrailEventHooks.post_call not in coerced:
+        coerced.append(GuardrailEventHooks.post_call)
+    return coerced
+
+
+def _segment_span_values(seg: TextSegment) -> tuple[str, ...]:
+    return tuple(seg.text[start:end] for start, end, _, _ in seg.spans)
+
+
+def _analyzed_span_values(
+    item: tuple[str, str, tuple[tuple[int, int, str, float], ...]],
+) -> tuple[str, ...]:
+    txt, _, spans = item
+    return tuple(txt[s:e] for s, e, _, _ in spans)
+
+
+def _job_edit_count(job: ImageJob) -> int:
+    return sum(len(reps) for _, reps in job.edits)
+
+
+def _filter_spans_for_raw_allowlist(
+    spans: Sequence[SpanTuple],
+    allowed_raw: frozenset[str],
+) -> tuple[SpanTuple, ...]:
+    if not allowed_raw:
+        return tuple(spans)
+    return tuple(sp for sp in spans if sp[2] in IRREVERSIBLE_ENTITY_TYPES or sp[2] not in allowed_raw)
+
+
+def _collect_entity_types(segments: Sequence[TextSegment]) -> frozenset[str]:
+    types: Final[set[str]] = set()  # mutable-ok: gathers unique entity types across segments
+    for seg in segments:
+        for span in seg.spans:
+            types.add(span[2])
+    return frozenset(types)
+
+
+def _merge_spans_preserving_existing(
+    existing: tuple[SpanTuple, ...],
+    extra: tuple[SpanTuple, ...],
+) -> tuple[SpanTuple, ...]:
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    occ: Final[tuple[tuple[int, int], ...]] = tuple((sp[0], sp[1]) for sp in existing)
+    kept: Final = tuple(sp for sp in extra if not overlaps_ranges(sp[0], sp[1], occ))
+    if not kept:
+        return existing
+    return tuple(sorted((*existing, *kept), key=lambda sp: (sp[0], sp[1])))
+
+
+def _pseudonymize_spans_for_segment(
+    seg: TextSegment,
+    policy: EffectiveRequestPolicy | None,
+) -> tuple[SpanTuple, ...]:
+    if policy is None or not policy.enabled:
+        return seg.spans
+    return tuple(
+        sp
+        for sp in seg.spans
+        if resolve_effective_action(
+            policy,
+            category=sp[2],
+            field_path=seg.field_path,
+            text_context=seg.text,
+        )
+        == PolicyAction.PSEUDONYMIZE
+    )
+
+
+def _replace_single_segment(
+    seg: TextSegment,
+    anonymizer: ConversationAnonymizer,
+    policy: EffectiveRequestPolicy | None,
+) -> tuple[str, tuple[str, ...]]:
+    if not seg.analyze:
+        return seg.text, ()
+    if policy is not None and policy.enabled:
+        return apply_segment_with_policy(seg, anonymizer=anonymizer, policy=policy)
+    return anonymizer.replace(seg.text, seg.spans), ()
+
+
+def _store_receipt_in_metadata(
+    data: dict[str, object],  # mutable-ok: sets receipt on request metadata
+    receipt: PrivacyPolicyReceipt,
+) -> None:
+    meta: Final = data.get("metadata")
+    if is_str_keyed_dict(meta):
+        meta["_privacy_receipt"] = receipt.to_dict()
+        return
+    if meta is None:
+        data["metadata"] = {"_privacy_receipt": receipt.to_dict()}  # rebind-ok: initializes metadata dict
+
+
+def _populate_image_job_edits(
+    anonymizer: ConversationAnonymizer,
+    image_jobs: Sequence[ImageJob],
+    image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
+) -> int:
+    for job in image_jobs:
+        job_edits: list[tuple[OcrLine, tuple[ReplacementEdit, ...]]] = []  # mutable-ok: collects per-line edits
+        for img_job, line, seg in image_segments:
+            if img_job is not job:
+                continue
+            reps = anonymizer.find_replacements(seg.text, seg.spans)
+            if reps:
+                job_edits.append((line, reps))
+        job.edits = tuple(job_edits)
+    return sum(_job_edit_count(job) for job in image_jobs)
+
+
+def _collect_high_risk_residuals(new_text: str, anonymizer: ConversationAnonymizer) -> tuple[str, ...]:
+    residual_high_risk: Final[list[str]] = []  # mutable-ok: tracks leaked high-risk entity types
+    meta_ranges: tuple[tuple[int, int], ...] | None = None  # rebind-ok: lazily computed on first candidate match
+    for orig, ent_type in anonymizer.entity_types.items():
+        if ent_type not in HIGH_RISK_ENTITY_TYPES or not orig or orig not in new_text:
+            continue
+        if ent_type in IRREVERSIBLE_ENTITY_TYPES:
+            residual_high_risk.append(ent_type)
+            continue
+        if meta_ranges is None:
+            meta_ranges = catalog_metadata_ranges(new_text)
+        if any(not overlaps_ranges(m.start(), m.end(), meta_ranges) for m in re.finditer(re.escape(orig), new_text)):
+            residual_high_risk.append(ent_type)
+    return tuple(residual_high_risk)
+
+
+def _ensure_no_payload_logging_controls(data: dict[str, object]) -> None:  # mutable-ok: sets turn_off_message_logging
+    existing: Final = data.get("standard_callback_dynamic_params")
+    if is_str_keyed_dict(existing):
+        existing["turn_off_message_logging"] = True
+        return
+    data["standard_callback_dynamic_params"] = {"turn_off_message_logging": True}  # rebind-ok: sets logging flag
+
+
+def _ensure_no_retention_cache_controls(data: dict[str, object]) -> None:  # mutable-ok: sets cache no-store controls
+    existing: Final = data.get("cache")
+    if is_str_keyed_dict(existing):
+        existing["no-cache"] = True
+        existing["no-store"] = True
+        return
+    data["cache"] = {"no-cache": True, "no-store": True}  # rebind-ok: disables response caching
+
+
+def _scrub_business_payload_dict(target: object) -> None:
+    if not is_str_keyed_dict(target):
+        return
+    target.pop("served_output_texts", None)
+    for field_name in ("messages", "input", "instructions", "prompt", "response"):
+        if field_name in target:
+            target[field_name] = "[REDACTED_BY_LOCAL_PRESIDIO]"  # rebind-ok: scrubs business text from log object
+
+
+def _scrub_logging_payload(kwargs: dict[str, object]) -> None:  # mutable-ok: removes retained PII payloads from logs
+    kwargs.pop("served_output_texts", None)
+    _scrub_business_payload_dict(kwargs.get("model_call_details"))
+    _scrub_business_payload_dict(kwargs.get("standard_logging_object"))
+    litellm_params: Final = kwargs.get("litellm_params")
+    if is_str_keyed_dict(litellm_params):
+        _scrub_business_payload_dict(litellm_params.get("model_call_details"))
+        litellm_params.pop("served_output_texts", None)
+
+
+class LocalPresidioGuardrail(CustomGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        guardrail_name: str = "local_presidio",
+        event_hook: GuardrailEventHooks | Sequence[GuardrailEventHooks | str] | Mode | str | None = None,
+        default_on: bool = True,
+        config: LocalPresidioConfig | None = None,
+        dependencies: LocalPresidioDependencies | None = None,
+    ) -> None:
+        resolved_hooks: Final = _ensure_bidirectional_hooks(event_hook)
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]  # CustomGuardrail.__init__ accepts untyped **kwargs
+            guardrail_name=guardrail_name,
+            supported_event_hooks=[
+                GuardrailEventHooks.pre_call,
+                GuardrailEventHooks.post_call,
+                GuardrailEventHooks.logging_only,
+            ],
+            event_hook=resolved_hooks,
+            default_on=default_on,
+        )
+        deps: Final = dependencies or LocalPresidioDependencies()
+        resolved_cfg: Final = config or LocalPresidioConfig.from_env()
+        self._config: Final = resolved_cfg
+        self._gender_detector: Final = deps.gender_detector
+        self._public_persons: Final = load_public_persons(resolved_cfg.public_persons_path)
+        self._detector: Final = PiiDetector(
+            resolved_cfg,
+            analyzer=deps.analyzer,
+            gender_detector=deps.gender_detector,
+        )
+        self._ocr_manager: Final = OcrManager(resolved_cfg, backend=deps.ocr_backend)
+        self._state_store: Final = PresidioStateStore(
+            resolved_cfg,
+            dual_cache=deps.dual_cache,
+            gender_detector=deps.gender_detector,
+        )
+        raw_provider: Final = deps.model_replacement_provider
+        self._model_provider: Final[ModelReplacementProviderProtocol | None] = (
+            OpenAICompatibleReplacementProvider.from_config(resolved_cfg)
+            if isinstance(raw_provider, _UnsetModelProvider)
+            else raw_provider
+        )
+        self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
+        self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
+        self._pdf_renderer: Final[PdfRendererProtocol | None] = deps.pdf_renderer
+
+    @staticmethod
+    def get_config_model() -> type[LocalPresidioGuardrailConfigModel]:
+        return LocalPresidioGuardrailConfigModel
+
+    @classmethod
+    def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:  # mutable-ok: CustomGuardrail signature
+        return [
+            GuardrailEventHooks.pre_call,
+            GuardrailEventHooks.post_call,
+            GuardrailEventHooks.logging_only,
+        ]
+
+    def _pii_replace_enabled(self, data: object) -> bool:
+        mode: Final = self._config.pii_replace_enable
+        if mode == "true":
+            return True
+        if mode == "false":
+            return False
+        if not is_str_keyed_dict(data):
+            return False
+        if not self.default_on:
+            requested: Final = self.get_guardrail_from_metadata(  # pyright: ignore[reportUnknownMemberType]  # base method uses bare dict
+                data
+            )
+            if self._guardrail_is_in_requested_guardrails(requested):
+                return True
+        metadata: Final = as_str_mapping(data.get("metadata"))
+        if metadata is None:
+            return False
+        meta_key: Final = self._config.pii_replace_metadata_key
+        if meta_key not in metadata:
+            return False
+        val: Final = metadata[meta_key]
+        if val is True:
+            return True
+        return isinstance(val, str) and val.strip().lower() in {"true", "1", "yes"}
+
+    def _tool_restore_authorized(self, data: object) -> bool:
+        payload: Final = as_str_mapping(data)
+        if payload is None:
+            return True
+        metadata: Final = as_str_mapping(payload.get("metadata"))
+        if metadata is None:
+            return True
+        key: Final = self._config.tool_restore_metadata_key
+        if key not in metadata:
+            return True
+        val: Final = metadata.get(key)
+        if val is False:
+            return False
+        if isinstance(val, str):
+            return val.strip().lower() not in {"false", "0", "no"}
+        return True
+
+    async def _build_anonymizer_for_request(
+        self,
+        session_key: str,
+        analyze_segments: Sequence[TextSegment],
+        blocked_values: frozenset[str],
+        *,
+        no_retention: bool = False,
+        policy: EffectiveRequestPolicy | None = None,
+    ) -> ConversationAnonymizer:
+        cfg: Final = self._config
+        excluded: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
+        if no_retention or not session_key:
+            ephemeral: Final = ConversationAnonymizer(
+                blocked_values,
+                hmac_key=cfg.scope_hash_key,
+                excluded_words=excluded,
+                gender_detector=self._gender_detector,
+            )
+            for seg in analyze_segments:
+                ephemeral.register(seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang)
+            overrides, expected = await generate_model_replacements(
+                self._model_provider,
+                ephemeral,
+                tuple(ephemeral.entity_map),
+                cfg,
+                self._gender_detector,
+            )
+            ephemeral.apply_model_replacements(overrides, expected)
+            return ephemeral
+
+        session_lock: Final = self._state_store.get_session_lock(session_key)
+        async with session_lock:
+            stable: Final = await self._state_store.get_or_create_session_anonymizer(session_key, blocked_values)
+            prev_originals: Final = frozenset(stable.entity_map)
+            for seg in analyze_segments:
+                stable.register(seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang)
+            candidate: Final = stable.snapshot()
+            new_origs: Final = tuple(orig for orig in candidate.entity_map if orig not in prev_originals)
+            retry_origs: Final = tuple(
+                orig
+                for orig in candidate.entity_map
+                if orig in candidate.model_retry_pending and orig not in prev_originals
+            )
+            s_overrides, s_expected = await generate_model_replacements(
+                self._model_provider,
+                candidate,
+                (*new_origs, *retry_origs),
+                cfg,
+                self._gender_detector,
+            )
+            stable.apply_model_replacements(s_overrides, s_expected)
+            if self._model_provider is not None:
+                stable.record_model_attempt(s_expected, s_overrides, cfg.replace_model_max_attempts)
+            await self._state_store.persist_session_anonymizer(session_key, stable)
+            return stable.snapshot()
+
+    def _populate_notice(
+        self,
+        restore_map: RestoreMap,
+        anonymizer: ConversationAnonymizer,
+        segments: Sequence[TextSegment],
+        messages: Sequence[object],
+        image_jobs: Sequence[ImageJob],
+    ) -> tuple[str, dict[str, str]]:  # mutable-ok: builds shown original->fake mapping
+        cfg: Final = self._config
+        latest_user_idx: Final = latest_direct_user_index(messages)
+        notice_users: Final[frozenset[int]] = frozenset({latest_user_idx}) if latest_user_idx >= 0 else frozenset()
+        ocr_seg_ids: Final = frozenset(id(seg) for seg in segments if seg.setter is None)
+        notice_ranges: Final = {
+            id(seg): direct_user_notice_ranges(seg.text)
+            for seg in segments
+            if seg.msg_index in notice_users and id(seg) not in ocr_seg_ids
+        }
+        turn_pieces: Final[list[str]] = []  # mutable-ok: joins direct user turn text
+        for seg in segments:
+            for r_start, r_end in notice_ranges.get(id(seg), ()):
+                turn_pieces.append(seg.text[r_start:r_end])
+        turn_text: Final = "\n".join(turn_pieces)
+
+        if cfg.show_replacements_scope == "all":
+            return turn_text, dict(anonymizer.entity_map)
+
+        shown: Final[dict[str, str]] = {}  # mutable-ok: preserves first-seen order of user-turn replacements
+        for seg in segments:
+            if seg.msg_index not in notice_users:
+                continue
+            seg_ranges = notice_ranges.get(id(seg), ())
+            for start, end, fake_val in anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()):
+                if range_is_within_any(start, end, seg_ranges):
+                    shown.setdefault(anonymizer.replacement_key(seg.text[start:end]), fake_val)
+
+        _ = (restore_map, image_jobs)
+        return turn_text, shown
+
+    def _attach_tool_notice_entries(
+        self,
+        restore_map: RestoreMap,
+        anonymizer: ConversationAnonymizer,
+        segments: Sequence[TextSegment],
+        messages: Sequence[object],
+        image_jobs: Sequence[ImageJob],
+    ) -> tuple[bytes, ...]:
+        latest_user_idx: Final = latest_direct_user_index(messages)
+        if latest_user_idx < 0:
+            return ()
+        ocr_seg_ids: Final = frozenset(id(seg) for seg in segments if seg.setter is None)
+        tool_vals: Final[set[str]] = set()  # mutable-ok: collects tool-output PII originals
+        for seg in segments:
+            if seg.msg_index <= latest_user_idx or seg.role not in {"tool", "function"} or id(seg) in ocr_seg_ids:
+                continue
+            for start, end, fake_val in anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()):
+                orig = seg.text[start:end]
+                if orig != fake_val:
+                    tool_vals.add(anonymizer.replacement_key(orig))
+        for job in image_jobs:
+            if job.msg_index <= latest_user_idx or job.msg_index >= len(messages):
+                continue
+            msg = as_str_mapping(messages[job.msg_index])
+            if msg is None:
+                continue
+            is_tool_img = msg.get("role") in {"tool", "function"} or (
+                is_synthetic_user_message(msg)
+                and any(v.lstrip().startswith(OPENCLAW_IMAGE_RESULT_PREFIX) for v in message_text_values(msg))
+            )
+            if is_tool_img:
+                for line, reps in job.edits:
+                    for start, end, fake_val in reps:
+                        if line.text[start:end] != fake_val:
+                            tool_vals.add(anonymizer.replacement_key(line.text[start:end]))
+        _ = restore_map
+        return tuple(notice_value_fingerprint(val, self._config.scope_hash_key) for val in tool_vals)
+
+    async def _prepare_image_ocr(
+        self,
+        messages: Sequence[object],
+        image_jobs: Sequence[ImageJob],
+    ) -> tuple[tuple[tuple[ImageJob, OcrLine, TextSegment], ...], tuple[TextSegment, ...]]:
+        if not image_jobs:
+            return (), ()
+        await self._ocr_manager.prepare_image_jobs(image_jobs)
+        failed_images: Final = sum(
+            1 for job in image_jobs if job.raw is None or not any(line.text.strip() for line in (job.lines or ()))
+        )
+        if failed_images:
+            raise_blocked("PII safety validation failed: one or more images could not be decoded or inspected")
+
+        image_segments: Final[list[tuple[ImageJob, OcrLine, TextSegment]]] = []  # mutable-ok: links OCR lines
+        ocr_only_segments: Final[list[TextSegment]] = []  # mutable-ok: synthetic segments for OCR text lines
+        for job in image_jobs:
+            msg_map = as_str_mapping(messages[job.msg_index]) if job.msg_index < len(messages) else None
+            role_str = str(msg_map.get("role") or "") if msg_map is not None else ""
+            for line in job.lines or ():
+                ocr_seg = TextSegment(role=role_str, text=line.text, setter=None, analyze=True, msg_index=job.msg_index)
+                ocr_only_segments.append(ocr_seg)
+                image_segments.append((job, line, ocr_seg))
+        return tuple(image_segments), tuple(ocr_only_segments)
+
+    @staticmethod
+    def _canonicalize_session_history(base_segments: Sequence[TextSegment], session_rmap: Mapping[str, str]) -> None:
+        if not session_rmap:
+            return
+        for seg in base_segments:
+            if seg.role not in {"assistant", "tool", "function"}:
+                continue
+            canonical = restore_sensitive_text(
+                seg.text, session_rmap, protected_ranges=catalog_metadata_ranges(seg.text)
+            )
+            if canonical != seg.text:
+                seg.text = canonical
+                if seg.setter is not None:
+                    seg.setter(canonical)
+
+    async def _apply_image_and_text_replacements(
+        self,
+        anonymizer: ConversationAnonymizer,
+        all_segments: Sequence[TextSegment],
+        image_jobs: Sequence[ImageJob],
+        image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
+        *,
+        policy: EffectiveRequestPolicy | None = None,
+    ) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
+        expected_img_regions: Final = _populate_image_job_edits(anonymizer, image_jobs, image_segments)
+        actual_img_regions: Final = (
+            await asyncio.to_thread(apply_image_redactions, image_jobs, self._config.image_font) if image_jobs else 0
+        )
+        if actual_img_regions != expected_img_regions:
+            raise_blocked("PII safety validation failed: image redaction was incomplete")
+
+        changed_segments = 0  # rebind-ok: counts rewritten text segments
+        seg_actions: Final[list[str]] = []  # mutable-ok: tracks policy actions across segments
+        seg_paths: Final[list[str]] = []  # mutable-ok: tracks modified field paths across segments
+        residual_high_risk: Final[list[str]] = []  # mutable-ok: tracks leaked high-risk entity types
+        for seg in all_segments:
+            if seg.setter is None and not (policy is not None and policy.enabled):
+                continue
+            new_text, used_actions = _replace_single_segment(seg, anonymizer, policy)
+            if used_actions:
+                seg_actions.extend(used_actions)
+                seg_paths.append(seg.field_path or seg.role)
+            if seg.setter is not None and new_text != seg.text:
+                seg.setter(new_text)
+                changed_segments += 1
+            residual_high_risk.extend(_collect_high_risk_residuals(new_text, anonymizer))
+
+        if residual_high_risk:
+            raise_blocked("PII safety validation failed: high-risk source values remain in the outbound model payload")
+        return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths))
+
+    def _with_replacement_notice(
+        self,
+        base_map: RestoreMap,
+        anonymizer: ConversationAnonymizer,
+        all_segments: Sequence[TextSegment],
+        messages: Sequence[object],
+        image_jobs: Sequence[ImageJob],
+        *,
+        session_key: str,
+        turn_key: str,
+    ) -> RestoreMap:
+        cfg: Final = self._config
+        turn_text, shown = self._populate_notice(base_map, anonymizer, all_segments, messages, image_jobs)
+        merged_fps: Final[frozenset[bytes]] = (
+            self._state_store.merge_tool_notice_fingerprints(
+                session_key,
+                turn_key,
+                frozenset(self._attach_tool_notice_entries(base_map, anonymizer, all_segments, messages, image_jobs)),
+            )
+            if cfg.show_replacements_scope != "all"
+            else frozenset()
+        )
+        if merged_fps:
+            for fake, orig in base_map.items():
+                if notice_value_fingerprint(orig, cfg.scope_hash_key) in merged_fps:
+                    shown.setdefault(orig, fake)
+        notice_turn: Final = (session_key, turn_key, merged_fps) if turn_key and merged_fps else None
+        notice_text: Final = build_replacement_notice(
+            shown,
+            pick_notice_lang(turn_text, cfg.notice_lang),
+            original_mode=cfg.show_replacements_original,
+            max_items=cfg.notice_max_items,
+        )
+        return RestoreMap(
+            base_map,
+            notice=notice_text,
+            notice_turn=notice_turn,
+            allow_tool_restore=base_map.allow_tool_restore,
+            allow_ui_restore=base_map.allow_ui_restore,
+            receipt=base_map.receipt,
+        )
+
+    async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
+        try:
+            await self._audit_sink.write_pre_call_audit(record)
+        except (OSError, RuntimeError, ValueError, TypeError, TimeoutError) as exc:
+            if self._config.audit_fail_closed:
+                self._state_store.drop_pending_restore_map(data)
+                raise_guardrail_blocked(AuditWriteFailure(str(exc)))
+            verbose_proxy_logger.warning("[LocalPresidio Audit Warning] failed=%s", exc)
+
+    def _merge_profile_with_cache(self, source: Mapping[str, object]) -> DeploymentRecipientProfile:
+        profile: Final = DeploymentRecipientProfile.from_deployment_or_kwargs(source)
+        cached: Final = self._state_store.lookup_deployment_profile(profile.deployment_id)
+        if cached is None:
+            return profile
+        return DeploymentRecipientProfile(
+            deployment_id=profile.deployment_id,
+            recipient_id=cached.recipient_id or profile.recipient_id,
+            region=cached.region or profile.region,
+            privacy_authorized=(
+                cached.privacy_authorized if cached.privacy_authorized is not None else profile.privacy_authorized
+            ),
+            no_retention=cached.no_retention or profile.no_retention,
+            is_local=cached.is_local or profile.is_local,
+            allowed_raw_entities=cached.allowed_raw_entities,
+            disallowed_entity_types=cached.disallowed_entity_types | profile.disallowed_entity_types,
+        )
+
+    def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
+        if self._pii_replace_enabled(request_kwargs):
+            return True
+        return extract_privacy_constraints(request_kwargs, self._config).has_recipient_constraints()
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: Router deployment filter callback contract
+        messages: object,
+        request_kwargs: dict[str, object] | None = None,  # mutable-ok: Router deployment filter callback contract
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:  # mutable-ok: Router deployment filter return signature
+        _ = (model, messages, parent_otel_span)
+        req_map: Final[Mapping[str, object]] = request_kwargs or {}
+        if not self.filters_deployments_for(req_map):
+            return healthy_deployments
+
+        snap: Final = self._state_store.get_inflight_snapshot(req_map)
+        constraints: Final = (
+            snap.constraints if snap is not None else extract_privacy_constraints(req_map, self._config)
+        )
+        detected_types: Final[frozenset[str]] = snap.detected_entity_types if snap is not None else frozenset()
+
+        compliant: Final[list[dict[str, object]]] = []  # mutable-ok: filtered Router deployments
+        reasons: Final[list[str]] = []  # mutable-ok: tracks rejection reasons for fail-closed error
+        for dep in healthy_deployments:
+            profile = DeploymentRecipientProfile.from_deployment_or_kwargs(dep)
+            self._state_store.cache_deployment_profile(profile)
+            reason = evaluate_recipient_compliance(profile, constraints, detected_types)
+            if reason is None:
+                compliant.append(dep)
+            else:
+                reasons.append(reason)
+
+        if not compliant:
+            summary: Final = "; ".join(reasons[:3]) or "No deployment satisfies request privacy constraints"
+            raise RecipientPolicyViolationError(summary)
+        return compliant
+
+    async def _retransform_for_deployment(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: re-transforms outbound deployment kwargs from post-L4 snapshot
+        snap: InflightRequestSnapshot,
+        profile: DeploymentRecipientProfile,
+        call_type: str | None,
+    ) -> None:
+        effective_raw: Final = (
+            (snap.constraints.allowed_raw_entities & profile.allowed_raw_entities)
+            if snap.constraints.allowed_raw_entities
+            else profile.allowed_raw_entities
+        )
+        effective_no_retention: Final = snap.constraints.no_retention or profile.no_retention
+        if effective_raw == snap.applied_allowed_raw_entities and effective_no_retention == snap.applied_no_retention:
+            return
+
+        for payload_key in (
+            "messages",
+            "input",
+            "instructions",
+            "system",
+            "prompt",
+            "suffix",
+            "requests",
+            "extra_body",
+        ):
+            if payload_key in kwargs and kwargs[payload_key] is not None:
+                kwargs[payload_key] = copy.deepcopy(kwargs[payload_key])  # rebind-ok: isolates deployment copy
+
+        view: Final = extract_protocol_payload(kwargs, self._config, call_type=call_type)
+        restore_payload_texts(view.segments, snap.post_l4_texts)
+        for seg, orig_spans in zip(view.segments, snap.detected_spans_per_segment, strict=False):
+            seg.spans = _filter_spans_for_raw_allowlist(orig_spans, effective_raw)
+
+        blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in view.segments))
+        anonymizer: Final = await self._build_anonymizer_for_request(
+            "" if effective_no_retention else snap.session_key,
+            view.segments,
+            blocked_vals,
+            no_retention=effective_no_retention,
+        )
+        for seg in view.segments:
+            if seg.setter is None:
+                continue
+            new_text = anonymizer.replace(seg.text, seg.spans if seg.analyze else ())
+            if new_text != seg.text:
+                seg.setter(new_text)
+
+        if scan_raw_leaves_for_secrets(kwargs):
+            raise_guardrail_blocked(RecipientPolicyViolationFailure("Execution secret leaked during re-transformation"))
+
+        allow_ui: Final = snap.effective_policy.allow_ui_restore if snap.effective_policy is not None else True
+        updated_map: Final = RestoreMap(
+            anonymizer.restore_map(),
+            allow_tool_restore=snap.allow_tool_restore,
+            allow_ui_restore=allow_ui,
+            receipt=snap.policy_receipt,
+        )
+        self._state_store.save_request_restore_map(kwargs, updated_map, requested_stream=(kwargs.get("stream") is True))
+        updated_snap: Final = InflightRequestSnapshot(
+            protocol=snap.protocol,
+            post_l4_texts=snap.post_l4_texts,
+            detected_spans_per_segment=snap.detected_spans_per_segment,
+            detected_entity_types=snap.detected_entity_types,
+            applied_allowed_raw_entities=effective_raw,
+            applied_no_retention=effective_no_retention,
+            session_key=snap.session_key,
+            rule_span_count=snap.rule_span_count,
+            semantic_span_count=snap.semantic_span_count,
+            payload_version=snap.payload_version,
+            constraints=snap.constraints,
+            blocked_values=blocked_vals,
+            allow_tool_restore=snap.allow_tool_restore,
+            created_at=snap.created_at,
+            effective_policy=snap.effective_policy,
+            policy_receipt=snap.policy_receipt,
+        )
+        self._state_store.save_inflight_snapshot(kwargs, updated_snap)
+
+    async def async_pre_call_deployment_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger pre-deployment hook mutates outbound kwargs
+        call_type: CallTypes | None,
+    ) -> dict[str, object] | None:  # mutable-ok: CustomLogger pre-deployment hook return signature
+        if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
+            data=kwargs, event_type=GuardrailEventHooks.pre_call
+        ):
+            return None
+
+        cfg: Final = self._config
+        verify_internal_context_or_raise(kwargs, cfg)
+        snap: Final = self._state_store.get_inflight_snapshot(kwargs)
+        constraints: Final = snap.constraints if snap is not None else extract_privacy_constraints(kwargs, cfg)
+        enforce_local_only_boundaries(
+            kwargs,
+            cfg,
+            local_only=constraints.local_only,
+            has_external_model_provider=(self._model_provider is not None),
+        )
+        profile: Final = self._merge_profile_with_cache(kwargs)
+        evaluate_policy_intersection(kwargs, cfg, recipient_id=profile.recipient_id)
+        if snap is not None and snap.effective_policy is not None:
+            norm_recipient: Final = profile.recipient_id.strip().lower()
+            if norm_recipient and norm_recipient in snap.effective_policy.tenant.forbidden_recipients:
+                raise_guardrail_blocked(
+                    PolicyRelaxationFailure(
+                        f"Recipient '{profile.recipient_id}' is forbidden by tenant baseline",
+                        policy_version=snap.effective_policy.policy_version,
+                    )
+                )
+        detected_types: Final[frozenset[str]] = snap.detected_entity_types if snap is not None else frozenset()
+        if snap is not None or constraints.has_recipient_constraints() or profile.privacy_authorized is False:
+            violation: Final = evaluate_recipient_compliance(profile, constraints, detected_types)
+            if violation is not None:
+                raise_guardrail_blocked(RecipientPolicyViolationFailure(violation))
+
+        if snap is None:
+            return kwargs
+
+        call_str: Final = str(call_type) if call_type is not None else None
+        await self._retransform_for_deployment(kwargs, snap, profile, call_str)
+        refreshed_snap: Final = self._state_store.get_inflight_snapshot(kwargs) or snap
+        req_id: Final = self._state_store.stream_request_key(
+            kwargs, create=False
+        ) or self._state_store.metadata_restore_key(kwargs, create=False)
+        audit_rec: Final = GuardrailAuditRecord(
+            request_id=req_id,
+            protocol=refreshed_snap.protocol,
+            payload_version=refreshed_snap.payload_version,
+            session_scope_hash="" if refreshed_snap.applied_no_retention else refreshed_snap.session_key,
+            recipient_id=profile.recipient_id,
+            region=profile.region,
+            no_retention=refreshed_snap.applied_no_retention,
+            local_only=constraints.local_only,
+            rule_span_count=refreshed_snap.rule_span_count,
+            semantic_span_count=refreshed_snap.semantic_span_count,
+            decision="allow_deployment",
+            created_at=time.time(),
+        )
+        await self._write_audit_or_fail(audit_rec, kwargs)
+        return kwargs
+
+    def _merge_policy_constraints(
+        self,
+        data: Mapping[str, object],
+        policy: EffectiveRequestPolicy,
+    ) -> RequestPrivacyConstraints:
+        base: Final = extract_privacy_constraints(data, self._config)
+        return replace(
+            base,
+            local_only=base.local_only or policy.local_only,
+            no_retention=base.no_retention or policy.no_retention,
+        )
+
+    async def _collect_image_segments(
+        self,
+        messages: Sequence[object],
+        skip_part_ids: AbstractSet[int],
+    ) -> tuple[tuple[ImageJob, ...], Sequence[tuple[ImageJob, OcrLine, TextSegment]], tuple[TextSegment, ...]]:
+        image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
+        if messages:
+            enforce_non_text_policy(messages, self._config, image_jobs, skip_part_ids=skip_part_ids)
+        image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
+        return tuple(image_jobs), image_segments, ocr_only_segments
+
+    def _finalize_turn_notice_context(
+        self,
+        data: Mapping[str, object],
+        messages: Sequence[object],
+        *,
+        is_context_summary: bool,
+        raw_session_key: str,
+        allow_ui_restore: bool,
+    ) -> tuple[bool, str, bool]:
+        cfg: Final = self._config
+        show_turn_notice: Final = (
+            allow_ui_restore and bool(messages) and cfg.show_replacements and not is_context_summary
+        )
+        latest_user_idx: Final = latest_direct_user_index(messages) if show_turn_notice else -1
+        turn_key: Final = (
+            notice_turn_key(data, messages, latest_user_idx)
+            if show_turn_notice and bool(raw_session_key) and cfg.show_replacements_scope != "all"
+            else ""
+        )
+        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(raw_session_key, turn_key)
+        return show_turn_notice, turn_key, pending_tool_notice
+
+    def _merge_custom_and_check_disallowed(
+        self,
+        all_segments: Sequence[TextSegment],
+        view_segments: Sequence[TextSegment],
+        policy: EffectiveRequestPolicy,
+        constraints: RequestPrivacyConstraints,
+    ) -> frozenset[str]:
+        if policy.enabled:
+            for seg in all_segments:
+                if seg.analyze and seg.text.strip():
+                    extra = detect_custom_category_spans(seg.text, policy)
+                    seg.spans = _merge_spans_preserving_existing(seg.spans, extra)
+        detected_entity_types: Final = _collect_entity_types(all_segments)
+        disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types
+        if disallowed_hits:
+            joined_disallowed: Final = ",".join(sorted(disallowed_hits))
+            raise_guardrail_blocked(
+                RecipientPolicyViolationFailure(f"Detected disallowed PII entities: {joined_disallowed}")
+            )
+        if not policy.enabled:
+            for seg in view_segments:
+                seg.spans = _filter_spans_for_raw_allowlist(seg.spans, constraints.allowed_raw_entities)
+        return detected_entity_types
+
+    def _build_policy_receipt(
+        self,
+        *,
+        policy: EffectiveRequestPolicy,
+        actions_groups: Sequence[tuple[str, ...]],
+        paths_groups: Sequence[tuple[str, ...]],
+        changed_segments: int,
+        redacted_secrets: int,
+        agg_changed: bool,
+        pdf_paths: tuple[str, ...],
+        has_redacted_images: bool,
+        allow_tool_restore: bool,
+    ) -> PrivacyPolicyReceipt | None:
+        if not (policy.enabled or pdf_paths or agg_changed):
+            return None
+        all_actions: Final = tuple(dict.fromkeys(chain.from_iterable(actions_groups)))
+        all_paths: Final = tuple(dict.fromkeys(chain.from_iterable(paths_groups)))
+        transformed: Final = (
+            changed_segments > 0
+            or redacted_secrets > 0
+            or agg_changed
+            or bool(pdf_paths)
+            or has_redacted_images
+            or any(not act.startswith("allow_raw:") for act in all_actions)
+        )
+        decision_state: Final[DecisionState] = "allow_transformed" if transformed else "allow_raw"
+        return PrivacyPolicyReceipt(
+            decision_state=decision_state,
+            policy_version=policy.policy_version,
+            applied_actions=all_actions,
+            triggered_field_paths=all_paths,
+            reason_code="ok",
+            ui_restore_authorized=policy.allow_ui_restore,
+            tool_restore_authorized=allow_tool_restore,
+            recipient_id=policy.recipient_id,
+        )
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        cache: DualCache | None = None,
+        data: dict[str, object] | None = None,  # mutable-ok: LiteLLM pre_call_hook contract mutates data dict
+        call_type: CallTypesLiteral = "completion",
+    ) -> Exception | str | dict[str, object] | None:  # mutable-ok: matches CustomLogger return signature
+        _ = cache
+        if data is None:
+            return None
+        if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
+            data=data, event_type=GuardrailEventHooks.pre_call
+        ):
+            return data
+
+        t_total_start: Final = time.perf_counter()
+        cfg: Final = self._config
+        is_internal_call: Final = verify_internal_context_or_raise(data, cfg)
+        policy: Final = evaluate_policy_intersection(data, cfg)
+        constraints: Final = self._merge_policy_constraints(data, policy)
+        enforce_local_only_boundaries(
+            data,
+            cfg,
+            local_only=constraints.local_only,
+            has_external_model_provider=(self._model_provider is not None),
+        )
+        if not cfg.retain_business_payload_in_logs:
+            _ensure_no_payload_logging_controls(data)
+        if constraints.no_retention:
+            _ensure_no_retention_cache_controls(data)
+
+        call_str: Final = str(call_type) if call_type else None
+        redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
+
+        if not self._pii_replace_enabled(data) and not policy.enabled:
+            raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
+            extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
+            self._state_store.drop_pending_restore_map(data)
+            verbose_proxy_logger.info(
+                "[LocalPresidio Bypass] mandatory_secret_redactions=%d",
+                redacted_secrets + extra_redacted,
+            )
+            return data
+
+        enforce_multimodal_admission(data, cfg, policy_version=policy.policy_version)
+        messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
+        is_context_summary: Final = clean_request_history(messages) if messages else False
+        pdf_jobs, pdf_segments = await prepare_pdf_jobs(
+            data,
+            cfg,
+            self._ocr_manager,
+            policy_version=policy.policy_version,
+            renderer=self._pdf_renderer,
+        )
+        agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
+        skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
+        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(messages, skip_pdf_ids)
+
+        view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
+        raw_session_key: Final = (
+            "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
+        )
+        if raw_session_key:
+            self._canonicalize_session_history(view.segments, self._state_store.session_restore_map(raw_session_key))
+        post_l4_texts: Final = snapshot_payload_texts(view.segments)
+        payload_version: Final = compute_payload_version(view.protocol, view.segments)
+
+        show_turn_notice, turn_key, pending_tool_notice = self._finalize_turn_notice_context(
+            data,
+            messages,
+            is_context_summary=is_context_summary,
+            raw_session_key=raw_session_key,
+            allow_ui_restore=policy.allow_ui_restore,
+        )
+
+        all_segments: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
+        analyze_segments: Final = tuple(seg for seg in all_segments if seg.analyze and seg.text.strip())
+        has_policy_work: Final = bool(pdf_jobs or agg_changed or policy.enabled)
+        if not analyze_segments and not pending_tool_notice and not has_policy_work:
+            return data
+
+        rule_cnt, sem_cnt, cache_hits, char_len = (
+            await self._dual_check.inspect_segments(
+                segments=analyze_segments,
+                payload_version=payload_version,
+                is_internal_call=is_internal_call,
+            )
+            if analyze_segments
+            else (0, 0, 0, 0)
+        )
+        for job in image_jobs:
+            job_segs = tuple(seg for img_job, _, seg in image_segments if img_job is job)
+            add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)
+
+        detected_spans_per_seg: Final = tuple(seg.spans for seg in view.segments)
+        detected_entity_types: Final = self._merge_custom_and_check_disallowed(
+            all_segments, view.segments, policy, constraints
+        )
+
+        blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
+        if not blocked_vals and not pending_tool_notice and not has_policy_work:
+            return data
+
+        self._state_store.cleanup_stale_restore_maps()
+        anonymizer: Final = await self._build_anonymizer_for_request(
+            raw_session_key,
+            analyze_segments,
+            blocked_vals,
+            no_retention=constraints.no_retention,
+            policy=policy,
+        )
+        struct_actions, struct_paths = process_structured_records_in_payload(
+            data,
+            policy=policy,
+            anonymizer=anonymizer,
+            skip_aggregate=agg_changed,
+        )
+        changed_segments, seg_actions, seg_paths = await self._apply_image_and_text_replacements(
+            anonymizer,
+            all_segments,
+            image_jobs,
+            image_segments,
+            policy=policy,
+        )
+        pdf_paths: Final[tuple[str, ...]] = (
+            (
+                await finalize_pdf_jobs(
+                    pdf_jobs,
+                    anonymizer,
+                    cfg,
+                    self._ocr_manager,
+                    policy_version=policy.policy_version,
+                )
+            )[1]
+            if pdf_jobs
+            else ()
+        )
+        if scan_raw_leaves_for_secrets(data):
+            raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
+
+        allow_tool_restore: Final = self._tool_restore_authorized(data) and policy.allow_tool_restore
+        pdf_actions: Final[tuple[str, ...]] = ("pdf_sanitize",) if pdf_paths else ()
+        receipt: Final = self._build_policy_receipt(
+            policy=policy,
+            actions_groups=(agg_actions, struct_actions, seg_actions, pdf_actions),
+            paths_groups=(agg_paths, struct_paths, seg_paths, pdf_paths),
+            changed_segments=changed_segments,
+            redacted_secrets=redacted_secrets,
+            agg_changed=agg_changed,
+            pdf_paths=pdf_paths,
+            has_redacted_images=any(bool(job.edits) for job in image_jobs),
+            allow_tool_restore=allow_tool_restore,
+        )
+        if receipt is not None:
+            _store_receipt_in_metadata(data, receipt)
+        base_restore_map: Final = RestoreMap(
+            anonymizer.restore_map(),
+            allow_tool_restore=allow_tool_restore,
+            allow_ui_restore=policy.allow_ui_restore,
+            receipt=receipt,
+        )
+        restore_map: Final = (
+            self._with_replacement_notice(
+                base_restore_map,
+                anonymizer,
+                all_segments,
+                messages,
+                image_jobs,
+                session_key=raw_session_key,
+                turn_key=turn_key,
+            )
+            if show_turn_notice
+            else base_restore_map
+        )
+
+        keys, stream_key = self._state_store.save_request_restore_map(
+            data, restore_map, requested_stream=(data.get("stream") is True)
+        )
+        inflight_snap: Final = InflightRequestSnapshot(
+            protocol=view.protocol,
+            post_l4_texts=post_l4_texts,
+            detected_spans_per_segment=detected_spans_per_seg,
+            detected_entity_types=detected_entity_types,
+            applied_allowed_raw_entities=constraints.allowed_raw_entities,
+            applied_no_retention=constraints.no_retention,
+            session_key=raw_session_key,
+            rule_span_count=rule_cnt,
+            semantic_span_count=sem_cnt,
+            payload_version=payload_version,
+            constraints=constraints,
+            blocked_values=blocked_vals,
+            allow_tool_restore=allow_tool_restore,
+            created_at=time.time(),
+            effective_policy=policy,
+            policy_receipt=receipt,
+        )
+        self._state_store.save_inflight_snapshot(data, inflight_snap)
+        audit_id: Final = stream_key or (keys[0] if keys else "")
+        await self._write_audit_or_fail(
+            GuardrailAuditRecord(
+                request_id=audit_id,
+                protocol=view.protocol,
+                payload_version=payload_version,
+                session_scope_hash=raw_session_key,
+                recipient_id=str(data.get("model") or ""),
+                region="",
+                no_retention=constraints.no_retention,
+                local_only=constraints.local_only,
+                rule_span_count=rule_cnt,
+                semantic_span_count=sem_cnt,
+                decision="allow",
+                created_at=time.time(),
+            ),
+            data,
+        )
+
+        total_ms: Final = (time.perf_counter() - t_total_start) * 1000
+        verbose_proxy_logger.info(
+            "[LocalPresidio PreCall] protocol=%s | keys=%s | stream_key=%s | segments=%d | changed=%d | "
+            "cache_hits=%d | chars=%d | secrets=%d | map_count=%d | cost=%.2fms",
+            view.protocol,
+            keys,
+            stream_key or "none",
+            len(all_segments),
+            changed_segments,
+            cache_hits,
+            char_len,
+            redacted_secrets,
+            len(restore_map),
+            total_ms,
+        )
+        return data
+
+    async def async_post_call_success_hook(
+        self,
+        data: dict[str, object],  # mutable-ok: CustomLogger hook signature
+        user_api_key_dict: UserAPIKeyAuth,
+        response: LLMResponseTypes,
+    ) -> object:
+        _ = user_api_key_dict
+        restore_map, _, _ = self._state_store.pop_client_restore_map(data)
+        self._state_store.clear_inflight_snapshot(data)
+        if restore_map is None or (not restore_map and restore_map.receipt is None):
+            return response
+        detached: Final = detach_response(response)
+        restored: Final = (
+            restore_response(detached, restore_map, "async_post_call_success_hook")
+            if restore_map and restore_map.allow_ui_restore
+            else detached
+        )
+        if restore_map and restore_map.allow_ui_restore:
+            append_notice_to_response(restored, restore_map, self._state_store.finish_tool_notice)
+        if restore_map.receipt is not None:
+            attach_privacy_receipt(restored, restore_map.receipt)
+        return restored
+
+    async def async_logging_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger hook signature
+        result: object,
+        call_type: str,
+    ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger hook signature
+        _ = call_type
+        self._state_store.clear_inflight_snapshot(kwargs)
+        if not self._config.retain_business_payload_in_logs:
+            _scrub_logging_payload(kwargs)
+        return kwargs, result
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterable[object],
+        request_data: dict[str, object],  # mutable-ok: CustomLogger hook signature
+    ) -> AsyncGenerator[object, None]:
+        _ = user_api_key_dict
+        state, request_key = self._state_store.get_or_create_stream_state(request_data)
+        if state is None:
+            async for chunk in response:
+                yield chunk
+            self._state_store.clear_inflight_snapshot(request_data)
+            return
+
+        completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
+        try:
+            async for chunk in response:
+                restored_chunk, finished = restore_stream_chunk_with_state(
+                    chunk, state, self._state_store.finish_tool_notice
+                )
+                if finished and not completed:
+                    for tail_chunk in state.flush_remaining():
+                        yield tail_chunk
+                    self._state_store.complete_stream_state(request_key)
+                    completed = True
+                yield restored_chunk
+            for tail_chunk in state.flush_remaining():
+                yield tail_chunk
+        finally:
+            if not completed:
+                self._state_store.complete_stream_state(request_key)
+            self._state_store.clear_inflight_snapshot(request_data)
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],  # mutable-ok: CustomLogger hook signature
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        _ = (original_exception, user_api_key_dict, traceback_str)
+        self._state_store.drop_pending_restore_map(request_data)
+        return None
+
+    def restore_streaming_model_response(self, response: object, request_data: object = None) -> object:
+        state, request_key = self._state_store.get_or_create_stream_state(request_data)
+        if state is None:
+            return response
+        restored_chunk, finished = restore_stream_chunk_with_state(
+            response, state, self._state_store.finish_tool_notice
+        )
+        if finished:
+            self._state_store.complete_stream_state(request_key)
+        return restored_chunk
+
+    def stream_restore_map_for_request(self, request_data: object) -> Mapping[str, str]:
+        return self._state_store.stream_restore_map_for_request(request_data)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: CustomGuardrail signature
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        _ = logging_obj
+        texts: Final = inputs.get("texts") or []
+        if not texts:
+            return inputs
+        if input_type == "response":
+            rmap, _, _ = self._state_store.pop_client_restore_map(request_data)
+            if not rmap:
+                return inputs
+            restored_copy: Final = copy.copy(inputs)
+            restored_copy["texts"] = [restore_sensitive_text(txt, rmap) for txt in texts]
+            return restored_copy
+
+        analyzed: Final[list[tuple[str, str, tuple[tuple[int, int, str, float], ...]]]] = (  # mutable-ok: local batch
+            []
+        )
+        for txt in texts:
+            cleaned_txt, _ = await asyncio.to_thread(self._redact_and_detect_single, txt)
+            lang, spans, _ = await asyncio.to_thread(self._detector.detect_pii_spans, cleaned_txt)
+            analyzed.append((cleaned_txt, lang, spans))
+
+        blocked: Final = frozenset(chain.from_iterable(_analyzed_span_values(entry) for entry in analyzed))
+        excluded: Final = BASE_EXCLUDED_WORDS | self._config.extra_excluded_words
+        anonymizer: Final = ConversationAnonymizer(
+            blocked,
+            hmac_key=self._config.scope_hash_key,
+            excluded_words=excluded,
+            gender_detector=self._gender_detector,
+        )
+        for txt, lang, spans in analyzed:
+            anonymizer.register(txt, spans, lang)
+        self._state_store.save_request_restore_map(
+            request_data, RestoreMap(anonymizer.restore_map()), requested_stream=False
+        )
+        rewritten_copy: Final = copy.copy(inputs)
+        rewritten_copy["texts"] = [anonymizer.replace(txt, spans) for txt, _, spans in analyzed]
+        return rewritten_copy
+
+    def _redact_and_detect_single(self, text: str) -> tuple[str, int]:
+        from .recognizers import redact_execution_secrets_text
+
+        return redact_execution_secrets_text(text)
