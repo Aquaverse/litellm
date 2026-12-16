@@ -85,6 +85,7 @@ STAGE_A_INTERNAL_PROXY_KEYS: Final[frozenset[str]] = frozenset(
         "_stage_a_schema_spec",
         "_stage_a_buffered_schema",
         "_litellm_client_requested_model",
+        "_raw_catalog_routing_inputs",
         "_litellm_skip_openai_stream_done",
         "_litellm_raw_sse_stream",
         "_litellm_strip_stream_usage",

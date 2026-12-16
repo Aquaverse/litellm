@@ -88,6 +88,7 @@ EXTENSION_PROTOCOL_INTERNAL_PROXY_KEYS: Final[frozenset[str]] = frozenset(
         "_extension_protocol_active",
         "_extension_protocol_raw_checked",
         "_litellm_client_requested_model",
+        "_raw_catalog_routing_inputs",
         "_litellm_skip_openai_stream_done",
         "_litellm_raw_sse_stream",
         "_litellm_strip_stream_usage",
