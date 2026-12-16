@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Never, TypeAlias, assert_never
 
@@ -67,6 +68,36 @@ class UnsupportedProtocolPayloadFailure:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class PolicyRelaxationFailure:
+    reason: str
+    field_path: str = ""
+    policy_version: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskFidelityPausedFailure:
+    reason: str
+    field_path: str = ""
+    policy_version: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UnsupportedModalityFailure:
+    modality: str
+    attachment_id: str = ""
+    policy_version: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PdfInspectionFailure:
+    code: str
+    reason: str
+    attachment_id: str = ""
+    page: int = 0
+    policy_version: str = ""
+
+
 GuardrailFailure: TypeAlias = (
     DetectorUnavailableFailure
     | DetectorTimeoutFailure
@@ -79,6 +110,10 @@ GuardrailFailure: TypeAlias = (
     | RecipientPolicyViolationFailure
     | AuditWriteFailure
     | UnsupportedProtocolPayloadFailure
+    | PolicyRelaxationFailure
+    | TaskFidelityPausedFailure
+    | UnsupportedModalityFailure
+    | PdfInspectionFailure
 )
 
 
@@ -93,6 +128,20 @@ class RecipientPolicyViolationError(ValueError):
     def __init__(self, message: str, *, code: str = "recipient_policy_violation") -> None:
         super().__init__(message)
         self.code = code
+
+
+def _describe_wave1_failure(
+    failure: (PolicyRelaxationFailure | TaskFidelityPausedFailure | UnsupportedModalityFailure | PdfInspectionFailure),
+) -> tuple[int, str, str, str]:
+    match failure:
+        case PolicyRelaxationFailure(reason=reason):
+            return 403, "policy_relaxation_blocked", "paused", reason
+        case TaskFidelityPausedFailure(reason=reason):
+            return 400, "task_fidelity_paused", "paused", reason
+        case UnsupportedModalityFailure(modality=modality):
+            return 400, "unsupported_modality", "paused", f"Unsupported attachment modality: {modality}"
+        case PdfInspectionFailure(code=code, reason=reason):
+            return 400, code, "paused", reason
 
 
 def describe_guardrail_failure(failure: GuardrailFailure) -> tuple[int, str, str, str]:
@@ -126,19 +175,60 @@ def describe_guardrail_failure(failure: GuardrailFailure) -> tuple[int, str, str
             return 400, "audit_write_failed", "paused", reason
         case UnsupportedProtocolPayloadFailure(reason=reason):
             return 400, "unsupported_protocol_payload", "paused", reason
+        case (
+            PolicyRelaxationFailure()
+            | TaskFidelityPausedFailure()
+            | UnsupportedModalityFailure()
+            | PdfInspectionFailure()
+        ):
+            return _describe_wave1_failure(failure)
         case _:
             assert_never(failure)
 
 
-def raise_guardrail_blocked(failure: GuardrailFailure) -> Never:
+def _failure_context(
+    failure: GuardrailFailure,
+    *,
+    policy_version: str,
+    field_paths: Sequence[str],
+) -> tuple[str, tuple[str, ...], str, int]:
+    match failure:
+        case PolicyRelaxationFailure(field_path=fp, policy_version=pv):
+            return pv or policy_version, tuple(field_paths) or ((fp,) if fp else ()), "", 0
+        case TaskFidelityPausedFailure(field_path=fp, policy_version=pv):
+            return pv or policy_version, tuple(field_paths) or ((fp,) if fp else ()), "", 0
+        case DualCheckConflictFailure(field_path=fp):
+            return policy_version, tuple(field_paths) or ((fp,) if fp else ()), "", 0
+        case UnsupportedModalityFailure(attachment_id=aid, policy_version=pv):
+            return pv or policy_version, tuple(field_paths), aid, 0
+        case PdfInspectionFailure(attachment_id=aid, page=page, policy_version=pv):
+            return pv or policy_version, tuple(field_paths), aid, page
+        case _:
+            return policy_version, tuple(field_paths), "", 0
+
+
+def raise_guardrail_blocked(
+    failure: GuardrailFailure,
+    *,
+    policy_version: str = "",
+    field_paths: Sequence[str] = (),
+) -> Never:
     http_status, code, status, message = describe_guardrail_failure(failure)
-    raise HTTPException(
-        status_code=http_status,
-        detail={
-            "error": "Violated guardrail policy",
-            "code": code,
-            "status": status,
-            "reason": message,
-            "guardrail": "local_presidio",
-        },
+    eff_pv, eff_paths, attachment_id, page = _failure_context(
+        failure, policy_version=policy_version, field_paths=field_paths
     )
+    detail: Final[dict[str, object]] = {  # mutable-ok: structured HTTP error payload
+        "error": "Violated guardrail policy",
+        "code": code,
+        "status": status,
+        "decision_state": "paused",
+        "reason": message,
+        "guardrail": "local_presidio",
+        "policy_version": eff_pv or "v1-default",
+        "field_paths": list(eff_paths),
+    }
+    if attachment_id:
+        detail["attachment_id"] = attachment_id
+    if page > 0:
+        detail["page"] = page
+    raise HTTPException(status_code=http_status, detail=detail)

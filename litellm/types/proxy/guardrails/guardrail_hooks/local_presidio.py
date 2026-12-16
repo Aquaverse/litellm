@@ -175,6 +175,50 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Optional default allowlist of entity types permitted without transformation.",
     )
+    policy_version: str | None = Field(
+        default=None,
+        description="Version identifier reported in machine-readable privacy policy receipts.",
+    )
+    tenant_policy_json: str | None = Field(
+        default=None,
+        description="Optional JSON string specifying tenant-level L0-L4 baseline privacy rules.",
+    )
+    allow_ui_restore: bool | None = Field(
+        default=None,
+        description="Whether assistant visible text responses may restore pseudonymized values (default true).",
+    )
+    allow_tool_restore: bool | None = Field(
+        default=None,
+        description="Whether tool-call argument payloads may restore pseudonymized values (default true).",
+    )
+    min_aggregation_group_size: int | None = Field(
+        default=None,
+        description="Minimum distinct entities required per bucket when applying AGGREGATE actions (default 2).",
+    )
+    pdf_output_mode: str | None = Field(
+        default=None,
+        description="PDF reconstruction mode: 'text' (default) or 'flattened_pdf'.",
+    )
+    pdf_max_pages: int | None = Field(
+        default=None,
+        description="Maximum permitted pages per uploaded PDF attachment (default 32).",
+    )
+    pdf_max_bytes: int | None = Field(
+        default=None,
+        description="Maximum permitted decoded byte length per uploaded PDF attachment.",
+    )
+    pdf_min_ocr_chars: int | None = Field(
+        default=None,
+        description="Minimum non-whitespace OCR characters required on image-only PDF pages (default 4).",
+    )
+    pdf_min_ocr_confidence: float | None = Field(
+        default=None,
+        description="Minimum OCR line confidence threshold accepted on PDF pages (default 0.70).",
+    )
+    admitted_modalities: list[str] | None = Field(  # mutable-ok: Pydantic request config schema field
+        default=None,
+        description="Admitted input attachment modalities (default ['text', 'image', 'pdf']).",
+    )
 
 
 class LocalPresidioGuardrailConfigModel(GuardrailConfigModel[LocalPresidioOptionalParams]):

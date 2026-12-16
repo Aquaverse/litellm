@@ -106,12 +106,19 @@ def _is_maskable_structured_part(raw_part: object) -> bool:
     return False
 
 
+def _should_passthrough_part(raw_part: object, skip_part_ids: AbstractSet[int]) -> bool:
+    if id(raw_part) in skip_part_ids or is_text_part(raw_part):
+        return True
+    return not is_str_keyed_dict(raw_part) or _is_maskable_structured_part(raw_part)
+
+
 def enforce_non_text_policy(
     messages: Sequence[object],
     config: LocalPresidioConfig,
     redact_jobs: list[ImageJob] | None = None,  # mutable-ok: appends queued image jobs for caller
     *,
     default_non_text_policy: str = "block",
+    skip_part_ids: AbstractSet[int] = frozenset(),
 ) -> dict[str, int]:  # mutable-ok: mutable statistics dictionary
     stats: Final[dict[str, int]] = {  # mutable-ok: per-request policy counters
         "dropped_doc_image": 0,
@@ -141,7 +148,7 @@ def enforce_non_text_policy(
         new_content: list[object] = []  # mutable-ok: rebuilds message content parts when dropping items
         changed = False
         for raw_part in content:
-            if is_text_part(raw_part) or not is_str_keyed_dict(raw_part) or _is_maskable_structured_part(raw_part):
+            if _should_passthrough_part(raw_part, skip_part_ids):
                 new_content.append(raw_part)
                 continue
             part_type = str(raw_part.get("type") or "unknown")
