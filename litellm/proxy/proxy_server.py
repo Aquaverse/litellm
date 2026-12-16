@@ -207,6 +207,7 @@ from litellm.proxy.common_utils.token_count_settings import (
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.spend_tracking.budget_quarantine.endpoints import router as budget_quarantine_router
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -23963,6 +23964,7 @@ include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)

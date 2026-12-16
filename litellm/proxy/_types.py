@@ -778,6 +778,12 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/customer_members",
             "/management/v1/customer_members/{customer_member_id}",
             "/management/v1/customer_members/daily/activity",
+            "/management/v1/billing-quarantine/scopes",
+            "/management/v1/billing-quarantine/scopes/{scope_id}",
+            "/management/v1/billing-quarantine/reconcile",
+            "/management/v1/billing-quarantine/write-off",
+            "/management/v1/billing-quarantine/alerts",
+            "/management/v1/billing-quarantine/adjustments",
         ]
         + key_management_routes
         + mcp_management_routes

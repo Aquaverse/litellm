@@ -243,6 +243,7 @@ from litellm.proxy.route_llm_request import (
     raise_if_body_param_mistyped,
     route_request,
 )
+from litellm.proxy.spend_tracking.budget_quarantine import should_preserve_reservation_on_cancel
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
@@ -5407,6 +5408,21 @@ class ProxyBaseLLMRequestProcessing:
             and not flag("streaming_end_of_stream_only", False)
         )
 
+    @staticmethod
+    async def _release_disconnect_holds_unless_quarantined(
+        user_api_key_dict: UserAPIKeyAuth,
+        proxy_logging_obj: ProxyLogging,
+    ) -> None:
+        raw_reservation: Final = getattr(user_api_key_dict, "budget_reservation", None)
+        if should_preserve_reservation_on_cancel(raw_reservation):
+            return
+        from litellm.proxy.spend_tracking.budget_reservation import (
+            release_budget_reservation_on_cancel,
+        )
+
+        await release_budget_reservation_on_cancel(raw_reservation)
+        await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+
     async def _relay_guarded_passthrough_event_stream(
         self,
         request: Request | None,
@@ -5483,13 +5499,11 @@ class ProxyBaseLLMRequestProcessing:
             with anyio.CancelScope(shield=True):
                 if not await _close_upstream_and_log_its_spend(generator):
                     # No spend row settles a stream that returned nothing it could log, so release what the request
-                    # holds, as chat completions does.
-                    from litellm.proxy.spend_tracking.budget_reservation import (
-                        release_budget_reservation_on_cancel,
+                    # holds, as chat completions does — unless the attempt is held in bounded disconnect quarantine.
+                    await self._release_disconnect_holds_unless_quarantined(
+                        user_api_key_dict,
+                        proxy_logging_obj,
                     )
-
-                    await release_budget_reservation_on_cancel(getattr(user_api_key_dict, "budget_reservation", None))
-                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
             return _client_disconnected_response(
                 {k: v for k, v in headers.items() if k.lower() not in ("content-length", "content-type")}
             )
@@ -6196,22 +6210,27 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
-                if (
-                    not success_event_owns_slot_release
-                    and proxy_logging_obj is not None
-                    and user_api_key_dict is not None
-                ):
+                release_target: Final = (
+                    None
+                    if user_api_key_dict is None
+                    or (
+                        not (success_event_owns_slot_release or stream_refused)
+                        and should_preserve_reservation_on_cancel(user_api_key_dict.budget_reservation)
+                    )
+                    else user_api_key_dict
+                )
+                if not success_event_owns_slot_release and proxy_logging_obj is not None and release_target is not None:
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(
-                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj
+                            logging_obj, request_data, release_target, proxy_logging_obj
                         )
-                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(release_target)
                 if (
                     release_reservation_if_unbilled
                     and not (success_event_owns_slot_release or stream_refused)
-                    and user_api_key_dict is not None
+                    and release_target is not None
                 ):
-                    await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
+                    await release_budget_reservation_on_cancel(release_target.budget_reservation)
 
             await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
             if (
