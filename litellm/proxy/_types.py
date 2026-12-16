@@ -784,6 +784,15 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/billing-quarantine/write-off",
             "/management/v1/billing-quarantine/alerts",
             "/management/v1/billing-quarantine/adjustments",
+            "/management/v1/cost-attribution/inspection-budgets",
+            "/management/v1/cost-attribution/pre-admission-rejections",
+            "/management/v1/cost-attribution/internal-inspections",
+            "/management/v1/cost-attribution/generations",
+            "/management/v1/cost-attribution/generations/{generation_id}/outcome",
+            "/management/v1/cost-attribution/generations/{generation_id}/receipt",
+            "/management/v1/cost-attribution/attempts",
+            "/management/v1/cost-attribution/attempts/settle",
+            "/management/v1/analytics/cost-attribution/summary",
         ]
         + key_management_routes
         + mcp_management_routes

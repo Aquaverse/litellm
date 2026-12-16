@@ -1,0 +1,87 @@
+"""Four-layer cost attribution, refusal/quality metrics, and zero-output settlement package."""
+
+from __future__ import annotations
+
+from litellm.proxy.spend_tracking.cost_attribution.hooks import (
+    ResponseAttributionSignals,
+    enforce_pre_call_internal_inspection,
+    inspect_response_for_attribution,
+    record_finalized_response_attribution,
+)
+from litellm.proxy.spend_tracking.cost_attribution.ledger import (
+    CostAttributionCoordinator,
+    get_cost_attribution_coordinator,
+    reset_cost_attribution_coordinator,
+    sanitize_attribution_metadata,
+    set_cost_attribution_coordinator,
+)
+from litellm.proxy.spend_tracking.cost_attribution.metrics import compute_quality_and_refusal_metrics
+from litellm.proxy.spend_tracking.cost_attribution.models import (
+    COST_ATTRIBUTION_MANAGEMENT_ROUTES,
+    COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES,
+    AttemptAttributionRecord,
+    AttemptRecordCreateRequest,
+    AttemptSettlementReceipt,
+    AttemptSettleRequest,
+    AttemptTerminationKind,
+    CostAttributionAnalyticsSummaryResponse,
+    CredentialFundingSource,
+    FourLayerLedgerTotals,
+    GenerationOutcomeStatus,
+    GenerationOutcomeUpdateRequest,
+    InternalInspectionCostRecord,
+    InternalInspectionRecordRequest,
+    LocalObservabilityReceipt,
+    LogicalGenerationCreateRequest,
+    LogicalGenerationRecord,
+    ModelProviderAttributionSlice,
+    PlatformInspectionBudgetConfig,
+    PlatformInspectionBudgetState,
+    PreAdmissionRejectionCreateRequest,
+    PreAdmissionRejectionRecord,
+    QualityAndRefusalMetrics,
+    SettlementAccountingStatus,
+)
+from litellm.proxy.spend_tracking.cost_attribution.zero_completion import (
+    ZeroCompletionDecision,
+    evaluate_zero_completion_settlement,
+)
+
+__all__ = [
+    "COST_ATTRIBUTION_MANAGEMENT_ROUTES",
+    "COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES",
+    "AttemptAttributionRecord",
+    "AttemptRecordCreateRequest",
+    "AttemptSettleRequest",
+    "AttemptSettlementReceipt",
+    "AttemptTerminationKind",
+    "CostAttributionAnalyticsSummaryResponse",
+    "CostAttributionCoordinator",
+    "CredentialFundingSource",
+    "FourLayerLedgerTotals",
+    "GenerationOutcomeStatus",
+    "GenerationOutcomeUpdateRequest",
+    "InternalInspectionCostRecord",
+    "InternalInspectionRecordRequest",
+    "LocalObservabilityReceipt",
+    "LogicalGenerationCreateRequest",
+    "LogicalGenerationRecord",
+    "ModelProviderAttributionSlice",
+    "PlatformInspectionBudgetConfig",
+    "PlatformInspectionBudgetState",
+    "PreAdmissionRejectionCreateRequest",
+    "PreAdmissionRejectionRecord",
+    "QualityAndRefusalMetrics",
+    "ResponseAttributionSignals",
+    "SettlementAccountingStatus",
+    "ZeroCompletionDecision",
+    "compute_quality_and_refusal_metrics",
+    "enforce_pre_call_internal_inspection",
+    "evaluate_zero_completion_settlement",
+    "get_cost_attribution_coordinator",
+    "inspect_response_for_attribution",
+    "record_finalized_response_attribution",
+    "reset_cost_attribution_coordinator",
+    "sanitize_attribution_metadata",
+    "set_cost_attribution_coordinator",
+]

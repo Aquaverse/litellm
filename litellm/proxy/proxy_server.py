@@ -186,6 +186,9 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy.analytics_endpoints.cost_attribution_endpoints import (
+    router as cost_attribution_router,
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -23965,6 +23968,7 @@ include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
+include_router(app, cost_attribution_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)
