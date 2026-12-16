@@ -8,8 +8,8 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, TypeVar
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 from litellm.proxy.workspace_governance.models import (
     ConfigRollbackRequest,
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
 
 _V = TypeVar("_V")
+HistoricalAccessGuard: TypeAlias = Callable[[str, GovernanceKeyRecord, HistoricalResourceRecord], str | None]
 
 _LATEST_SNAPSHOT_KEY: Final[str] = "gov:snapshot:latest"
 _SNAPSHOT_VERSION_KEY_PREFIX: Final[str] = "gov:snapshot:v:"
@@ -141,7 +142,14 @@ class WorkspaceGovernanceManager:
         self._lock: Final[threading.RLock] = threading.RLock()
         self._token_hash_to_key_id: Final = dict[str, str]()
         self._token_hash_to_raw_eviction: Final = dict[str, str]()
+        self._historical_access_guards: Final = list[HistoricalAccessGuard]()
         self._snapshot: GovernanceConfigSnapshot = self._load_or_init_snapshot()
+
+    def register_historical_access_guard(self, guard: HistoricalAccessGuard) -> None:
+        """Register an additional live permission or security guard for historical access checks."""
+        with self._lock:
+            if guard not in self._historical_access_guards:
+                self._historical_access_guards.append(guard)
 
     def attach_user_api_key_cache(self, cache: object | None) -> None:
         """Attach proxy API key cache so revocations and rotations evict stale tokens immediately."""
@@ -826,6 +834,19 @@ class WorkspaceGovernanceManager:
                 "workspace_not_found",
                 f"Workspace '{resource.workspace_id}' does not exist.",
             )
+        with self._lock:
+            guards: Final[tuple[HistoricalAccessGuard, ...]] = tuple(self._historical_access_guards)
+        for guard in guards:
+            denial_reason: str | None = guard(request.actor_subject_id, key, resource)
+            if denial_reason is not None:
+                return HistoricalAccessCheckResponse(
+                    outcome=GovernanceDecisionOutcome.DENY,
+                    allowed=False,
+                    reason_code=denial_reason,
+                    resource_id=resource.resource_id,
+                    workspace_id=resource.workspace_id,
+                    key_id=key.key_id,
+                )
         effective: Final[EffectiveGovernancePolicy] = self.resolve_effective_policy(
             resource.workspace_id,
             key=key,

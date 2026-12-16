@@ -180,6 +180,14 @@ def enforce_workspace_credential_route_boundary(
                 "cross_workspace_access_forbidden",
                 f"Credential bound to '{key_record.workspace_id}' cannot access workspace '{requested_ws}'.",
             )
+        from litellm.proxy.auth.enterprise_iam.hooks import enforce_enterprise_iam_route_admission
+
+        enforce_enterprise_iam_route_admission(
+            route=route,
+            valid_token=valid_token,
+            key_record=key_record,
+            request=request,
+        )
 
 
 def _extract_provider_name(data: Mapping[str, object], model_name: str | None) -> str | None:
@@ -294,6 +302,15 @@ async def enforce_workspace_pre_call_governance(
             "workspace_inactive",
             f"Workspace '{key_record.workspace_id}' is inactive.",
         )
+
+    from litellm.proxy.auth.enterprise_iam.hooks import enforce_enterprise_iam_pre_call
+
+    enforce_enterprise_iam_pre_call(
+        route=route,
+        data=data,
+        valid_token=user_api_key_dict,
+        key_record=key_record,
+    )
 
     effective: Final[EffectiveGovernancePolicy] = gov_manager.resolve_effective_policy(
         key_record.workspace_id,

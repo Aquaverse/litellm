@@ -790,6 +790,17 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/governance/config/rollback",
             "/management/v1/governance/audit",
             "/management/v1/governance/health",
+            "/management/v1/iam/workload-trust",
+            "/management/v1/iam/workload-trust/{trust_id}",
+            "/management/v1/iam/sso/sessions",
+            "/management/v1/iam/scim/v2/users",
+            "/management/v1/iam/scim/v2/users/{subject_id}",
+            "/management/v1/iam/scim/v2/users/{subject_id}/sync",
+            "/management/v1/iam/personal-keys",
+            "/management/v1/iam/security-settings",
+            "/management/v1/iam/security-settings/{workspace_id}",
+            "/management/v1/iam/resources/access",
+            "/management/v1/iam/audit",
         ]
         + key_management_routes
         + mcp_management_routes
@@ -859,6 +870,7 @@ class LiteLLMRoutes(enum.Enum):
             "/public/artifact/upload",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
+            "/v1/iam/oauth/token-exchange",
         )
     )
 
