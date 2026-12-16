@@ -79,6 +79,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     user_api_key_auth,
     user_api_key_auth_websocket,
 )
+from litellm.proxy.catalog_routing import precheck_request_catalog_routing_raw_body
 from litellm.proxy.common_request_processing import (
     RESPONSES_SSE_FRAMING,
     ProxyBaseLLMRequestProcessing,
@@ -453,6 +454,7 @@ async def responses_api(
 
     native_data_generator: Final = partial(select_data_generator, responses_stream_errors=True)
     data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
+    precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
 
     # Check if polling via cache should be used for this request
     from litellm.proxy.response_polling.polling_handler import (

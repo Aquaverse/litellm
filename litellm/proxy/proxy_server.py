@@ -186,6 +186,12 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy.catalog_routing import (
+    CatalogModelsResponse,
+    build_callable_catalog_response,
+    build_public_catalog_response,
+    precheck_request_catalog_routing_raw_body,
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -12975,6 +12981,7 @@ async def model_list(
     scope: str | None = None,
     healthy_only: bool | None = False,
     client_version: str | None = None,
+    include_catalog: bool | None = False,
 ):
     """
     Use `/model/info` - to get detailed model information, example - pricing, mode, etc.
@@ -13204,9 +13211,56 @@ async def model_list(
             ),
         )
 
+    if include_catalog:
+        catalog_resp: Final = build_callable_catalog_response(
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            team_id=team_id,
+        )
+        by_id: Final = {entry.id: entry.model_dump(mode="json") for entry in catalog_resp.data}
+        enriched_rows: Final = [
+            {**row, **({"catalog_metadata": by_id[row["id"]]} if row.get("id") in by_id else {})} for row in listing
+        ]
+        return {
+            "data": enriched_rows,
+            "object": "list",
+            "view": catalog_resp.view,
+            "catalog_version": catalog_resp.catalog_version,
+            "pricing_version": catalog_resp.pricing_version,
+        }
+
     return dict(
         data=list(listing),
         object="list",
+    )
+
+
+@router.get(
+    "/v1/catalog/models",
+    dependencies=[Depends(user_api_key_auth)],
+    tags=["model management"],
+    response_model=CatalogModelsResponse,
+)
+@management_endpoint_span_wrapper
+async def catalog_models(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    view: Literal["callable", "public"] = "callable",
+    team_id: str | None = None,
+) -> CatalogModelsResponse:
+    if view == "public":
+        return build_public_catalog_response(
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        )
+    return build_callable_catalog_response(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        team_id=team_id,
     )
 
 
@@ -13482,6 +13536,7 @@ async def chat_completion(
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data: Final = await read_request_body(request=request)
+    precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
     if user_api_key_dict is not None:
         if not isinstance(data.get("metadata"), dict):
             # Covers both missing and JSON-string metadata (multipart /
@@ -13771,6 +13826,7 @@ async def embeddings(
 """
     global proxy_logging_obj
     data: Final = await read_request_body(request=request)
+    precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
         ### HANDLE TOKEN ARRAY INPUT DECODING ###
