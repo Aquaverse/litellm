@@ -192,12 +192,22 @@ def messages_without_rejected_reasoning(
     )
 
 
+def _stage_a_forbids_reasoning_strip(completion_kwargs: _CompletionKwargs) -> bool:
+    for meta_key in ("litellm_metadata", "metadata"):
+        meta_map = as_str_mapping(completion_kwargs.get(meta_key))
+        if meta_map is not None and meta_map.get("_stage_a_forbid_silent_reasoning_strip") is True:
+            return True
+    return False
+
+
 def _messages_without_rejected_reasoning(
     messages: _AnthropicMessages,
     error: litellm.BadRequestError,
     completion_kwargs: _CompletionKwargs,
     sent_encrypted_reasoning: bool,
 ) -> "_AnthropicMessages | None":
+    if _stage_a_forbids_reasoning_strip(completion_kwargs):
+        return None
     return messages_without_rejected_reasoning(
         messages,
         error,
