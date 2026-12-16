@@ -50,6 +50,7 @@ from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverC
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
+from litellm.proxy.spend_tracking.cost_attribution.models import COST_ATTRIBUTION_MANAGEMENT_ROUTES
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
 )
@@ -784,15 +785,7 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/billing-quarantine/write-off",
             "/management/v1/billing-quarantine/alerts",
             "/management/v1/billing-quarantine/adjustments",
-            "/management/v1/cost-attribution/inspection-budgets",
-            "/management/v1/cost-attribution/pre-admission-rejections",
-            "/management/v1/cost-attribution/internal-inspections",
-            "/management/v1/cost-attribution/generations",
-            "/management/v1/cost-attribution/generations/{generation_id}/outcome",
-            "/management/v1/cost-attribution/generations/{generation_id}/receipt",
-            "/management/v1/cost-attribution/attempts",
-            "/management/v1/cost-attribution/attempts/settle",
-            "/management/v1/analytics/cost-attribution/summary",
+            *COST_ATTRIBUTION_MANAGEMENT_ROUTES,
         ]
         + key_management_routes
         + mcp_management_routes

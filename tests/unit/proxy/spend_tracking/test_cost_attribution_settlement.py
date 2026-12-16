@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Final
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.analytics_endpoints.cost_attribution_endpoints import router as cost_attribution_router
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -40,8 +42,18 @@ from litellm.proxy.spend_tracking.cost_attribution import (
     enforce_pre_call_internal_inspection,
     get_cost_attribution_coordinator,
     inspect_response_for_attribution,
+    maybe_record_disconnect_attribution,
+    maybe_record_pre_admission_rejection,
+    maybe_record_upstream_failure_attribution,
+    maybe_run_pre_call_attribution_checks,
+    record_finalized_response_attribution,
     reset_cost_attribution_coordinator,
+    set_cost_attribution_coordinator,
 )
+from litellm.proxy.spend_tracking.cost_finalization import finalize_response_cost
+from litellm.types.utils import ModelResponse, Usage
+
+_FIXED_TEST_TIME: Final[datetime] = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
@@ -88,7 +100,9 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
         )
     )
 
-    # Gen 1: V1 internal inspection + primary failure + fallback success -> 1 generation, 2 attempts, 1 inspection.
+    synthetic_api_key: Final[str] = "-".join(("sk", "runtime", "redaction", "probe"))
+    synthetic_bearer: Final[str] = " ".join(("Bearer", synthetic_api_key))
+
     _ = enforce_pre_call_internal_inspection(
         inspection_id="insp-1",
         scope_id="ws-finops",
@@ -111,14 +125,23 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
                 "environment": "prod",
                 "prompt": "Sensitive prompt text must be redacted",
                 "messages": [{"role": "user", "content": "secret customer text"}],
-                "api_key": "sk-secret-value-never-log",
+                "api_key": synthetic_api_key,
+                "x-api-key": synthetic_api_key,
+                "private-key": "pem-material",
+                "cookie": "session_id=abc",
+                "custom_header": synthetic_bearer,
             },
             created_at_epoch=100.0,
         )
     )
     assert gen1.redacted_metadata["request_tag"] == "invoice-summary"
     assert gen1.redacted_metadata["prompt"] == "***REDACTED***"
+    assert gen1.redacted_metadata["messages"] == "***REDACTED***"
     assert gen1.redacted_metadata["api_key"] == "***REDACTED***"
+    assert gen1.redacted_metadata["x-api-key"] == "***REDACTED***"
+    assert gen1.redacted_metadata["private-key"] == "***REDACTED***"
+    assert gen1.redacted_metadata["cookie"] == "***REDACTED***"
+    assert gen1.redacted_metadata["custom_header"] == "***REDACTED***"
 
     _ = coord.record_attempt(
         AttemptRecordCreateRequest(
@@ -153,7 +176,6 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
         )
     )
 
-    # Gen 2: V1 internal inspection + Response Cache Hit -> 0 business attempts, 0 customer charge, 0 upstream tokens.
     _ = enforce_pre_call_internal_inspection(
         inspection_id="insp-2",
         scope_id="ws-finops",
@@ -185,7 +207,6 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
         )
     assert cache_att_exc.value.status_code == 409
 
-    # Gen 3: Customer BYOK call -> $0 gateway customer charge, $0.0080 external vendor estimate.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-3-byok",
@@ -217,7 +238,6 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
     assert byok_att.confirmed_customer_total_payable_nanos == 0
     assert byok_att.byok_external_vendor_estimate_nanos == 8_000_000
 
-    # Gen 4: Timeout / unknown reconciliation -> provisional estimate (NEVER 0) in pending_reconciliation.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-4-pending",
@@ -246,7 +266,6 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
     assert pending_att.provisional_pending_estimate_nanos == 15_000_000
     assert pending_att.customer_payable_display == "provisional:0.015"
 
-    # Detector failure and platform inspection budget exhaustion fail closed prior to cache/model.
     with pytest.raises(HTTPException) as failed_insp_exc:
         _ = enforce_pre_call_internal_inspection(
             inspection_id="insp-fail",
@@ -273,7 +292,6 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
         )
     assert budget_insp_exc.value.status_code == 429
 
-    # On-Prem License edition records 0 gateway payable while tracking vendor estimate cleanly.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-onprem-1",
@@ -325,13 +343,15 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
     assert summary.totals.has_pending_reconciliation is True
     assert summary.totals.overall_customer_cost_display == "confirmed:0.006+provisional:0.015"
     assert summary.totals.platform_zero_completion_absorbed_nanos == 2_500_000
-    assert summary.totals.byok_external_vendor_estimate_nanos == 8_500_000 + 8_000_000
+    assert summary.totals.byok_external_vendor_estimate_nanos == 8_000_000
 
-    # Verify HTTP receipts strip sensitive prompt/api_key fields while separating layer totals.
     receipt_res1: Final = client.get("/management/v1/cost-attribution/generations/gen-1/receipt")
     assert receipt_res1.status_code == 200
-    assert "sk-secret-value-never-log" not in receipt_res1.text
+    assert synthetic_api_key not in receipt_res1.text
     assert "Sensitive prompt text must be redacted" not in receipt_res1.text
+    assert "secret customer text" not in receipt_res1.text
+    assert "pem-material" not in receipt_res1.text
+    assert "session_id=abc" not in receipt_res1.text
     receipt1: Final[LocalObservabilityReceipt] = LocalObservabilityReceipt.model_validate_json(receipt_res1.text)
     assert receipt1.internal_inspection_count == 1
     assert receipt1.platform_internal_inspection_cost_nanos == 400_000
@@ -339,6 +359,7 @@ def test_ac1_four_layer_attribution_cache_byok_pending_and_inspection_budget() -
     assert receipt1.actual_providers == ("openai", "anthropic")
     assert receipt1.confirmed_customer_payable_nanos == 6_000_000
     assert receipt1.platform_zero_completion_absorbed_nanos == 2_500_000
+    assert receipt1.byok_external_vendor_estimate_nanos == 0
 
     receipt_cache_res: Final = client.get("/management/v1/cost-attribution/generations/gen-2-cache/receipt")
     assert receipt_cache_res.status_code == 200
@@ -365,7 +386,6 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
     """AC-2: Verify RV2-10 exact rates across 9+1 refusal, all refusals, N=0, and schema validity."""
     coord: Final[CostAttributionCoordinator] = get_cost_attribution_coordinator()
 
-    # Case A: N = 0 with only pre-admission rejections and internal inspections -> N/A.
     _ = coord.record_pre_admission_rejection(
         PreAdmissionRejectionCreateRequest(
             rejection_id="rej-1",
@@ -393,7 +413,6 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
     assert zero_summary.quality_metrics.refusal_rate_pct == "N/A"
     assert zero_summary.quality_metrics.structured_usability_rate_pct == "N/A"
 
-    # Case B: 9 valid answers (including retry + cache hit) + 1 normal refusal + 2 pre-admission rejections -> 100/90/10.
     _ = coord.record_pre_admission_rejection(
         PreAdmissionRejectionCreateRequest(
             rejection_id="rej-9plus1-a",
@@ -412,7 +431,7 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
     )
     for idx in range(9):
         is_cache: bool = idx == 0
-        gen: object = coord.create_logical_generation(
+        _ = coord.create_logical_generation(
             LogicalGenerationCreateRequest(
                 generation_id=f"gen-ok-{idx}",
                 correlation_id=f"corr-ok-{idx}",
@@ -424,7 +443,6 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
                 ),
             )
         )
-        _ = gen
         if not is_cache:
             _ = coord.record_attempt(
                 AttemptRecordCreateRequest(
@@ -475,7 +493,6 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
     assert qm_9plus1.business_effective_answer_rate_pct == "90.0%"
     assert qm_9plus1.refusal_rate_pct == "10.0%"
 
-    # Case C: All refusals -> 100% / 0% / 100%.
     for idx in range(5):
         _ = coord.create_logical_generation(
             LogicalGenerationCreateRequest(
@@ -491,7 +508,6 @@ def test_ac2_rv2_10_refusal_completion_effective_answer_and_n_zero_formulas() ->
     assert summary_all_ref.quality_metrics.business_effective_answer_rate_pct == "0.0%"
     assert summary_all_ref.quality_metrics.refusal_rate_pct == "100.0%"
 
-    # Case D: Strict Schema usability + truncation + upstream error + pending window-end.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-schema-valid",
@@ -561,7 +577,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
     )
     coord: Final[CostAttributionCoordinator] = get_cost_attribution_coordinator()
 
-    # Scenario 1: Attempt 1 zero-output error + Attempt 2 fallback success -> ONLY Attempt 1 waived & hold released.
     q_att1: Final = q_coord.acquire_attempt(
         scope_id="ws-zci",
         request_id="req-fallback-1",
@@ -603,7 +618,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
         scope_id="ws-zci",
         monotonic_now=11_000.0,
     )
-    # Even after observation SLA window passes, unknown-cost hold stays pending until confirmation arrives.
     assert q_coord.get_attempt(q_att1.attempt_id).liability_status == AttemptLiabilityStatus.PENDING_RECONCILIATION
 
     settle1_receipt: Final[AttemptSettlementReceipt] = coord.settle_attempt(
@@ -623,7 +637,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
     assert settle1_receipt.attempt.platform_zero_completion_absorbed_nanos == 3_600_000
     assert settle1_receipt.quarantine_released_difference_nanos == 10_000_000
 
-    # Replay duplicate settlement webhook -> completely idempotent, zero counter mutation.
     replay_receipt: Final[AttemptSettlementReceipt] = coord.settle_attempt(
         AttemptSettleRequest(
             attempt_id="att-fb-1",
@@ -675,7 +688,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
     assert q_summary.settled_spend_nanos == 5_400_000
     assert q_summary.pending_reserved_nanos == 0
 
-    # Scenario 2: All attempts qualify -> customer payable 0 across generation.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-all-waived",
@@ -718,7 +730,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
     assert all_waived_receipt.confirmed_customer_payable_nanos == 0
     assert all_waived_receipt.platform_zero_completion_absorbed_nanos == 2_200_000
 
-    # Scenario 3: Non-qualifying matrix (refusal, reasoning-only, partial output error, tool call, media output).
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-non-waived",
@@ -805,7 +816,6 @@ def test_ac3_zero_completion_insurance_per_attempt_matrix_and_idempotency() -> N
         assert rec.confirmed_customer_total_payable_nanos == 1_500_000
         assert rec.platform_zero_completion_absorbed_nanos == 0
 
-    # Scenario 4: Zero-output waives model fee (input+output) ONLY, preserving executed auxiliary service fee.
     _ = coord.create_logical_generation(
         LogicalGenerationCreateRequest(
             generation_id="gen-aux-preserved",
@@ -918,3 +928,334 @@ def test_response_signal_extractor_and_view_only_rbac() -> None:
             request_data={},
         )
     assert blocked_post.value.status_code == 403
+
+
+def test_response_signal_extractor_edge_cases() -> None:
+    """Verify Responses API refusals, built-in tools, multi-choice inspection, text without usage, and NaN safety."""
+    responses_refusal: Final = inspect_response_for_attribution(
+        {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "refusal", "refusal": "Cannot comply with request"}],
+                }
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 0},
+        }
+    )
+    assert responses_refusal.is_refusal is True
+    assert responses_refusal.termination_kind == AttemptTerminationKind.REFUSAL_COMPLETION
+
+    builtin_tool: Final = inspect_response_for_attribution(
+        {
+            "status": "completed",
+            "output": [{"type": "web_search_call", "status": "completed"}],
+            "usage": {"input_tokens": 20, "output_tokens": 0},
+        }
+    )
+    assert builtin_tool.has_usable_tool_call is True
+    assert builtin_tool.termination_kind == AttemptTerminationKind.NORMAL_COMPLETION
+
+    multi_choice: Final = inspect_response_for_attribution(
+        {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": ""}},
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {"tool_calls": [{"id": "c2", "function": {"name": "search"}}]},
+                },
+            ],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 0},
+        }
+    )
+    assert multi_choice.has_usable_tool_call is True
+    assert multi_choice.termination_kind == AttemptTerminationKind.NORMAL_COMPLETION
+
+    empty_tool_shells: Final = inspect_response_for_attribution(
+        {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "", "tool_calls": [{}, None], "function_call": {}}}
+            ],
+            "usage": {"prompt_tokens": 15, "completion_tokens": 0},
+        }
+    )
+    assert empty_tool_shells.has_usable_tool_call is False
+    assert empty_tool_shells.termination_kind == AttemptTerminationKind.EMPTY_COMPLETION
+
+    text_no_usage: Final = inspect_response_for_attribution(
+        {"choices": [{"finish_reason": "stop", "message": {"content": "Final answer"}}]}
+    )
+    assert text_no_usage.has_visible_text is True
+    assert text_no_usage.termination_kind == AttemptTerminationKind.NORMAL_COMPLETION
+
+    nan_tokens: Final = inspect_response_for_attribution(
+        {
+            "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
+            "usage": {"prompt_tokens": float("nan"), "completion_tokens": float("inf")},
+        }
+    )
+    assert nan_tokens.prompt_tokens == 0
+    assert nan_tokens.completion_tokens == 0
+    assert nan_tokens.termination_kind == AttemptTerminationKind.EMPTY_COMPLETION
+
+
+@pytest.mark.asyncio
+async def test_finalized_response_attribution_and_live_proxy_hooks() -> None:
+    """Verify cost_finalization wiring, exact breakdown split, retry attempt IDs, and pre-call/failure hooks."""
+    coord: Final[CostAttributionCoordinator] = get_cost_attribution_coordinator()
+    _ = coord.configure_inspection_budget(
+        PlatformInspectionBudgetConfig(
+            scope_id="ws-live",
+            edition=DeploymentBillingEdition.SAAS,
+            max_inspection_budget_nanos=500_000,
+            max_inspection_calls=3,
+        )
+    )
+
+    record_finalized_response_attribution(
+        metadata={
+            "cost_attribution_generation_id": "gen-direct",
+            "cost_attribution_scope_id": "ws-live",
+            "correlation_id": "corr-direct",
+        },
+        response={
+            "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 100},
+        },
+        actual_model="gpt-4o",
+        actual_provider="openai",
+        total_cost_usd=0.015,
+        cost_breakdown={"input_cost": 0.004, "output_cost": 0.009, "tool_usage_cost": 0.002},
+        call_id="call-direct",
+        coordinator=coord,
+    )
+    direct_receipt: Final = coord.get_generation_receipt("gen-direct")
+    assert direct_receipt.outcome_status == GenerationOutcomeStatus.COMPLETED_VALID
+    assert direct_receipt.business_attempt_count == 1
+    assert direct_receipt.attempts[0].input_model_cost_nanos == 4_000_000
+    assert direct_receipt.attempts[0].output_model_cost_nanos == 9_000_000
+    assert direct_receipt.attempts[0].auxiliary_service_cost_nanos == 2_000_000
+
+    record_finalized_response_attribution(
+        metadata={"cost_attribution_generation_id": "gen-direct", "cost_attribution_scope_id": "ws-live"},
+        response={
+            "choices": [{"finish_reason": "stop", "message": {"content": "retry"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 300},
+        },
+        actual_model="claude-sonnet-4",
+        actual_provider="anthropic",
+        total_cost_usd=0.008,
+        call_id="call-direct",
+        coordinator=coord,
+    )
+    retried_receipt: Final = coord.get_generation_receipt("gen-direct")
+    assert retried_receipt.business_attempt_count == 2
+    assert retried_receipt.attempts[0].attempt_id != retried_receipt.attempts[1].attempt_id
+    assert retried_receipt.attempts[1].input_model_cost_nanos == 2_000_000
+    assert retried_receipt.attempts[1].output_model_cost_nanos == 6_000_000
+
+    token: Final = UserAPIKeyAuth(user_id="live-user", team_id="ws-live")
+    maybe_record_pre_admission_rejection(
+        request_body={"model": "gpt-4o", "metadata": {"cost_attribution_scope_id": "ws-live"}},
+        valid_token=token,
+        call_id="call-rej-live",
+        exc=HTTPException(status_code=429, detail="rate limited"),
+        coordinator=coord,
+    )
+
+    with pytest.raises(HTTPException) as failed_pre_call:
+        _ = maybe_run_pre_call_attribution_checks(
+            request_body={
+                "model": "gpt-4o",
+                "metadata": {
+                    "cost_attribution_scope_id": "ws-live",
+                    "cost_attribution_internal_inspection": {
+                        "inspection_id": "insp-live-fail",
+                        "classifier_model": "guard-v1",
+                        "tokens_used": 10,
+                        "platform_cost_nanos": 50_000,
+                        "succeeded": False,
+                        "failure_reason": "detector_down",
+                    },
+                },
+            },
+            valid_token=token,
+            call_id="call-blocked-live",
+            requested_model="gpt-4o",
+            coordinator=coord,
+        )
+    assert failed_pre_call.value.status_code == 503
+    assert not coord.has_generation("gen_call-blocked-live")
+
+    admitted_gen: Final = maybe_run_pre_call_attribution_checks(
+        request_body={
+            "model": "gpt-4o",
+            "metadata": {
+                "cost_attribution_scope_id": "ws-live",
+                "cost_attribution_internal_inspection": {
+                    "inspection_id": "insp-live-ok",
+                    "classifier_model": "guard-v1",
+                    "tokens_used": 25,
+                    "platform_cost_nanos": 100_000,
+                    "succeeded": True,
+                },
+            },
+        },
+        valid_token=token,
+        call_id="call-live-1",
+        requested_model="gpt-4o",
+        coordinator=coord,
+    )
+    assert admitted_gen is not None
+    assert admitted_gen.generation_id == "gen_call-live-1"
+
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=_FIXED_TEST_TIME.timestamp(),
+        litellm_call_id="call-live-1",
+        function_id="fn-live-1",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        litellm_params={
+            "metadata": {
+                "cost_attribution_scope_id": "ws-live",
+                "requester_metadata": {"cost_attribution_scope_id": "ws-live"},
+            }
+        },
+        optional_params={},
+    )
+    live_response: Final = ModelResponse(
+        model="gpt-4o",
+        usage=Usage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+    )
+    live_response._hidden_params["response_cost"] = 0.006
+    finalized: Final = await finalize_response_cost(logging_obj, live_response, None, _FIXED_TEST_TIME)
+    assert finalized is not None
+    live_receipt: Final = coord.get_generation_receipt("gen_call-live-1")
+    assert live_receipt.outcome_status == GenerationOutcomeStatus.COMPLETED_VALID
+    assert live_receipt.business_attempt_count == 1
+    assert live_receipt.internal_inspection_count == 1
+    assert live_receipt.confirmed_customer_payable_nanos == 6_000_000
+
+    record_finalized_response_attribution(
+        metadata={"cost_attribution_generation_id": "gen-cache-live", "cost_attribution_scope_id": "ws-live"},
+        response={},
+        actual_model="gpt-4o",
+        actual_provider="response_cache",
+        total_cost_usd=0.0,
+        cache_hit=True,
+        call_id="call-cache-live",
+        coordinator=coord,
+    )
+    cache_live: Final = coord.get_generation_receipt("gen-cache-live")
+    assert cache_live.cache_hit is True
+    assert cache_live.business_attempt_count == 0
+    assert cache_live.outcome_status == GenerationOutcomeStatus.COMPLETED_CACHE_HIT
+
+    _ = maybe_run_pre_call_attribution_checks(
+        request_body={"model": "gpt-4o", "metadata": {"cost_attribution_scope_id": "ws-live"}},
+        valid_token=token,
+        call_id="call-fail-live",
+        requested_model="gpt-4o",
+        coordinator=coord,
+    )
+    maybe_record_upstream_failure_attribution(
+        request_body={"model": "gpt-4o", "metadata": {"cost_attribution_scope_id": "ws-live"}},
+        valid_token=token,
+        call_id="call-fail-live",
+        actual_model="gpt-4o",
+        exc=RuntimeError("upstream 502"),
+        coordinator=coord,
+    )
+    fail_live: Final = coord.get_generation_receipt("gen_call-fail-live")
+    assert fail_live.outcome_status == GenerationOutcomeStatus.UPSTREAM_FILTER_OR_ERROR
+    assert fail_live.attempts[0].zero_completion_waived is True
+
+    _ = maybe_run_pre_call_attribution_checks(
+        request_body={"model": "gpt-4o", "metadata": {"cost_attribution_scope_id": "ws-live"}},
+        valid_token=token,
+        call_id="call-disc-live",
+        requested_model="gpt-4o",
+        coordinator=coord,
+    )
+    maybe_record_disconnect_attribution(
+        call_id="call-disc-live",
+        budget_reservation={"request_id": "call-disc-live"},
+        coordinator=coord,
+    )
+    disc_live: Final = coord.get_generation_receipt("gen_call-disc-live")
+    assert disc_live.outcome_status == GenerationOutcomeStatus.STREAM_DISCONNECT
+    assert disc_live.attempts[0].accounting_status == SettlementAccountingStatus.PENDING_RECONCILIATION
+
+    live_summary: Final = coord.build_analytics_summary(scope_id="ws-live")
+    assert live_summary.quality_metrics.pre_admission_rejection_count == 1
+
+
+def test_bounded_eviction_and_custom_coordinator_preservation() -> None:
+    """Verify settled generation eviction preserves pending generations, inspection totals, and custom singletons."""
+    custom_q: Final = BudgetQuarantineCoordinator()
+    custom_coord: Final = CostAttributionCoordinator(
+        quarantine_coordinator=custom_q,
+        max_retained_generations=2,
+    )
+    set_cost_attribution_coordinator(custom_coord)
+    assert get_cost_attribution_coordinator() is custom_coord
+
+    _ = custom_coord.configure_inspection_budget(
+        PlatformInspectionBudgetConfig(
+            scope_id="ws-evict",
+            max_inspection_budget_nanos=1_000_000,
+            max_inspection_calls=10,
+        )
+    )
+    _ = custom_coord.execute_or_record_internal_inspection(
+        InternalInspectionRecordRequest(
+            inspection_id="insp-ev-1",
+            scope_id="ws-evict",
+            correlation_id="corr-ev-1",
+            classifier_model="guard-v1",
+            tokens_used=50,
+            platform_cost_nanos=200_000,
+        )
+    )
+    _ = custom_coord.create_logical_generation(
+        LogicalGenerationCreateRequest(
+            generation_id="gen-ev-1",
+            correlation_id="corr-ev-1",
+            scope_id="ws-evict",
+            requested_model="gpt-4o",
+            outcome_status=GenerationOutcomeStatus.COMPLETED_VALID,
+        )
+    )
+    _ = custom_coord.create_logical_generation(
+        LogicalGenerationCreateRequest(
+            generation_id="gen-ev-pending",
+            correlation_id="corr-ev-pending",
+            scope_id="ws-evict",
+            requested_model="gpt-4o",
+            outcome_status=GenerationOutcomeStatus.IN_FLIGHT_PENDING,
+        )
+    )
+    _ = custom_coord.create_logical_generation(
+        LogicalGenerationCreateRequest(
+            generation_id="gen-ev-2",
+            correlation_id="corr-ev-2",
+            scope_id="ws-evict",
+            requested_model="gpt-4o",
+            outcome_status=GenerationOutcomeStatus.COMPLETED_VALID,
+        )
+    )
+
+    assert not custom_coord.has_generation("gen-ev-1")
+    assert custom_coord.has_generation("gen-ev-pending")
+    assert custom_coord.has_generation("gen-ev-2")
+    budget_state: Final = custom_coord.get_inspection_budget_state("ws-evict")
+    assert budget_state is not None
+    assert budget_state.consumed_budget_nanos == 200_000
+    assert budget_state.executed_calls == 1

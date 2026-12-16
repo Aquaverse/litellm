@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import Enum
-from typing import Final
+from typing import Annotated, Final, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from litellm.proxy.spend_tracking.budget_quarantine.models import DeploymentBillingEdition
+
+NonEmptyStr: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+FiniteEpoch: TypeAlias = Annotated[float, Field(allow_inf_nan=False, ge=0.0)]
 
 COST_ATTRIBUTION_MANAGEMENT_ROUTES: Final[tuple[str, ...]] = (
     "/management/v1/cost-attribution/inspection-budgets",
@@ -81,7 +84,7 @@ class PlatformInspectionBudgetConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    scope_id: str
+    scope_id: NonEmptyStr
     edition: DeploymentBillingEdition = DeploymentBillingEdition.SAAS
     max_inspection_budget_nanos: int | None = Field(default=None, ge=0)
     max_inspection_calls: int | None = Field(default=None, ge=0)
@@ -102,12 +105,12 @@ class PreAdmissionRejectionCreateRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    rejection_id: str
-    scope_id: str
-    correlation_id: str
-    reason_code: str
-    stage: str = "pre_admission"
-    timestamp_epoch: float | None = None
+    rejection_id: NonEmptyStr
+    scope_id: NonEmptyStr
+    correlation_id: NonEmptyStr
+    reason_code: NonEmptyStr
+    stage: NonEmptyStr = "pre_admission"
+    timestamp_epoch: FiniteEpoch | None = None
 
 
 class PreAdmissionRejectionRecord(BaseModel):
@@ -128,17 +131,17 @@ class InternalInspectionRecordRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    inspection_id: str
-    scope_id: str
-    correlation_id: str
-    generation_id: str | None = None
-    stage: str = "pre_call_dual_check"
-    classifier_model: str
+    inspection_id: NonEmptyStr
+    scope_id: NonEmptyStr
+    correlation_id: NonEmptyStr
+    generation_id: NonEmptyStr | None = None
+    stage: NonEmptyStr = "pre_call_dual_check"
+    classifier_model: NonEmptyStr
     tokens_used: int = Field(ge=0)
     platform_cost_nanos: int = Field(ge=0)
     succeeded: bool = True
-    failure_reason: str | None = None
-    timestamp_epoch: float | None = None
+    failure_reason: NonEmptyStr | None = None
+    timestamp_epoch: FiniteEpoch | None = None
 
 
 class InternalInspectionCostRecord(BaseModel):
@@ -164,17 +167,17 @@ class LogicalGenerationCreateRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    generation_id: str
-    correlation_id: str
-    scope_id: str
+    generation_id: NonEmptyStr
+    correlation_id: NonEmptyStr
+    scope_id: NonEmptyStr
     edition: DeploymentBillingEdition = DeploymentBillingEdition.SAAS
-    requested_model: str
+    requested_model: NonEmptyStr
     strict_schema_requested: bool = False
     cache_hit: bool = False
     schema_validated: bool | None = None
     outcome_status: GenerationOutcomeStatus = GenerationOutcomeStatus.IN_FLIGHT_PENDING
     metadata: Mapping[str, object] = Field(default_factory=dict)
-    created_at_epoch: float | None = None
+    created_at_epoch: FiniteEpoch | None = None
 
 
 class LogicalGenerationRecord(BaseModel):
@@ -203,7 +206,7 @@ class GenerationOutcomeUpdateRequest(BaseModel):
 
     outcome_status: GenerationOutcomeStatus
     schema_validated: bool | None = None
-    updated_at_epoch: float | None = None
+    updated_at_epoch: FiniteEpoch | None = None
 
 
 class AttemptRecordCreateRequest(BaseModel):
@@ -211,12 +214,12 @@ class AttemptRecordCreateRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    attempt_id: str
-    generation_id: str
-    quarantine_attempt_id: str | None = None
-    actual_model: str
-    actual_provider: str
-    pricing_version: str = "v1"
+    attempt_id: NonEmptyStr
+    generation_id: NonEmptyStr
+    quarantine_attempt_id: NonEmptyStr | None = None
+    actual_model: NonEmptyStr
+    actual_provider: NonEmptyStr
+    pricing_version: NonEmptyStr = "v1"
     credential_source: CredentialFundingSource = CredentialFundingSource.PLATFORM_MANAGED
     reserved_upper_bound_nanos: int = Field(default=0, ge=0)
     usage_confirmed: bool = False
@@ -231,8 +234,8 @@ class AttemptRecordCreateRequest(BaseModel):
     input_model_cost_nanos: int | None = Field(default=None, ge=0)
     output_model_cost_nanos: int | None = Field(default=None, ge=0)
     auxiliary_service_cost_nanos: int = Field(default=0, ge=0)
-    settlement_event_id: str | None = None
-    created_at_epoch: float | None = None
+    settlement_event_id: NonEmptyStr | None = None
+    created_at_epoch: FiniteEpoch | None = None
 
 
 class AttemptSettleRequest(BaseModel):
@@ -240,8 +243,8 @@ class AttemptSettleRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    attempt_id: str
-    settlement_event_id: str
+    attempt_id: NonEmptyStr
+    settlement_event_id: NonEmptyStr
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
@@ -253,7 +256,7 @@ class AttemptSettleRequest(BaseModel):
     input_model_cost_nanos: int = Field(ge=0)
     output_model_cost_nanos: int = Field(ge=0)
     auxiliary_service_cost_nanos: int = Field(default=0, ge=0)
-    settled_at_epoch: float | None = None
+    settled_at_epoch: FiniteEpoch | None = None
 
 
 class AttemptAttributionRecord(BaseModel):

@@ -245,6 +245,12 @@ from litellm.proxy.route_llm_request import (
 )
 from litellm.proxy.spend_tracking.budget_quarantine import should_preserve_reservation_on_cancel
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
+from litellm.proxy.spend_tracking.cost_attribution import (
+    maybe_record_disconnect_attribution,
+    maybe_record_pre_admission_rejection,
+    maybe_record_upstream_failure_attribution,
+    maybe_run_pre_call_attribution_checks,
+)
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
@@ -4565,38 +4571,58 @@ class ProxyBaseLLMRequestProcessing:
         )
         self._debug_log_request_payload()
 
-        if skip_pre_call_logic:
-            logging_obj = (
-                cast(  # cast-ok: pre-call processing stores Logging; preserve the existing duck-typed boundary
-                    LiteLLMLoggingObj | None, _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        try:
+            if skip_pre_call_logic:
+                logging_obj = (
+                    cast(  # cast-ok: pre-call processing stores Logging; preserve the existing duck-typed boundary
+                        LiteLLMLoggingObj | None, _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+                    )
                 )
-            )
-            if logging_obj is None:
-                raise ValueError(
-                    "skip_pre_call_logic=True requires litellm_logging_obj to be set in data. "
-                    "Ensure common_processing_pre_call_logic was called before using this parameter."
+                if logging_obj is None:
+                    raise ValueError(
+                        "skip_pre_call_logic=True requires litellm_logging_obj to be set in data. "
+                        "Ensure common_processing_pre_call_logic was called before using this parameter."
+                    )
+                self.route_type = route_type
+            else:
+                self.data, logging_obj = await self._pre_call_with_fallbacks(
+                    request=request,
+                    general_settings=general_settings,
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_dict=user_api_key_dict,
+                    version=version,
+                    proxy_config=proxy_config,
+                    user_model=user_model,
+                    user_temperature=user_temperature,
+                    user_request_timeout=user_request_timeout,
+                    user_max_tokens=user_max_tokens,
+                    user_api_base=user_api_base,
+                    model=model,
+                    route_type=route_type,
+                    llm_router=llm_router,
                 )
-            self.route_type = route_type
-        else:
-            self.data, logging_obj = await self._pre_call_with_fallbacks(
-                request=request,
-                general_settings=general_settings,
-                proxy_logging_obj=proxy_logging_obj,
-                user_api_key_dict=user_api_key_dict,
-                version=version,
-                proxy_config=proxy_config,
-                user_model=user_model,
-                user_temperature=user_temperature,
-                user_request_timeout=user_request_timeout,
-                user_max_tokens=user_max_tokens,
-                user_api_base=user_api_base,
-                model=model,
-                route_type=route_type,
-                llm_router=llm_router,
-            )
-            phase_event("litellm.request.pre_call_completed")
+                phase_event("litellm.request.pre_call_completed")
 
-        await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
+            await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
+        except Exception as pre_adm_exc:
+            maybe_record_pre_admission_rejection(
+                request_body=_REQUEST_FIELDS.validate_python(
+                    self.data  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # self.data is the untyped request dict
+                ),
+                valid_token=user_api_key_dict,
+                call_id=self.litellm_call_id or "",
+                exc=pre_adm_exc,
+            )
+            raise
+
+        _ = maybe_run_pre_call_attribution_checks(
+            request_body=_REQUEST_FIELDS.validate_python(
+                self.data  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # self.data is the untyped request dict
+            ),
+            valid_token=user_api_key_dict,
+            call_id=logging_obj.litellm_call_id or self.litellm_call_id or "",
+            requested_model=requested_model_from_client,
+        )
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
@@ -5415,6 +5441,12 @@ class ProxyBaseLLMRequestProcessing:
     ) -> None:
         raw_reservation: Final = getattr(user_api_key_dict, "budget_reservation", None)
         if should_preserve_reservation_on_cancel(raw_reservation):
+            maybe_record_disconnect_attribution(
+                call_id=getattr(user_api_key_dict, "request_id", None),
+                budget_reservation=_REQUEST_FIELDS.validate_python(raw_reservation)
+                if isinstance(raw_reservation, Mapping)
+                else None,
+            )
             return
         from litellm.proxy.spend_tracking.budget_reservation import (
             release_budget_reservation_on_cancel,
@@ -5972,7 +6004,18 @@ class ProxyBaseLLMRequestProcessing:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
-        billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        validated_req_data: Final[Mapping[str, object]] = _REQUEST_FIELDS.validate_python(
+            self.data  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # self.data is the untyped request dict
+        )
+        raw_req_model: Final[object] = validated_req_data.get("model")
+        maybe_record_upstream_failure_attribution(
+            request_body=validated_req_data,
+            valid_token=user_api_key_dict,
+            call_id=self.litellm_call_id or "",
+            actual_model=raw_req_model if isinstance(raw_req_model, str) else None,
+            exc=answered,
+        )
+        billing_logging_obj: Final = validated_req_data.get("litellm_logging_obj")
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
@@ -6210,15 +6253,24 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
-                release_target: Final = (
-                    None
-                    if user_api_key_dict is None
-                    or (
-                        not (success_event_owns_slot_release or stream_refused)
-                        and should_preserve_reservation_on_cancel(user_api_key_dict.budget_reservation)
-                    )
-                    else user_api_key_dict
+                preserve_quarantine: Final[bool] = (
+                    user_api_key_dict is not None
+                    and not (success_event_owns_slot_release or stream_refused)
+                    and should_preserve_reservation_on_cancel(user_api_key_dict.budget_reservation)
                 )
+                if preserve_quarantine and user_api_key_dict is not None:
+                    raw_res: Final[object] = user_api_key_dict.budget_reservation
+                    maybe_record_disconnect_attribution(
+                        call_id=(
+                            logging_obj.litellm_call_id
+                            if logging_obj is not None
+                            else request_litellm_call_id(request_data)
+                        ),
+                        budget_reservation=_REQUEST_FIELDS.validate_python(raw_res)
+                        if isinstance(raw_res, Mapping)
+                        else None,
+                    )
+                release_target: Final = None if user_api_key_dict is None or preserve_quarantine else user_api_key_dict
                 if not success_event_owns_slot_release and proxy_logging_obj is not None and release_target is not None:
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(

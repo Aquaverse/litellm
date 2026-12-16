@@ -6,6 +6,10 @@ from litellm.proxy.spend_tracking.cost_attribution.hooks import (
     ResponseAttributionSignals,
     enforce_pre_call_internal_inspection,
     inspect_response_for_attribution,
+    maybe_record_disconnect_attribution,
+    maybe_record_pre_admission_rejection,
+    maybe_record_upstream_failure_attribution,
+    maybe_run_pre_call_attribution_checks,
     record_finalized_response_attribution,
 )
 from litellm.proxy.spend_tracking.cost_attribution.ledger import (
@@ -80,6 +84,10 @@ __all__ = [
     "evaluate_zero_completion_settlement",
     "get_cost_attribution_coordinator",
     "inspect_response_for_attribution",
+    "maybe_record_disconnect_attribution",
+    "maybe_record_pre_admission_rejection",
+    "maybe_record_upstream_failure_attribution",
+    "maybe_run_pre_call_attribution_checks",
     "record_finalized_response_attribution",
     "reset_cost_attribution_coordinator",
     "sanitize_attribution_metadata",

@@ -120,7 +120,7 @@ def evaluate_zero_completion_settlement(
             confirmed_customer_auxiliary_payable_nanos=auxiliary_service_cost_nanos,
             confirmed_customer_total_payable_nanos=actual_model_cost_nanos + auxiliary_service_cost_nanos,
             platform_zero_completion_absorbed_nanos=0,
-            byok_external_vendor_estimate_nanos=actual_model_cost_nanos,
+            byok_external_vendor_estimate_nanos=0,
         )
 
     waiver_reason: Final[str] = (
@@ -136,5 +136,5 @@ def evaluate_zero_completion_settlement(
         confirmed_customer_auxiliary_payable_nanos=auxiliary_service_cost_nanos,
         confirmed_customer_total_payable_nanos=auxiliary_service_cost_nanos,
         platform_zero_completion_absorbed_nanos=actual_model_cost_nanos,
-        byok_external_vendor_estimate_nanos=actual_model_cost_nanos,
+        byok_external_vendor_estimate_nanos=0,
     )

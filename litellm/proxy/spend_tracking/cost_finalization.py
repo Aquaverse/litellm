@@ -11,6 +11,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.finalization import FinalizedCost, PreparedCost, finalize_cost
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.hooks.search_free_tier import SharedCounter, allocate_search_free_tier
+from litellm.proxy.spend_tracking.cost_attribution import record_finalized_response_attribution
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin,
     request_customer_attribution,
@@ -60,6 +61,42 @@ async def finalize_response_cost(
         return None
 
 
+def _bridge_cost_attribution(
+    *,
+    logging_obj: Logging,
+    response: object,
+    payload: StandardLoggingPayload,
+    price_known: bool,
+    finalized: FinalizedCost,
+) -> None:
+    try:
+        raw_meta: Final[Mapping[str, object]] = _request_fields(payload["metadata"])
+        req_meta: Final[Mapping[str, object]] = _request_fields(raw_meta.get("requester_metadata"))
+        merged_meta: Final[Mapping[str, object]] = {**raw_meta, **req_meta}
+        actual_model: Final[str] = str(payload["model"] or "unknown")
+        actual_provider: Final[str] = str(payload["custom_llm_provider"] or "unknown")
+        requested_model: Final[str] = str(payload["model_group"] or actual_model)
+        call_id: Final[str | None] = logging_obj.litellm_call_id or payload["litellm_call_id"] or payload["id"]
+        record_finalized_response_attribution(
+            metadata=merged_meta,
+            response=response,
+            actual_model=actual_model,
+            actual_provider=actual_provider,
+            total_cost_usd=finalized.amount,
+            cost_breakdown=finalized.breakdown,
+            call_id=call_id,
+            requested_model=requested_model,
+            cache_hit=bool(payload["cache_hit"]),
+            price_known=price_known,
+        )
+    except Exception:  # noqa: BLE001  # cost attribution must not interrupt finalized response delivery
+        verbose_proxy_logger.debug(
+            "Cost attribution bridge skipped for %s",
+            logging_obj.litellm_call_id,
+            exc_info=True,
+        )
+
+
 async def _finalize_response_cost(
     logging_obj: Logging,
     response: object,
@@ -88,13 +125,22 @@ async def _finalize_response_cost(
             _finish_finalization(logging_obj, {"usage": prepared.usage}, payload, amount, breakdown, counter, now)
         )
         try:
-            return await asyncio.shield(task)
+            finalized: Final = await asyncio.shield(task)
         except asyncio.CancelledError:
             while not task.done():
                 with suppress(asyncio.CancelledError):
                     await asyncio.shield(task)
             task.result()
             raise
+        else:
+            _bridge_cost_attribution(
+                logging_obj=logging_obj,
+                response=response,
+                payload=payload,
+                price_known=prepared.price_known,
+                finalized=finalized,
+            )
+            return finalized
 
 
 async def _finish_finalization(
