@@ -20,8 +20,14 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.enterprise_iam import ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES
+from litellm.proxy.credential_endpoints.byok import BYOK_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.spend_tracking.budget_quarantine import BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.spend_tracking.cost_attribution import COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES
+from litellm.proxy.workspace_governance import (
+    WORKSPACE_GOVERNANCE_VIEW_ONLY_BLOCKED_ROUTES,
+    enforce_workspace_credential_route_boundary,
+)
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -77,7 +83,10 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
+        *WORKSPACE_GOVERNANCE_VIEW_ONLY_BLOCKED_ROUTES,
+        *ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES,
         *BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES,
+        *BYOK_VIEW_ONLY_BLOCKED_ROUTES,
         *COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES,
     ]
 )
@@ -183,6 +192,7 @@ class RouteChecks:
         Check if management route is disabled and raise exception
         """
         RouteChecks.check_route_enabled(route)
+        enforce_workspace_credential_route_boundary(route=route, valid_token=valid_token, request=request)
         # Check if Virtual Key is allowed to call the route - Applies to all Roles
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=request)
         return True
