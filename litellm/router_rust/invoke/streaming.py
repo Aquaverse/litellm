@@ -946,6 +946,8 @@ def _mid_stream_continuation_eligible(
     from litellm.types.guardrails import GuardrailEventHooks
 
     core: Final = attempt.core
+    if attempt.request.get("_stage_a_protocol_active") is True:
+        return False
     if not core.enable_mid_stream_fallback_continuation:
         return False
     if not e.generated_content or e.emitted_disqualifying_content:
