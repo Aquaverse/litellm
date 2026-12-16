@@ -178,6 +178,14 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
+from litellm.proxy.catalog_routing import (
+    NoEligibleDeploymentError,
+    catalog_routing_headers_from_request_data,
+    finalize_catalog_routing_response,
+    precheck_request_catalog_routing_raw_body,
+    prepare_catalog_routing_request,
+    raise_http_for_no_eligible_deployment,
+)
 from litellm.proxy.common_utils.callback_utils import (
     get_logging_caching_headers,
     get_remaining_tokens_and_requests_from_request_data,
@@ -3684,6 +3692,7 @@ class ProxyBaseLLMRequestProcessing:
             logging_caching_headers: Final = get_logging_caching_headers(dict(request_data))
             if logging_caching_headers:
                 headers.update(logging_caching_headers)
+            headers.update(catalog_routing_headers_from_request_data(request_data))
 
         try:
             present: Final = {key: str(value) for key, value in headers.items() if value not in exclude_values}
@@ -3926,6 +3935,7 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(model, str):
             reject_url_valued_destination("model", model)
 
+        precheck_request_catalog_routing_raw_body(self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
         self.data["model"] = resolve_inference_model(
             self.data.get("model"),
             general_settings,
@@ -4046,6 +4056,14 @@ class ProxyBaseLLMRequestProcessing:
         enforce_extension_protocol_resolved_pre_call(
             route_type=route_type,
             data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
+            headers=request.headers,
+        )
+        await prepare_catalog_routing_request(
+            route_type=route_type,
+            data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
             general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
             headers=request.headers,
@@ -4740,6 +4758,8 @@ class ProxyBaseLLMRequestProcessing:
                                 await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
                         finally:
                             _close_completed_llm_stream_in_background(llm_call_task)
+                        if isinstance(error, NoEligibleDeploymentError):
+                            raise_http_for_no_eligible_deployment(error)
                         raise
                 finally:
                     del llm_responses
@@ -5011,6 +5031,15 @@ class ProxyBaseLLMRequestProcessing:
                 logging_obj=logging_obj,
                 general_settings=general_settings,
                 llm_router=llm_router,
+            )
+            response = finalize_catalog_routing_response(  # rebind-ok: attaches sanitized routing receipt
+                data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+                response=response,
+                logging_obj=logging_obj,
+                llm_router=llm_router,
+                general_settings=general_settings,
+                hidden_params=hidden_params,  # pyright: ignore[reportUnknownArgumentType]  # hidden_params is an untyped dict
+                headers=request.headers,
             )
             record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict

@@ -117,6 +117,7 @@ from .tiered_policy import (
     apply_segment_with_policy,
     detect_custom_category_spans,
     evaluate_policy_intersection,
+    policy_defines_explicit_action,
     prepare_structured_records_if_aggregated,
     process_structured_records_in_payload,
     resolve_effective_action,
@@ -746,10 +747,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
         profile: DeploymentRecipientProfile,
         call_type: str | None,
     ) -> None:
-        effective_raw: Final = (
+        raw_intersection: Final = (
             (snap.constraints.allowed_raw_entities & profile.allowed_raw_entities)
             if snap.constraints.allowed_raw_entities
             else profile.allowed_raw_entities
+        )
+        effective_raw: Final = (
+            frozenset(ent for ent in raw_intersection if not policy_defines_explicit_action(snap.effective_policy, ent))
+            if snap.effective_policy is not None and snap.effective_policy.enabled
+            else raw_intersection
         )
         effective_no_retention: Final = snap.constraints.no_retention or profile.no_retention
         if effective_raw == snap.applied_allowed_raw_entities and effective_no_retention == snap.applied_no_retention:
@@ -779,11 +785,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
             view.segments,
             blocked_vals,
             no_retention=effective_no_retention,
+            policy=snap.effective_policy,
         )
         for seg in view.segments:
             if seg.setter is None:
                 continue
-            new_text = anonymizer.replace(seg.text, seg.spans if seg.analyze else ())
+            new_text, _ = _replace_single_segment(seg, anonymizer, snap.effective_policy)
             if new_text != seg.text:
                 seg.setter(new_text)
 
@@ -932,12 +939,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
         view_segments: Sequence[TextSegment],
         policy: EffectiveRequestPolicy,
         constraints: RequestPrivacyConstraints,
-    ) -> frozenset[str]:
+    ) -> tuple[tuple[tuple[SpanTuple, ...], ...], frozenset[str], frozenset[str]]:
         if policy.enabled:
             for seg in all_segments:
                 if seg.analyze and seg.text.strip():
                     extra = detect_custom_category_spans(seg.text, policy)
                     seg.spans = _merge_spans_preserving_existing(seg.spans, extra)
+        detected_spans_per_seg: Final = tuple(seg.spans for seg in view_segments)
         detected_entity_types: Final = _collect_entity_types(all_segments)
         disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types
         if disallowed_hits:
@@ -945,10 +953,17 @@ class LocalPresidioGuardrail(CustomGuardrail):
             raise_guardrail_blocked(
                 RecipientPolicyViolationFailure(f"Detected disallowed PII entities: {joined_disallowed}")
             )
-        if not policy.enabled:
+        effective_allowed_raw: Final = (
+            frozenset(
+                ent for ent in constraints.allowed_raw_entities if not policy_defines_explicit_action(policy, ent)
+            )
+            if policy.enabled
+            else constraints.allowed_raw_entities
+        )
+        if effective_allowed_raw:
             for seg in view_segments:
-                seg.spans = _filter_spans_for_raw_allowlist(seg.spans, constraints.allowed_raw_entities)
-        return detected_entity_types
+                seg.spans = _filter_spans_for_raw_allowlist(seg.spans, effective_allowed_raw)
+        return detected_spans_per_seg, detected_entity_types, effective_allowed_raw
 
     def _build_policy_receipt(
         self,
@@ -1081,8 +1096,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             job_segs = tuple(seg for img_job, _, seg in image_segments if img_job is job)
             add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)
 
-        detected_spans_per_seg: Final = tuple(seg.spans for seg in view.segments)
-        detected_entity_types: Final = self._merge_custom_and_check_disallowed(
+        detected_spans_per_seg, detected_entity_types, effective_allowed_raw = self._merge_custom_and_check_disallowed(
             all_segments, view.segments, policy, constraints
         )
 
@@ -1170,7 +1184,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             post_l4_texts=post_l4_texts,
             detected_spans_per_segment=detected_spans_per_seg,
             detected_entity_types=detected_entity_types,
-            applied_allowed_raw_entities=constraints.allowed_raw_entities,
+            applied_allowed_raw_entities=effective_allowed_raw,
             applied_no_retention=constraints.no_retention,
             session_key=raw_session_key,
             rule_span_count=rule_cnt,

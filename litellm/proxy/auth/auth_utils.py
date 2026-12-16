@@ -923,6 +923,8 @@ _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "fallbacks",
     "context_window_fallbacks",
     "content_policy_fallbacks",
+    "models",
+    "fallback_models",
 )
 
 
@@ -932,6 +934,10 @@ def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[
         if isinstance(source, Mapping):
             for field in _FALLBACK_FIELDS:
                 yield source.get(field)
+    extra_body: Final = request_body.get("extra_body")
+    if isinstance(extra_body, Mapping):
+        for field in ("models", "fallback_models"):
+            yield extra_body.get(field)
 
 
 def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:

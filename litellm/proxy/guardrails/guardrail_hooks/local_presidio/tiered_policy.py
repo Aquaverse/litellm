@@ -793,6 +793,34 @@ def resolve_effective_action(
     return max(actions)
 
 
+def policy_defines_explicit_action(policy: EffectiveRequestPolicy, category: str) -> bool:
+    if not policy.enabled:
+        return False
+    norm_cat: Final = category.strip().upper()
+    if norm_cat == "EXECUTION_SECRET":
+        return True
+    base_lvl: Final = DEFAULT_ENTITY_LEVELS.get(norm_cat, SensitivityLevel.L2_CONFIDENTIAL)
+    for tier in (policy.tenant, policy.app, policy.request):
+        if tier is None:
+            continue
+        if any(rule.category == norm_cat for rule in tier.custom_categories):
+            return True
+        levels: Final[tuple[SensitivityLevel, ...]] = (
+            (base_lvl, SensitivityLevel.L3_RESTRICTED) if tier.context_upgrade_keywords else (base_lvl,)
+        )
+        is_default_tenant: Final = (
+            tier is policy.tenant and tier.version == "tenant-default" and tier.level_actions is _DEFAULT_LEVEL_ACTIONS
+        )
+        if not is_default_tenant and any(lvl in tier.level_actions for lvl in levels):
+            return True
+        for rule in tier.scoped_rules:
+            cat_ok = not rule.category or rule.category in {norm_cat, "*"}
+            lvl_ok = rule.level is None or rule.level in levels
+            if cat_ok and lvl_ok:
+                return True
+    return False
+
+
 def detect_custom_category_spans(
     text: str,
     policy: EffectiveRequestPolicy,
