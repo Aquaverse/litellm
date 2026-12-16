@@ -13,7 +13,7 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
 
-from .models import RestoreMap
+from .models import PrivacyPolicyReceipt, RestoreMap
 from .recognizers import overlaps_ranges
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
@@ -342,6 +342,20 @@ def detach_response(response: object) -> object:
         return response
 
 
+def attach_privacy_receipt(response: object, receipt: PrivacyPolicyReceipt) -> None:
+    receipt_dict: Final = receipt.to_dict()
+    if is_str_keyed_dict(response):
+        response["privacy_receipt"] = receipt_dict  # rebind-ok: attaches privacy receipt to response dict
+        return
+    extra: Final = getattr(response, "model_extra", None)
+    if is_str_keyed_dict(extra):
+        extra["privacy_receipt"] = receipt_dict
+        return
+    hidden_params: Final = getattr(response, "_hidden_params", None)
+    if is_str_keyed_dict(hidden_params):
+        hidden_params["privacy_receipt"] = receipt_dict
+
+
 def restore_response(response: object, restore_map: Mapping[str, str], hook_name: str) -> object:
     choices: Final = object_items(get_container_field(response, "choices"))
     if choices:
@@ -558,6 +572,30 @@ def stream_has_finish_signal(value: object, seen: set[int] | None = None) -> boo
     return False
 
 
+def _raw_stream_has_finish_signal(raw: str) -> bool:
+    if "data: [DONE]" in raw:
+        return True
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        payload = stripped[5:].lstrip()
+        if payload == "[DONE]":
+            return True
+        if not payload:
+            continue
+        try:
+            parsed = json_loaded(payload)
+        except ValueError:
+            continue
+        if stream_has_finish_signal(parsed):
+            return True
+    try:
+        return stream_has_finish_signal(json_loaded(raw))
+    except ValueError:
+        return False
+
+
 @dataclass(slots=True)
 class StreamRestoreState:
     restore_map: RestoreMap
@@ -570,11 +608,23 @@ class StreamRestoreState:
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
     last_chunk_kind: str = ""
 
+    def _passthrough_chunk(self, chunk: object) -> tuple[object, bool]:
+        self.chunks += 1
+        if isinstance(chunk, bytes):
+            self.last_chunk_kind = "bytes"
+            return chunk, _raw_stream_has_finish_signal(chunk.decode("utf-8", errors="replace"))
+        if isinstance(chunk, str):
+            self.last_chunk_kind = "str"
+            return chunk, _raw_stream_has_finish_signal(chunk)
+        return chunk, stream_has_finish_signal(chunk)
+
     def process_chunk(
         self,
         chunk: object,
         on_finish_notice: Callable[[RestoreMap], None] | None = None,
     ) -> tuple[object, bool]:
+        if not self.restore_map.allow_ui_restore:
+            return self._passthrough_chunk(chunk)
         if isinstance(chunk, bytes):
             self.last_chunk_kind = "bytes"
             decoded: Final = chunk.decode("utf-8", errors="replace")
