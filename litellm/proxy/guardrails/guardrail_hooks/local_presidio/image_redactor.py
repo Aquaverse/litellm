@@ -89,6 +89,23 @@ def extracted_file_text_chars(text: str) -> int | None:
     return total
 
 
+def _is_maskable_structured_part(raw_part: object) -> bool:
+    part_map: Final = as_str_mapping(raw_part)
+    if part_map is None:
+        return False
+    part_type: Final = part_map.get("type")
+    if part_type in {"tool_use", "tool_result", "thinking", "redacted_thinking", "input_json"}:
+        return True
+    if part_type == "document":
+        if isinstance(part_map.get("content"), str) or as_object_list(part_map.get("content")) is not None:
+            return True
+        src: Final = as_str_mapping(part_map.get("source"))
+        if src is not None:
+            media: Final = str(src.get("media_type") or "").lower()
+            return src.get("type") == "text" or media.startswith("text/")
+    return False
+
+
 def enforce_non_text_policy(
     messages: Sequence[object],
     config: LocalPresidioConfig,
@@ -124,7 +141,7 @@ def enforce_non_text_policy(
         new_content: list[object] = []  # mutable-ok: rebuilds message content parts when dropping items
         changed = False
         for raw_part in content:
-            if is_text_part(raw_part) or not is_str_keyed_dict(raw_part):
+            if is_text_part(raw_part) or not is_str_keyed_dict(raw_part) or _is_maskable_structured_part(raw_part):
                 new_content.append(raw_part)
                 continue
             part_type = str(raw_part.get("type") or "unknown")

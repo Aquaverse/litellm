@@ -115,6 +115,66 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Optional path to a pipe-delimited public figures allowlist file.",
     )
+    local_only: bool | None = Field(
+        default=None,
+        description="Enforce strict LocalOnly mode banning external analyzers, classifiers, callbacks, and hosts.",
+    )
+    dual_check_enabled: bool | None = Field(
+        default=None,
+        description="Require both rule/NER detection and semantic classification on every protected request.",
+    )
+    min_confidence_threshold: float | None = Field(
+        default=None,
+        description="Minimum score below which detected spans fail closed and pause the request (default 0.70).",
+    )
+    semantic_classifier_mode: str | None = Field(
+        default=None,
+        description="Semantic classifier backend mode: 'local', 'http', or 'internal_model'.",
+    )
+    semantic_classifier_url: str | None = Field(
+        default=None,
+        description="Optional HTTP endpoint URL when semantic_classifier_mode is 'http'.",
+    )
+    semantic_classifier_api_key: str | None = Field(
+        default=None,
+        description="Optional Bearer token for HTTP semantic classifier calls.",
+    )
+    semantic_classifier_model: str | None = Field(
+        default=None,
+        description="Optional model name for bounded internal semantic classifier execution.",
+    )
+    semantic_classifier_timeout_seconds: float | None = Field(
+        default=None,
+        description="Timeout in seconds for semantic classifier execution (default 5.0).",
+    )
+    retain_business_payload_in_logs: bool | None = Field(
+        default=None,
+        description="Whether business request/response text is retained in proxy logs (default false).",
+    )
+    default_no_retention: bool | None = Field(
+        default=None,
+        description="Default Zero/No-Retention privacy constraint applied when requests omit explicit flags.",
+    )
+    audit_fail_closed: bool | None = Field(
+        default=None,
+        description="Block upstream execution when pre-call metadata audit logging fails (default true).",
+    )
+    allowed_recipients: list[str] | None = Field(  # mutable-ok: Pydantic request config schema field
+        default=None,
+        description="Default allowlist of permitted upstream providers or deployment targets.",
+    )
+    allowed_regions: list[str] | None = Field(  # mutable-ok: Pydantic request config schema field
+        default=None,
+        description="Default allowlist of permitted upstream processing regions.",
+    )
+    disallowed_entity_types: list[str] | None = Field(  # mutable-ok: Pydantic request config schema field
+        default=None,
+        description="Default blocklist of PII entity types that cannot be routed even in pseudonymized form.",
+    )
+    allowed_raw_entities: list[str] | None = Field(  # mutable-ok: Pydantic request config schema field
+        default=None,
+        description="Optional default allowlist of entity types permitted without transformation.",
+    )
 
 
 class LocalPresidioGuardrailConfigModel(GuardrailConfigModel[LocalPresidioOptionalParams]):

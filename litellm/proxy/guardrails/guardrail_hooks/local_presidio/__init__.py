@@ -9,7 +9,15 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.guardrails import SupportedGuardrailIntegrations
 
 from .config import LocalPresidioConfig
+from .errors import DetectorExecutionError, GuardrailFailure, RecipientPolicyViolationError
 from .guardrail import LocalPresidioDependencies, LocalPresidioGuardrail
+from .models import (
+    AuditSinkProtocol,
+    GuardrailAuditRecord,
+    SemanticCheckResult,
+    SemanticClassifierProtocol,
+    SemanticSpan,
+)
 from .recognizers import RemotePresidioOnnxAnalyzer
 
 if TYPE_CHECKING:
@@ -42,6 +50,21 @@ _CONFIG_FIELDS: Final[tuple[str, ...]] = (
     "remote_analyzer_api_key",
     "remote_analyzer_timeout_seconds",
     "public_persons_path",
+    "local_only",
+    "dual_check_enabled",
+    "min_confidence_threshold",
+    "semantic_classifier_mode",
+    "semantic_classifier_url",
+    "semantic_classifier_api_key",
+    "semantic_classifier_model",
+    "semantic_classifier_timeout_seconds",
+    "retain_business_payload_in_logs",
+    "default_no_retention",
+    "audit_fail_closed",
+    "allowed_recipients",
+    "allowed_regions",
+    "disallowed_entity_types",
+    "allowed_raw_entities",
 )
 
 _NO_EXTRAS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -95,10 +118,18 @@ guardrail_class_registry: Final = {
 }
 
 __all__ = (
+    "AuditSinkProtocol",
+    "DetectorExecutionError",
+    "GuardrailAuditRecord",
+    "GuardrailFailure",
     "LocalPresidioConfig",
     "LocalPresidioDependencies",
     "LocalPresidioGuardrail",
+    "RecipientPolicyViolationError",
     "RemotePresidioOnnxAnalyzer",
+    "SemanticCheckResult",
+    "SemanticClassifierProtocol",
+    "SemanticSpan",
     "guardrail_class_registry",
     "guardrail_initializer_registry",
     "initialize_guardrail",
