@@ -809,6 +809,14 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/billing-quarantine/write-off",
             "/management/v1/billing-quarantine/alerts",
             "/management/v1/billing-quarantine/adjustments",
+            "/management/v1/byok/credentials",
+            "/management/v1/byok/credentials/{workspace_id}/{credential_name}",
+            "/management/v1/byok/credentials/{workspace_id}/{credential_name}/rotate",
+            "/management/v1/byok/credentials/{workspace_id}/{credential_name}/revoke",
+            "/management/v1/byok/bindings",
+            "/management/v1/byok/bindings/{workspace_id}",
+            "/management/v1/byok/ledger/{workspace_id}",
+            "/management/v1/byok/audit",
         ]
         + key_management_routes
         + mcp_management_routes
