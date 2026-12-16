@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.enterprise_iam import ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.workspace_governance import (
     WORKSPACE_GOVERNANCE_VIEW_ONLY_BLOCKED_ROUTES,
     enforce_workspace_credential_route_boundary,
@@ -80,6 +81,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
         *WORKSPACE_GOVERNANCE_VIEW_ONLY_BLOCKED_ROUTES,
+        *ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES,
     ]
 )
 
