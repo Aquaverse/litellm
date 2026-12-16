@@ -204,6 +204,7 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.extension_protocols import enforce_extension_protocol_raw_precheck
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
@@ -13794,6 +13795,12 @@ async def embeddings(
     data: Final = await read_request_body(request=request)
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
+        enforce_extension_protocol_raw_precheck(
+            route_type="aembedding",
+            data=data,  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped module global dict
+            headers=request.headers,
+        )
         ### HANDLE TOKEN ARRAY INPUT DECODING ###
         # This must happen BEFORE base_process_llm_request() since it modifies the input
         router_model_names: Final = llm_router.registry().names(kind="group_set") if llm_router is not None else []
