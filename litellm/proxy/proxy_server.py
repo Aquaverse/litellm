@@ -220,6 +220,7 @@ from litellm.proxy.extension_protocols import enforce_extension_protocol_raw_pre
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.spend_tracking.budget_quarantine.endpoints import router as budget_quarantine_router
 from litellm.proxy.stage_a_protocol import (
     enforce_stage_a_raw_body_precheck,
     is_stage_a_enabled,
@@ -24057,6 +24058,7 @@ include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT
 include_router(app, workspace_governance_router, RouteCategory.MANAGEMENT)
 include_router(app, enterprise_iam_auth_router, RouteCategory.AUTH)
 include_router(app, enterprise_iam_router, RouteCategory.MANAGEMENT)
+include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)

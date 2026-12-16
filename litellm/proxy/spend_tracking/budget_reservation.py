@@ -56,6 +56,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import CURSOR_CHAT_COMPLETIONS_ROUTE, is_chat_completions_body
+from litellm.proxy.spend_tracking.budget_quarantine import should_preserve_reservation_on_cancel
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin_to_estimate,
     key_customer_cost_margin,
@@ -647,6 +648,8 @@ async def release_budget_reservation_on_cancel(
     cancellation path is safe.
     """
     if not budget_reservation or budget_reservation.get("finalized") is True:
+        return
+    if should_preserve_reservation_on_cancel(budget_reservation):
         return
     input_cost: Final = budget_reservation.get("input_cost")
     incurred_cost: Final = float(input_cost) if isinstance(input_cost, (int, float)) else 0.0
