@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import re
 import threading
@@ -22,7 +23,21 @@ from .surrogates import (
 )
 
 _STREAM_TEXT_FIELD_NAMES: Final[frozenset[str]] = frozenset(
-    {"arguments", "content", "delta", "output_text", "reasoning", "reasoning_content", "refusal", "text"}
+    {
+        "arguments",
+        "content",
+        "delta",
+        "input",
+        "output",
+        "output_text",
+        "partial_json",
+        "reasoning",
+        "reasoning_content",
+        "refusal",
+        "summary",
+        "text",
+        "thinking",
+    }
 )
 _OBJECT_TEXT_FIELD_FALLBACKS: Final[frozenset[str]] = frozenset(
     {
@@ -37,8 +52,13 @@ _OBJECT_TEXT_FIELD_FALLBACKS: Final[frozenset[str]] = frozenset(
         "function",
         "arguments",
         "reasoning",
+        "output",
+        "output_text",
+        "summary",
+        "thinking",
         "text",
         "finish_reason",
+        "stop_reason",
     }
 )
 
@@ -315,25 +335,73 @@ def _get_choice_text_container(choice: object) -> tuple[object | None, str]:
     return None, ""
 
 
+def detach_response(response: object) -> object:
+    try:
+        return copy.deepcopy(response)
+    except (TypeError, copy.Error):
+        return response
+
+
 def restore_response(response: object, restore_map: Mapping[str, str], hook_name: str) -> object:
     choices: Final = object_items(get_container_field(response, "choices"))
-    if not choices:
+    if choices:
+        restored_choices = 0  # rebind-ok: counts modified choices
+        total_hits = 0  # rebind-ok: counts total fake->real replacements
+        for choice in choices:
+            c_hits, c_changed, _ = restore_object_strings_in_place(choice, restore_map)
+            total_hits += c_hits
+            if c_changed:
+                restored_choices += 1
+        verbose_proxy_logger.info(
+            "[LocalPresidio Restore Done] hook=%s | choices=%d | restored_choices=%d | total_hits=%d",
+            hook_name,
+            len(choices),
+            restored_choices,
+            total_hits,
+        )
         return response
-    restored_choices = 0  # rebind-ok: counts modified choices
-    total_hits = 0  # rebind-ok: counts total fake->real replacements
-    for choice in choices:
-        c_hits, c_changed, _ = restore_object_strings_in_place(choice, restore_map)
-        total_hits += c_hits
-        if c_changed:
-            restored_choices += 1
-    verbose_proxy_logger.info(
-        "[LocalPresidio Restore Done] hook=%s | choices=%d | restored_choices=%d | total_hits=%d",
-        hook_name,
-        len(choices),
-        restored_choices,
-        total_hits,
-    )
+
+    hits, changed, _ = restore_object_strings_in_place(response, restore_map)
+    if hits or changed:
+        verbose_proxy_logger.info(
+            "[LocalPresidio Restore Done] hook=%s | choices=0 | changed=%s | total_hits=%d",
+            hook_name,
+            changed,
+            hits,
+        )
     return response
+
+
+def _append_notice_non_chat(response: object, notice: str) -> bool:
+    output_items: Final = object_items(get_container_field(response, "output"))
+    if output_items:
+        has_tool: Final = any(
+            get_container_field(item, "type") in {"function_call", "custom_tool_call"} for item in output_items
+        )
+        if has_tool:
+            return False
+        for item in reversed(output_items):
+            content_list = object_items(get_container_field(item, "content"))
+            for part in reversed(content_list):
+                text_val = get_container_field(part, "text")
+                if isinstance(text_val, str):
+                    return set_container_field(part, "text", text_val + notice)
+            text_val = get_container_field(item, "text")
+            if isinstance(text_val, str):
+                return set_container_field(item, "text", text_val + notice)
+        return False
+
+    content_blocks: Final = object_items(get_container_field(response, "content"))
+    if content_blocks:
+        stop_reason: Final = get_container_field(response, "stop_reason")
+        if stop_reason == "tool_use" or any(get_container_field(b, "type") == "tool_use" for b in content_blocks):
+            return False
+        for block in reversed(content_blocks):
+            if get_container_field(block, "type") in {None, "text"}:
+                text_val = get_container_field(block, "text")
+                if isinstance(text_val, str):
+                    return set_container_field(block, "text", text_val + notice)
+    return False
 
 
 def append_notice_to_response(
@@ -345,6 +413,8 @@ def append_notice_to_response(
         return
     choices: Final = object_items(get_container_field(response, "choices"))
     if not choices:
+        if _append_notice_non_chat(response, restore_map.notice) and on_finish_notice is not None:
+            on_finish_notice(restore_map)
         return
     if choice_has_tool_calls(choices[0]):
         return
@@ -431,6 +501,38 @@ def longest_fake_prefix_suffix(text: str, restore_map: Mapping[str, str]) -> int
     return 0
 
 
+_TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "message_delta",
+        "message_stop",
+        "content_block_stop",
+        "response.completed",
+        "response.done",
+        "response.output_text.done",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+    }
+)
+
+
+def _mapping_has_terminal_field(mapping: Mapping[str, object]) -> bool:
+    if mapping.get("done") is True or mapping.get("finish_reason") is not None:
+        return True
+    if mapping.get("stop_reason") is not None:
+        return True
+    ev_type: Final = mapping.get("type")
+    return isinstance(ev_type, str) and ev_type in _TERMINAL_EVENT_TYPES
+
+
+def _object_has_terminal_field(value: object) -> bool:
+    if getattr(value, "done", False) is True or getattr(value, "finish_reason", None) is not None:
+        return True
+    if getattr(value, "stop_reason", None) is not None:
+        return True
+    ev_type: Final = getattr(value, "type", None)
+    return isinstance(ev_type, str) and ev_type in _TERMINAL_EVENT_TYPES
+
+
 def stream_has_finish_signal(value: object, seen: set[int] | None = None) -> bool:  # mutable-ok: cycle guard
     visited: Final[set[int]] = seen if seen is not None else set()  # mutable-ok: cycle guard set
     val_id: Final = id(value)
@@ -440,14 +542,14 @@ def stream_has_finish_signal(value: object, seen: set[int] | None = None) -> boo
         visited.add(val_id)
     mapping: Final = as_str_mapping(value)
     if mapping is not None:
-        if mapping.get("done") is True or mapping.get("finish_reason") is not None:
+        if _mapping_has_terminal_field(mapping):
             return True
         return any(stream_has_finish_signal(item, visited) for item in mapping.values() if not isinstance(item, str))
     items: Final = as_object_list(value)
     if items is not None:
         return any(stream_has_finish_signal(item, visited) for item in items if not isinstance(item, str))
     if hasattr(value, "__dict__"):
-        if getattr(value, "done", False) is True or getattr(value, "finish_reason", None) is not None:
+        if _object_has_terminal_field(value):
             return True
         for field_name in _stream_object_field_names(value):
             item = _read_object_attr(value, field_name)
@@ -466,6 +568,7 @@ class StreamRestoreState:
     changed_chunks: int = 0
     responses_tool_indexes: dict[str, int] = field(default_factory=dict)  # mutable-ok: Responses API tool index map
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
+    last_chunk_kind: str = ""
 
     def process_chunk(
         self,
@@ -473,14 +576,34 @@ class StreamRestoreState:
         on_finish_notice: Callable[[RestoreMap], None] | None = None,
     ) -> tuple[object, bool]:
         if isinstance(chunk, bytes):
+            self.last_chunk_kind = "bytes"
             decoded: Final = chunk.decode("utf-8", errors="replace")
-            restored_str, _, _, b_fin = _restore_raw_sse_or_json_str(decoded, self.restore_map)
+            restored_str, b_hits, b_changed, b_fin = _restore_raw_sse_or_json_str(
+                decoded, self.restore_map, buffers=self.buffers, flush=False
+            )
+            self.chunks += 1
+            self.hits += b_hits
+            if b_changed:
+                self.changed_chunks += 1
             return restored_str.encode("utf-8"), b_fin
         if isinstance(chunk, str):
-            restored_s, _, _, s_fin = _restore_raw_sse_or_json_str(chunk, self.restore_map)
+            self.last_chunk_kind = "str"
+            restored_s, s_hits, s_changed, s_fin = _restore_raw_sse_or_json_str(
+                chunk, self.restore_map, buffers=self.buffers, flush=False
+            )
+            self.chunks += 1
+            self.hits += s_hits
+            if s_changed:
+                self.changed_chunks += 1
             return restored_s, s_fin
 
         choices: Final = object_items(get_container_field(chunk, "choices"))
+        if choices:
+            self.last_chunk_kind = "chat"
+        elif get_container_field(chunk, "type") in {"content_block_delta", "message_delta"}:
+            self.last_chunk_kind = "anthropic"
+        elif isinstance(get_container_field(chunk, "type"), str):
+            self.last_chunk_kind = "responses"
         if any(choice_has_tool_calls(c) for c in choices):
             self.has_tool_calls = True
 
@@ -507,6 +630,34 @@ class StreamRestoreState:
         if finished and not self.has_tool_calls:
             append_notice_to_stream_chunk(chunk, self.restore_map, on_finish_notice)
         return chunk, finished
+
+    def flush_remaining(self) -> tuple[object, ...]:
+        if not self.buffers:
+            return ()
+        emitted: Final[list[object]] = []  # mutable-ok: builds tail delta chunks on stream end
+        for path, tail in list(self.buffers.items()):
+            self.buffers.pop(path, None)
+            if not tail:
+                continue
+            restored_tail = restore_sensitive_text(tail, self.restore_map)
+            if restored_tail != tail:
+                self.hits += count_restore_hits(tail, self.restore_map)
+            if self.last_chunk_kind == "bytes":
+                payload = json.dumps(
+                    {"type": "content_block_delta", "delta": {"type": "text_delta", "text": restored_tail}},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                emitted.append(f"data: {payload}\n\n".encode())
+            elif self.last_chunk_kind == "str":
+                emitted.append(restored_tail)
+            elif self.last_chunk_kind == "anthropic":
+                emitted.append({"type": "content_block_delta", "delta": {"type": "text_delta", "text": restored_tail}})
+            elif self.last_chunk_kind == "responses":
+                emitted.append({"type": "response.output_text.delta", "delta": restored_tail})
+            else:
+                emitted.append({"choices": [{"index": 0, "delta": {"content": restored_tail}}]})
+        return tuple(emitted)
 
 
 def _safe_path_component(value: object) -> str:
@@ -880,13 +1031,95 @@ def _restore_json_value(value: object, restore_map: Mapping[str, str]) -> tuple[
     return value, 0, False, False
 
 
-def _restore_raw_sse_or_json_str(raw: str, restore_map: Mapping[str, str]) -> tuple[str, int, bool, bool]:
+def _sse_stream_path(parsed: object) -> str:
+    if not is_str_keyed_dict(parsed):
+        return "sse"
+    idx: Final = parsed.get("index")
+    out_idx: Final = parsed.get("output_index")
+    if isinstance(out_idx, int):
+        return f"sse[{out_idx}]"
+    if isinstance(idx, int):
+        return f"sse[{idx}]"
+    return "sse"
+
+
+def _restore_sse_lines(
+    raw: str,
+    restore_map: Mapping[str, str],
+    buffers: dict[str, str],  # mutable-ok: cross-chunk SSE holdback buffers
+    *,
+    flush: bool,
+) -> tuple[str, int, bool, bool]:
+    out_lines: Final[list[str]] = []  # mutable-ok: rebuilds SSE frame lines
+    total_hits = 0  # rebind-ok: accumulates restore hits across SSE data lines
+    any_changed = False  # rebind-ok: tracks any data line change
+    any_finished = False  # rebind-ok: tracks finish event in SSE frame
+    for line in raw.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        line_ending = line[len(stripped) :]
+        if not stripped.startswith("data:"):
+            out_lines.append(line)
+            continue
+        payload_part = stripped[5:].lstrip()
+        if not payload_part or payload_part == "[DONE]":
+            if payload_part == "[DONE]":
+                any_finished = True
+            out_lines.append(line)
+            continue
+        try:
+            parsed = json_loaded(payload_part)
+        except ValueError:
+            r_seg, seg_hits, seg_changed = _restore_streaming_segment(
+                payload_part, restore_map, "sse_raw", buffers, flush=flush
+            )
+            total_hits += seg_hits
+            any_changed = any_changed or seg_changed
+            out_lines.append(f"data: {r_seg}{line_ending}")
+            continue
+        fin = stream_has_finish_signal(parsed)
+        any_finished = any_finished or fin
+        walk_ctx = _StreamWalkContext(
+            restore_map=restore_map,
+            buffers=buffers,
+            seen=set(),
+            flush=flush or fin,
+        )
+        hits, changed = _restore_buffered_fields(parsed, walk_ctx, path=_sse_stream_path(parsed))
+        total_hits += hits
+        any_changed = any_changed or changed
+        serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        out_lines.append(f"data: {serialized}{line_ending}")
+    return "".join(out_lines), total_hits, any_changed, any_finished
+
+
+def _restore_raw_sse_or_json_str(
+    raw: str,
+    restore_map: Mapping[str, str],
+    *,
+    buffers: dict[str, str] | None = None,  # mutable-ok: optional per-stream holdback buffers
+    flush: bool = False,
+) -> tuple[str, int, bool, bool]:
+    active_buffers: Final[dict[str, str]] = buffers if buffers is not None else {}  # mutable-ok: holdback buffer map
+    if "data:" in raw and ("\n" in raw or raw.lstrip().startswith("data:")):
+        return _restore_sse_lines(raw, restore_map, active_buffers, flush=flush)
     try:
         parsed: Final = json_loaded(raw)
     except ValueError:
         hits: Final = count_restore_hits(raw, restore_map)
         restored: Final = restore_sensitive_text(raw, restore_map)
         return restored, hits, restored != raw, False
+    if active_buffers is buffers and is_str_keyed_dict(parsed):
+        fin: Final = stream_has_finish_signal(parsed)
+        walk_ctx: Final = _StreamWalkContext(
+            restore_map=restore_map,
+            buffers=active_buffers,
+            seen=set(),
+            flush=flush or fin,
+        )
+        hits_buf, changed_buf = _restore_buffered_fields(parsed, walk_ctx, path=_sse_stream_path(parsed))
+        if not changed_buf and not hits_buf:
+            return raw, 0, False, fin
+        return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), hits_buf, changed_buf, fin
     restored_json, j_hits, changed, finished = _restore_json_value(parsed, restore_map)
     if not changed:
         return raw, j_hits, False, finished

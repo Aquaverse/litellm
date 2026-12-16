@@ -9,6 +9,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import Final, Protocol
 
 from litellm._logging import verbose_proxy_logger
@@ -19,12 +20,31 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 from .config import LocalPresidioConfig
 from .lexicons import BASE_EXCLUDED_WORDS
-from .models import GenderDetectorProtocol, RestoreMap
+from .models import GenderDetectorProtocol, RestoreMap, SpanTuple
 from .notices import openclaw_runtime_session
+from .recipient_policy import DeploymentRecipientProfile, RequestPrivacyConstraints
 from .restorer import StreamRestoreState
 from .surrogates import ConversationAnonymizer
 
 _SESSION_CACHE_PREFIX: Final = "local_presidio:session:"
+
+
+@dataclass(frozen=True, slots=True)
+class InflightRequestSnapshot:
+    protocol: str
+    post_l4_texts: tuple[str, ...]
+    detected_spans_per_segment: tuple[tuple[SpanTuple, ...], ...]
+    detected_entity_types: frozenset[str]
+    applied_allowed_raw_entities: frozenset[str]
+    applied_no_retention: bool
+    session_key: str
+    rule_span_count: int
+    semantic_span_count: int
+    payload_version: str
+    constraints: RequestPrivacyConstraints
+    blocked_values: frozenset[str]
+    allow_tool_restore: bool
+    created_at: float
 
 
 def _nonempty_str(value: object) -> str:
@@ -87,8 +107,13 @@ class PresidioStateStore:
         self._lock: Final = threading.RLock()
         self._restore_maps: Final[dict[str, RestoreMap]] = {}  # mutable-ok: in-flight non-streaming restore maps
         self._restore_created_at: Final[dict[str, float]] = {}  # mutable-ok: TTL timestamps
-        self._logging_maps: Final[dict[str, RestoreMap]] = {}  # mutable-ok: independent logging hook restore maps
-        self._logging_created_at: Final[dict[str, float]] = {}  # mutable-ok: TTL timestamps
+        self._inflight_snapshots: Final[dict[str, InflightRequestSnapshot]] = (  # mutable-ok: fallback re-check state
+            {}
+        )
+        self._inflight_created_at: Final[dict[str, float]] = {}  # mutable-ok: TTL timestamps
+        self._deployment_profiles: Final[dict[str, DeploymentRecipientProfile]] = (  # mutable-ok: cached profiles by id
+            {}
+        )
         self._stream_maps: Final[dict[str, RestoreMap]] = {}  # mutable-ok: per-request streaming restore maps
         self._stream_created_at: Final[dict[str, float]] = {}  # mutable-ok: TTL timestamps
         self._stream_states: Final[dict[str, StreamRestoreState]] = {}  # mutable-ok: per-request stream holdback state
@@ -227,20 +252,20 @@ class PresidioStateStore:
             for k in stale_client:
                 self._restore_maps.pop(k, None)
                 self._restore_created_at.pop(k, None)
-            stale_log: Final = tuple(k for k, ts in self._logging_created_at.items() if now - ts > ttl)
-            for k in stale_log:
-                self._logging_maps.pop(k, None)
-                self._logging_created_at.pop(k, None)
+            stale_inflight: Final = tuple(k for k, ts in self._inflight_created_at.items() if now - ts > ttl)
+            for k in stale_inflight:
+                self._inflight_snapshots.pop(k, None)
+                self._inflight_created_at.pop(k, None)
             stale_stream: Final = tuple(k for k, ts in self._stream_created_at.items() if now - ts > ttl)
             for k in stale_stream:
                 self._stream_maps.pop(k, None)
                 self._stream_created_at.pop(k, None)
                 self._stream_states.pop(k, None)
-            if stale_client or stale_log or stale_stream:
+            if stale_client or stale_inflight or stale_stream:
                 verbose_proxy_logger.info(
-                    "[LocalPresidio Restore Cleanup] client=%d | log=%d | stream=%d",
+                    "[LocalPresidio Restore Cleanup] client=%d | inflight=%d | stream=%d",
                     len(stale_client),
-                    len(stale_log),
+                    len(stale_inflight),
                     len(stale_stream),
                 )
 
@@ -405,16 +430,60 @@ class PresidioStateStore:
                     self._stream_states.pop(s_key, None)
                 else:
                     self._stream_fifo_queue.append(restore_map)
-                for rk in keys:
-                    self._logging_maps[rk] = restore_map
-                    self._logging_created_at[rk] = now
                 return keys, s_key
             for rk in keys:
                 self._restore_maps[rk] = restore_map
                 self._restore_created_at[rk] = now
-                self._logging_maps[rk] = restore_map
-                self._logging_created_at[rk] = now
             return keys, ""
+
+    def _inflight_keys(self, data: object, *, create: bool) -> tuple[str, ...]:
+        cand: Final = self.candidate_restore_keys(data, create=create)
+        s_key: Final = self.stream_request_key(data, create=False)
+        if s_key and s_key not in cand:
+            return (*cand, s_key)
+        return cand
+
+    def save_inflight_snapshot(
+        self,
+        data: dict[str, object],  # mutable-ok: ensures metadata correlation ID exists
+        snapshot: InflightRequestSnapshot,
+    ) -> tuple[str, ...]:
+        keys: Final = self._inflight_keys(data, create=True)
+        now: Final = time.time()
+        with self._lock:
+            for key in keys:
+                self._inflight_snapshots[key] = snapshot
+                self._inflight_created_at[key] = now
+        return keys
+
+    def get_inflight_snapshot(self, data: object) -> InflightRequestSnapshot | None:
+        self.cleanup_stale_restore_maps()
+        keys: Final = self._inflight_keys(data, create=False)
+        with self._lock:
+            for key in keys:
+                snap = self._inflight_snapshots.get(key)
+                if snap is not None:
+                    return snap
+        return None
+
+    def clear_inflight_snapshot(self, data: object) -> None:
+        keys: Final = self._inflight_keys(data, create=False)
+        with self._lock:
+            for key in keys:
+                self._inflight_snapshots.pop(key, None)
+                self._inflight_created_at.pop(key, None)
+
+    def cache_deployment_profile(self, profile: DeploymentRecipientProfile) -> None:
+        if not profile.deployment_id:
+            return
+        with self._lock:
+            self._deployment_profiles[profile.deployment_id] = profile
+
+    def lookup_deployment_profile(self, deployment_id: str) -> DeploymentRecipientProfile | None:
+        if not deployment_id:
+            return None
+        with self._lock:
+            return self._deployment_profiles.get(deployment_id)
 
     def _pop_from(
         self,
@@ -438,19 +507,9 @@ class PresidioStateStore:
     def pop_client_restore_map(self, data: object) -> tuple[RestoreMap | None, tuple[str, ...], str]:
         return self._pop_from(data, self._restore_maps, self._restore_created_at)
 
-    def pop_logging_restore_map(self, data: object) -> tuple[RestoreMap | None, tuple[str, ...], str]:
-        found, keys, matched = self._pop_from(data, self._logging_maps, self._logging_created_at)
-        if found is not None:
-            return found, keys, matched
-        with self._lock:
-            for rk in keys:
-                if rk in self._restore_maps:
-                    return self._restore_maps[rk], keys, rk
-        return None, keys, ""
-
     def drop_pending_restore_map(self, data: object) -> None:
         self.pop_client_restore_map(data)
-        self.pop_logging_restore_map(data)
+        self.clear_inflight_snapshot(data)
         s_key: Final = self.stream_request_key(data, create=False)
         with self._lock:
             if s_key:

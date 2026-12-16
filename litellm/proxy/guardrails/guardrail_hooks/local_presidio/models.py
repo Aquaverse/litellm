@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeAlias
+from typing import Literal, Protocol, TypeAlias
 
 SpanTuple: TypeAlias = tuple[int, int, str, float]
 BoundingBox: TypeAlias = tuple[float, float, float, float]
 OcrWordBox: TypeAlias = tuple[int, int, BoundingBox]
 ReplacementEdit: TypeAlias = tuple[int, int, str]
+SpanDecision: TypeAlias = Literal["allow", "anonymize", "redact"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,43 @@ class TextSegment:
     lang: str = "en"
     spans: tuple[SpanTuple, ...] = ()
     msg_index: int = -1
+    field_path: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticSpan:
+    start: int
+    end: int
+    entity_type: str
+    score: float
+    decision: SpanDecision = "anonymize"
+    matched_text: str = ""
+    source: str = "semantic_classifier"
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCheckResult:
+    payload_version: str
+    complete: bool
+    spans: tuple[SemanticSpan, ...]
+    classifier_id: str = "local_contextual"
+
+
+@dataclass(frozen=True, slots=True)
+class GuardrailAuditRecord:
+    request_id: str
+    protocol: str
+    payload_version: str
+    session_scope_hash: str
+    recipient_id: str
+    region: str
+    no_retention: bool
+    local_only: bool
+    rule_span_count: int
+    semantic_span_count: int
+    decision: str
+    blocked_code: str = ""
+    created_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -118,3 +156,18 @@ class ModelReplacementProviderProtocol(Protocol):
 
 class OcrBackendProtocol(Protocol):
     def __call__(self, image: object, /) -> Sequence[OcrLine]: ...
+
+
+class SemanticClassifierProtocol(Protocol):
+    async def classify(
+        self,
+        *,
+        text: str,
+        field_path: str,
+        payload_version: str,
+        entities: tuple[str, ...],
+    ) -> SemanticCheckResult: ...
+
+
+class AuditSinkProtocol(Protocol):
+    async def write_pre_call_audit(self, record: GuardrailAuditRecord) -> None: ...

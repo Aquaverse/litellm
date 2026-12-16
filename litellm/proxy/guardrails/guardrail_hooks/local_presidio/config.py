@@ -119,6 +119,17 @@ def _resolve_env_ref(value: str) -> str:
     return trimmed
 
 
+def _raw_to_str_tuple(raw_val: object, env_name: str) -> tuple[str, ...]:
+    if raw_val is not None and not isinstance(raw_val, Mapping):
+        if isinstance(raw_val, str):
+            return tuple(part.strip() for part in raw_val.split(",") if part.strip())
+        if isinstance(raw_val, bytes):
+            return ()
+        return tuple(str(item).strip() for item in object_items(raw_val) if str(item).strip())
+    env_val: Final = os.getenv(env_name, "")
+    return tuple(part.strip() for part in env_val.split(",") if part.strip())
+
+
 @dataclass(frozen=True, slots=True)
 class LocalPresidioConfig:
     pii_replace_enable: str = ""
@@ -168,6 +179,21 @@ class LocalPresidioConfig:
     extra_zh_address_excluded_words: frozenset[str] = frozenset()
     extra_zh_person_excluded_words: frozenset[str] = frozenset()
     scope_hash_key: bytes = _FALLBACK_PROCESS_SALT
+    local_only: bool = False
+    dual_check_enabled: bool = True
+    min_confidence_threshold: float = 0.70
+    semantic_classifier_mode: str = "local"
+    semantic_classifier_url: str = ""
+    semantic_classifier_api_key: str = ""
+    semantic_classifier_model: str = ""
+    semantic_classifier_timeout_seconds: float = 5.0
+    retain_business_payload_in_logs: bool = False
+    default_no_retention: bool = False
+    audit_fail_closed: bool = True
+    allowed_recipients: tuple[str, ...] = ()
+    allowed_regions: tuple[str, ...] = ()
+    disallowed_entity_types: tuple[str, ...] = ()
+    allowed_raw_entities: tuple[str, ...] = ()
 
     def fingerprint(self) -> str:
         flags: Final = (
@@ -256,6 +282,30 @@ class LocalPresidioConfig:
         hmac_arg: Final = params.get("surrogate_hmac_key")
         scope_hash_key: Final = _resolve_scope_hash_key(hmac_arg if isinstance(hmac_arg, str) else None)
 
+        def pick_float(key: str, env_name: str, default: float, minimum: float) -> float:
+            raw_val: Final = params.get(key)
+            if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                return max(minimum, float(raw_val))
+            return _env_float(env_name, default, minimum)
+
+        def pick_str_tuple(key: str, env_name: str, *, lower: bool = False, upper: bool = False) -> tuple[str, ...]:
+            items: Final = _raw_to_str_tuple(params.get(key), env_name)
+            if lower:
+                return tuple(item.lower() for item in items)
+            if upper:
+                return tuple(item.upper() for item in items)
+            return items
+
+        min_conf_raw: Final = pick_float("min_confidence_threshold", "PII_MIN_CONFIDENCE_THRESHOLD", 0.70, 0.0)
+        min_confidence_threshold: Final = min(1.0, min_conf_raw)
+        semantic_mode: Final = pick_str("semantic_classifier_mode", "PII_SEMANTIC_CLASSIFIER_MODE", "local").lower()
+        semantic_timeout: Final = pick_float(
+            "semantic_classifier_timeout_seconds",
+            "PII_SEMANTIC_CLASSIFIER_TIMEOUT_SECONDS",
+            5.0,
+            0.2,
+        )
+
         return cls(
             pii_replace_enable=enable_mode,
             pii_replace_metadata_key=pick_str("pii_replace_metadata_key", "PII_REPLACE_METADATA_KEY", "pii_replace"),
@@ -309,4 +359,23 @@ class LocalPresidioConfig:
             extra_zh_address_excluded_words=_parse_csv_words(os.getenv("PII_ZH_ADDRESS_EXCLUDED_WORDS", "")),
             extra_zh_person_excluded_words=_parse_csv_words(os.getenv("PII_ZH_PERSON_EXCLUDED_WORDS", "")),
             scope_hash_key=scope_hash_key,
+            local_only=pick_bool("local_only", "PII_LOCAL_ONLY", False),
+            dual_check_enabled=pick_bool("dual_check_enabled", "PII_DUAL_CHECK_ENABLED", True),
+            min_confidence_threshold=min_confidence_threshold,
+            semantic_classifier_mode=semantic_mode or "local",
+            semantic_classifier_url=pick_str("semantic_classifier_url", "PII_SEMANTIC_CLASSIFIER_URL", ""),
+            semantic_classifier_api_key=pick_str("semantic_classifier_api_key", "PII_SEMANTIC_CLASSIFIER_API_KEY", ""),
+            semantic_classifier_model=pick_str("semantic_classifier_model", "PII_SEMANTIC_CLASSIFIER_MODEL", ""),
+            semantic_classifier_timeout_seconds=semantic_timeout,
+            retain_business_payload_in_logs=pick_bool(
+                "retain_business_payload_in_logs", "PII_RETAIN_BUSINESS_PAYLOAD_IN_LOGS", False
+            ),
+            default_no_retention=pick_bool("default_no_retention", "PII_DEFAULT_NO_RETENTION", False),
+            audit_fail_closed=pick_bool("audit_fail_closed", "PII_AUDIT_FAIL_CLOSED", True),
+            allowed_recipients=pick_str_tuple("allowed_recipients", "PII_ALLOWED_RECIPIENTS", lower=True),
+            allowed_regions=pick_str_tuple("allowed_regions", "PII_ALLOWED_REGIONS", lower=True),
+            disallowed_entity_types=pick_str_tuple(
+                "disallowed_entity_types", "PII_DISALLOWED_ENTITY_TYPES", upper=True
+            ),
+            allowed_raw_entities=pick_str_tuple("allowed_raw_entities", "PII_ALLOWED_RAW_ENTITIES", upper=True),
         )

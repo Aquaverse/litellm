@@ -25,6 +25,17 @@ from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
 
 from .config import LocalPresidioConfig
+from .dual_check import (
+    DualCheckEngine,
+    enforce_local_only_boundaries,
+    verify_internal_context_or_raise,
+)
+from .errors import (
+    AuditWriteFailure,
+    RecipientPolicyViolationError,
+    RecipientPolicyViolationFailure,
+    raise_guardrail_blocked,
+)
 from .image_redactor import (
     OcrManager,
     add_ocr_table_person_spans,
@@ -41,13 +52,17 @@ from .lexicons import (
 from .model_replacer import OpenAICompatibleReplacementProvider, generate_model_replacements
 from .models import (
     AnalyzerProtocol,
+    AuditSinkProtocol,
     GenderDetectorProtocol,
+    GuardrailAuditRecord,
     ImageJob,
     ModelReplacementProviderProtocol,
     OcrBackendProtocol,
     OcrLine,
     ReplacementEdit,
     RestoreMap,
+    SemanticClassifierProtocol,
+    SpanTuple,
     TextSegment,
 )
 from .notices import (
@@ -55,7 +70,6 @@ from .notices import (
     apply_mandatory_request_protection,
     build_replacement_notice,
     clean_request_history,
-    collect_text_segments,
     direct_user_notice_ranges,
     is_synthetic_user_message,
     latest_direct_user_index,
@@ -64,21 +78,35 @@ from .notices import (
     notice_value_fingerprint,
     pick_notice_lang,
     range_is_within_any,
-    redact_execution_secrets_in_messages,
-    restore_map_preview,
+)
+from .protocol_adapter import (
+    compute_payload_version,
+    extract_protocol_payload,
+    redact_and_verify_l4_secrets,
+    restore_payload_texts,
+    scan_raw_leaves_for_secrets,
+    snapshot_payload_texts,
+)
+from .recipient_policy import (
+    DefaultMetadataAuditSink,
+    DeploymentRecipientProfile,
+    evaluate_recipient_compliance,
+    extract_privacy_constraints,
 )
 from .recognizers import PiiDetector, catalog_metadata_ranges, overlaps_ranges
 from .restorer import (
     append_notice_to_response,
+    detach_response,
     restore_response,
     restore_sensitive_text,
     restore_stream_chunk_with_state,
 )
-from .state_store import PresidioStateStore
+from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.utils import CallTypes
 
 
 class _UnsetModelProvider(Enum):
@@ -94,6 +122,8 @@ class LocalPresidioDependencies:
     )
     ocr_backend: OcrBackendProtocol | None = None
     dual_cache: DualCache | None = None
+    semantic_classifier: SemanticClassifierProtocol | None = None
+    audit_sink: AuditSinkProtocol | None = None
 
 
 def _ensure_bidirectional_hooks(
@@ -127,16 +157,57 @@ def _job_edit_count(job: ImageJob) -> int:
     return sum(len(reps) for _, reps in job.edits)
 
 
-def _analyze_segments_sync(detector: PiiDetector, segments: Sequence[TextSegment]) -> tuple[int, int]:
-    cache_hits = 0  # rebind-ok: counts segment cache hits
-    char_len = 0  # rebind-ok: sums analyzed character length
+def _filter_spans_for_raw_allowlist(
+    spans: Sequence[SpanTuple],
+    allowed_raw: frozenset[str],
+) -> tuple[SpanTuple, ...]:
+    if not allowed_raw:
+        return tuple(spans)
+    return tuple(sp for sp in spans if sp[2] in IRREVERSIBLE_ENTITY_TYPES or sp[2] not in allowed_raw)
+
+
+def _collect_entity_types(segments: Sequence[TextSegment]) -> frozenset[str]:
+    types: Final[set[str]] = set()  # mutable-ok: gathers unique entity types across segments
     for seg in segments:
-        lang, spans, hit = detector.detect_pii_spans(seg.text)
-        seg.lang = lang
-        seg.spans = spans
-        cache_hits += 1 if hit else 0
-        char_len += len(seg.text)
-    return cache_hits, char_len
+        for span in seg.spans:
+            types.add(span[2])
+    return frozenset(types)
+
+
+def _ensure_no_payload_logging_controls(data: dict[str, object]) -> None:  # mutable-ok: sets turn_off_message_logging
+    existing: Final = data.get("standard_callback_dynamic_params")
+    if is_str_keyed_dict(existing):
+        existing["turn_off_message_logging"] = True
+        return
+    data["standard_callback_dynamic_params"] = {"turn_off_message_logging": True}  # rebind-ok: sets logging flag
+
+
+def _ensure_no_retention_cache_controls(data: dict[str, object]) -> None:  # mutable-ok: sets cache no-store controls
+    existing: Final = data.get("cache")
+    if is_str_keyed_dict(existing):
+        existing["no-cache"] = True
+        existing["no-store"] = True
+        return
+    data["cache"] = {"no-cache": True, "no-store": True}  # rebind-ok: disables response caching
+
+
+def _scrub_business_payload_dict(target: object) -> None:
+    if not is_str_keyed_dict(target):
+        return
+    target.pop("served_output_texts", None)
+    for field_name in ("messages", "input", "instructions", "prompt", "response"):
+        if field_name in target:
+            target[field_name] = "[REDACTED_BY_LOCAL_PRESIDIO]"  # rebind-ok: scrubs business text from log object
+
+
+def _scrub_logging_payload(kwargs: dict[str, object]) -> None:  # mutable-ok: removes retained PII payloads from logs
+    kwargs.pop("served_output_texts", None)
+    _scrub_business_payload_dict(kwargs.get("model_call_details"))
+    _scrub_business_payload_dict(kwargs.get("standard_logging_object"))
+    litellm_params: Final = kwargs.get("litellm_params")
+    if is_str_keyed_dict(litellm_params):
+        _scrub_business_payload_dict(litellm_params.get("model_call_details"))
+        litellm_params.pop("served_output_texts", None)
 
 
 class LocalPresidioGuardrail(CustomGuardrail):
@@ -183,6 +254,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             if isinstance(raw_provider, _UnsetModelProvider)
             else raw_provider
         )
+        self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
+        self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
 
     @staticmethod
     def get_config_model() -> type[LocalPresidioGuardrailConfigModel]:
@@ -243,10 +316,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         session_key: str,
         analyze_segments: Sequence[TextSegment],
         blocked_values: frozenset[str],
+        *,
+        no_retention: bool = False,
     ) -> ConversationAnonymizer:
         cfg: Final = self._config
         excluded: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
-        if not session_key:
+        if no_retention or not session_key:
             ephemeral: Final = ConversationAnonymizer(
                 blocked_values,
                 hmac_key=cfg.scope_hash_key,
@@ -498,6 +573,197 @@ class LocalPresidioGuardrail(CustomGuardrail):
             allow_tool_restore=base_map.allow_tool_restore,
         )
 
+    async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
+        try:
+            await self._audit_sink.write_pre_call_audit(record)
+        except (OSError, RuntimeError, ValueError, TypeError, TimeoutError) as exc:
+            if self._config.audit_fail_closed:
+                self._state_store.drop_pending_restore_map(data)
+                raise_guardrail_blocked(AuditWriteFailure(str(exc)))
+            verbose_proxy_logger.warning("[LocalPresidio Audit Warning] failed=%s", exc)
+
+    def _merge_profile_with_cache(self, source: Mapping[str, object]) -> DeploymentRecipientProfile:
+        profile: Final = DeploymentRecipientProfile.from_deployment_or_kwargs(source)
+        cached: Final = self._state_store.lookup_deployment_profile(profile.deployment_id)
+        if cached is None:
+            return profile
+        return DeploymentRecipientProfile(
+            deployment_id=profile.deployment_id,
+            recipient_id=cached.recipient_id or profile.recipient_id,
+            region=cached.region or profile.region,
+            privacy_authorized=(
+                cached.privacy_authorized if cached.privacy_authorized is not None else profile.privacy_authorized
+            ),
+            no_retention=cached.no_retention or profile.no_retention,
+            is_local=cached.is_local or profile.is_local,
+            allowed_raw_entities=cached.allowed_raw_entities,
+            disallowed_entity_types=cached.disallowed_entity_types | profile.disallowed_entity_types,
+        )
+
+    def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
+        if self._pii_replace_enabled(request_kwargs):
+            return True
+        return extract_privacy_constraints(request_kwargs, self._config).has_recipient_constraints()
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: Router deployment filter callback contract
+        messages: object,
+        request_kwargs: dict[str, object] | None = None,  # mutable-ok: Router deployment filter callback contract
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:  # mutable-ok: Router deployment filter return signature
+        _ = (model, messages, parent_otel_span)
+        req_map: Final[Mapping[str, object]] = request_kwargs or {}
+        if not self.filters_deployments_for(req_map):
+            return healthy_deployments
+
+        snap: Final = self._state_store.get_inflight_snapshot(req_map)
+        constraints: Final = (
+            snap.constraints if snap is not None else extract_privacy_constraints(req_map, self._config)
+        )
+        detected_types: Final[frozenset[str]] = snap.detected_entity_types if snap is not None else frozenset()
+
+        compliant: Final[list[dict[str, object]]] = []  # mutable-ok: filtered Router deployments
+        reasons: Final[list[str]] = []  # mutable-ok: tracks rejection reasons for fail-closed error
+        for dep in healthy_deployments:
+            profile = DeploymentRecipientProfile.from_deployment_or_kwargs(dep)
+            self._state_store.cache_deployment_profile(profile)
+            reason = evaluate_recipient_compliance(profile, constraints, detected_types)
+            if reason is None:
+                compliant.append(dep)
+            else:
+                reasons.append(reason)
+
+        if not compliant:
+            summary: Final = "; ".join(reasons[:3]) or "No deployment satisfies request privacy constraints"
+            raise RecipientPolicyViolationError(summary)
+        return compliant
+
+    async def _retransform_for_deployment(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: re-transforms outbound deployment kwargs from post-L4 snapshot
+        snap: InflightRequestSnapshot,
+        profile: DeploymentRecipientProfile,
+        call_type: str | None,
+    ) -> None:
+        effective_raw: Final = (
+            (snap.constraints.allowed_raw_entities & profile.allowed_raw_entities)
+            if snap.constraints.allowed_raw_entities
+            else profile.allowed_raw_entities
+        )
+        effective_no_retention: Final = snap.constraints.no_retention or profile.no_retention
+        if effective_raw == snap.applied_allowed_raw_entities and effective_no_retention == snap.applied_no_retention:
+            return
+
+        for payload_key in (
+            "messages",
+            "input",
+            "instructions",
+            "system",
+            "prompt",
+            "suffix",
+            "requests",
+            "extra_body",
+        ):
+            if payload_key in kwargs and kwargs[payload_key] is not None:
+                kwargs[payload_key] = copy.deepcopy(kwargs[payload_key])  # rebind-ok: isolates deployment copy
+
+        view: Final = extract_protocol_payload(kwargs, self._config, call_type=call_type)
+        restore_payload_texts(view.segments, snap.post_l4_texts)
+        for seg, orig_spans in zip(view.segments, snap.detected_spans_per_segment, strict=False):
+            seg.spans = _filter_spans_for_raw_allowlist(orig_spans, effective_raw)
+
+        blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in view.segments))
+        anonymizer: Final = await self._build_anonymizer_for_request(
+            "" if effective_no_retention else snap.session_key,
+            view.segments,
+            blocked_vals,
+            no_retention=effective_no_retention,
+        )
+        for seg in view.segments:
+            if seg.setter is None:
+                continue
+            new_text = anonymizer.replace(seg.text, seg.spans if seg.analyze else ())
+            if new_text != seg.text:
+                seg.setter(new_text)
+
+        if scan_raw_leaves_for_secrets(kwargs):
+            raise_guardrail_blocked(RecipientPolicyViolationFailure("Execution secret leaked during re-transformation"))
+
+        updated_map: Final = RestoreMap(anonymizer.restore_map(), allow_tool_restore=snap.allow_tool_restore)
+        self._state_store.save_request_restore_map(kwargs, updated_map, requested_stream=(kwargs.get("stream") is True))
+        updated_snap: Final = InflightRequestSnapshot(
+            protocol=snap.protocol,
+            post_l4_texts=snap.post_l4_texts,
+            detected_spans_per_segment=snap.detected_spans_per_segment,
+            detected_entity_types=snap.detected_entity_types,
+            applied_allowed_raw_entities=effective_raw,
+            applied_no_retention=effective_no_retention,
+            session_key=snap.session_key,
+            rule_span_count=snap.rule_span_count,
+            semantic_span_count=snap.semantic_span_count,
+            payload_version=snap.payload_version,
+            constraints=snap.constraints,
+            blocked_values=blocked_vals,
+            allow_tool_restore=snap.allow_tool_restore,
+            created_at=snap.created_at,
+        )
+        self._state_store.save_inflight_snapshot(kwargs, updated_snap)
+
+    async def async_pre_call_deployment_hook(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger pre-deployment hook mutates outbound kwargs
+        call_type: CallTypes | None,
+    ) -> dict[str, object] | None:  # mutable-ok: CustomLogger pre-deployment hook return signature
+        if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
+            data=kwargs, event_type=GuardrailEventHooks.pre_call
+        ):
+            return None
+
+        cfg: Final = self._config
+        verify_internal_context_or_raise(kwargs, cfg)
+        snap: Final = self._state_store.get_inflight_snapshot(kwargs)
+        constraints: Final = snap.constraints if snap is not None else extract_privacy_constraints(kwargs, cfg)
+        enforce_local_only_boundaries(
+            kwargs,
+            cfg,
+            local_only=constraints.local_only,
+            has_external_model_provider=(self._model_provider is not None),
+        )
+        profile: Final = self._merge_profile_with_cache(kwargs)
+        detected_types: Final[frozenset[str]] = snap.detected_entity_types if snap is not None else frozenset()
+        if snap is not None or constraints.has_recipient_constraints() or profile.privacy_authorized is False:
+            violation: Final = evaluate_recipient_compliance(profile, constraints, detected_types)
+            if violation is not None:
+                raise_guardrail_blocked(RecipientPolicyViolationFailure(violation))
+
+        if snap is None:
+            return kwargs
+
+        call_str: Final = str(call_type) if call_type is not None else None
+        await self._retransform_for_deployment(kwargs, snap, profile, call_str)
+        refreshed_snap: Final = self._state_store.get_inflight_snapshot(kwargs) or snap
+        req_id: Final = self._state_store.stream_request_key(
+            kwargs, create=False
+        ) or self._state_store.metadata_restore_key(kwargs, create=False)
+        audit_rec: Final = GuardrailAuditRecord(
+            request_id=req_id,
+            protocol=refreshed_snap.protocol,
+            payload_version=refreshed_snap.payload_version,
+            session_scope_hash="" if refreshed_snap.applied_no_retention else refreshed_snap.session_key,
+            recipient_id=profile.recipient_id,
+            region=profile.region,
+            no_retention=refreshed_snap.applied_no_retention,
+            local_only=constraints.local_only,
+            rule_span_count=refreshed_snap.rule_span_count,
+            semantic_span_count=refreshed_snap.semantic_span_count,
+            decision="allow_deployment",
+            created_at=time.time(),
+        )
+        await self._write_audit_or_fail(audit_rec, kwargs)
+        return kwargs
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth | None = None,
@@ -505,7 +771,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         data: dict[str, object] | None = None,  # mutable-ok: LiteLLM pre_call_hook contract mutates data dict
         call_type: CallTypesLiteral = "completion",
     ) -> Exception | str | dict[str, object] | None:  # mutable-ok: matches CustomLogger return signature
-        _ = (cache, call_type)
+        _ = cache
         if data is None:
             return None
         if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
@@ -514,61 +780,105 @@ class LocalPresidioGuardrail(CustomGuardrail):
             return data
 
         t_total_start: Final = time.perf_counter()
-        messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
+        cfg: Final = self._config
+        is_internal_call: Final = verify_internal_context_or_raise(data, cfg)
+        constraints: Final = extract_privacy_constraints(data, cfg)
+        enforce_local_only_boundaries(
+            data,
+            cfg,
+            local_only=constraints.local_only,
+            has_external_model_provider=(self._model_provider is not None),
+        )
+        if not cfg.retain_business_payload_in_logs:
+            _ensure_no_payload_logging_controls(data)
+        if constraints.no_retention:
+            _ensure_no_retention_cache_controls(data)
+
+        call_str: Final = str(call_type) if call_type else None
+        redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
 
         if not self._pii_replace_enabled(data):
-            redacted_mandatory: Final = apply_mandatory_request_protection(messages, self._config)
+            raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
+            extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
             self._state_store.drop_pending_restore_map(data)
-            verbose_proxy_logger.info("[LocalPresidio Bypass] mandatory_secret_redactions=%d", redacted_mandatory)
+            verbose_proxy_logger.info(
+                "[LocalPresidio Bypass] mandatory_secret_redactions=%d",
+                redacted_secrets + extra_redacted,
+            )
             return data
 
-        if not messages:
-            return data
-
-        cfg: Final = self._config
-        is_context_summary: Final = clean_request_history(messages)
-        redacted_secrets: Final = redact_execution_secrets_in_messages(messages, cfg)
-
+        messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
+        is_context_summary: Final = clean_request_history(messages) if messages else False
         image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
-        enforce_non_text_policy(messages, cfg, image_jobs)
+        if messages:
+            enforce_non_text_policy(messages, cfg, image_jobs)
         image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
 
-        base_segments: Final = collect_text_segments(messages, cfg)
-        session_key: Final = self._state_store.session_key(data, user_api_key_dict)
-        self._canonicalize_session_history(base_segments, self._state_store.session_restore_map(session_key))
+        view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
+        raw_session_key: Final = (
+            "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
+        )
+        if raw_session_key:
+            self._canonicalize_session_history(view.segments, self._state_store.session_restore_map(raw_session_key))
+        post_l4_texts: Final = snapshot_payload_texts(view.segments)
+        payload_version: Final = compute_payload_version(view.protocol, view.segments)
 
-        show_turn_notice: Final = cfg.show_replacements and not is_context_summary
+        show_turn_notice: Final = bool(messages) and cfg.show_replacements and not is_context_summary
         latest_user_idx: Final = latest_direct_user_index(messages) if show_turn_notice else -1
         turn_key: Final = (
             notice_turn_key(data, messages, latest_user_idx)
-            if show_turn_notice and bool(session_key) and cfg.show_replacements_scope != "all"
+            if show_turn_notice and bool(raw_session_key) and cfg.show_replacements_scope != "all"
             else ""
         )
-        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(session_key, turn_key)
+        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(raw_session_key, turn_key)
 
-        all_segments: Final = (*base_segments, *ocr_only_segments)
+        all_segments: Final = (*view.segments, *ocr_only_segments)
         analyze_segments: Final = tuple(seg for seg in all_segments if seg.analyze and seg.text.strip())
         if not analyze_segments and not pending_tool_notice:
             return data
 
-        cache_hits, char_len = await asyncio.to_thread(_analyze_segments_sync, self._detector, analyze_segments)
+        rule_cnt, sem_cnt, cache_hits, char_len = await self._dual_check.inspect_segments(
+            segments=analyze_segments,
+            payload_version=payload_version,
+            is_internal_call=is_internal_call,
+        )
         for job in image_jobs:
             job_segs = tuple(seg for img_job, _, seg in image_segments if img_job is job)
             add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)
+
+        detected_spans_per_seg: Final = tuple(seg.spans for seg in view.segments)
+        detected_entity_types: Final = _collect_entity_types(all_segments)
+        disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types
+        if disallowed_hits:
+            joined_disallowed: Final = ",".join(sorted(disallowed_hits))
+            raise_guardrail_blocked(
+                RecipientPolicyViolationFailure(f"Detected disallowed PII entities: {joined_disallowed}")
+            )
+
+        for seg in view.segments:
+            seg.spans = _filter_spans_for_raw_allowlist(seg.spans, constraints.allowed_raw_entities)
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
         if not blocked_vals and not pending_tool_notice:
             return data
 
         self._state_store.cleanup_stale_restore_maps()
-        anonymizer: Final = await self._build_anonymizer_for_request(session_key, analyze_segments, blocked_vals)
+        anonymizer: Final = await self._build_anonymizer_for_request(
+            raw_session_key,
+            analyze_segments,
+            blocked_vals,
+            no_retention=constraints.no_retention,
+        )
         changed_segments: Final = await self._apply_image_and_text_replacements(
             anonymizer, all_segments, image_jobs, image_segments
         )
+        if scan_raw_leaves_for_secrets(data):
+            raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
 
+        allow_tool_restore: Final = self._tool_restore_authorized(data)
         base_restore_map: Final = RestoreMap(
             anonymizer.restore_map(),
-            allow_tool_restore=self._tool_restore_authorized(data),
+            allow_tool_restore=allow_tool_restore,
         )
         restore_map: Final = (
             self._with_replacement_notice(
@@ -577,7 +887,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 all_segments,
                 messages,
                 image_jobs,
-                session_key=session_key,
+                session_key=raw_session_key,
                 turn_key=turn_key,
             )
             if show_turn_notice
@@ -587,10 +897,47 @@ class LocalPresidioGuardrail(CustomGuardrail):
         keys, stream_key = self._state_store.save_request_restore_map(
             data, restore_map, requested_stream=(data.get("stream") is True)
         )
+        inflight_snap: Final = InflightRequestSnapshot(
+            protocol=view.protocol,
+            post_l4_texts=post_l4_texts,
+            detected_spans_per_segment=detected_spans_per_seg,
+            detected_entity_types=detected_entity_types,
+            applied_allowed_raw_entities=constraints.allowed_raw_entities,
+            applied_no_retention=constraints.no_retention,
+            session_key=raw_session_key,
+            rule_span_count=rule_cnt,
+            semantic_span_count=sem_cnt,
+            payload_version=payload_version,
+            constraints=constraints,
+            blocked_values=blocked_vals,
+            allow_tool_restore=allow_tool_restore,
+            created_at=time.time(),
+        )
+        self._state_store.save_inflight_snapshot(data, inflight_snap)
+        audit_id: Final = stream_key or (keys[0] if keys else "")
+        await self._write_audit_or_fail(
+            GuardrailAuditRecord(
+                request_id=audit_id,
+                protocol=view.protocol,
+                payload_version=payload_version,
+                session_scope_hash=raw_session_key,
+                recipient_id=str(data.get("model") or ""),
+                region="",
+                no_retention=constraints.no_retention,
+                local_only=constraints.local_only,
+                rule_span_count=rule_cnt,
+                semantic_span_count=sem_cnt,
+                decision="allow",
+                created_at=time.time(),
+            ),
+            data,
+        )
+
         total_ms: Final = (time.perf_counter() - t_total_start) * 1000
         verbose_proxy_logger.info(
-            "[LocalPresidio PreCall] keys=%s | stream_key=%s | segments=%d | changed=%d | cache_hits=%d | "
-            "chars=%d | secrets=%d | map=%s | cost=%.2fms",
+            "[LocalPresidio PreCall] protocol=%s | keys=%s | stream_key=%s | segments=%d | changed=%d | "
+            "cache_hits=%d | chars=%d | secrets=%d | map_count=%d | cost=%.2fms",
+            view.protocol,
             keys,
             stream_key or "none",
             len(all_segments),
@@ -598,7 +945,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             cache_hits,
             char_len,
             redacted_secrets,
-            restore_map_preview(restore_map),
+            len(restore_map),
             total_ms,
         )
         return data
@@ -611,9 +958,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
     ) -> object:
         _ = user_api_key_dict
         restore_map, _, _ = self._state_store.pop_client_restore_map(data)
+        self._state_store.clear_inflight_snapshot(data)
         if not restore_map:
             return response
-        restored: Final = restore_response(response, restore_map, "async_post_call_success_hook")
+        detached: Final = detach_response(response)
+        restored: Final = restore_response(detached, restore_map, "async_post_call_success_hook")
         append_notice_to_response(restored, restore_map, self._state_store.finish_tool_notice)
         return restored
 
@@ -624,10 +973,9 @@ class LocalPresidioGuardrail(CustomGuardrail):
         call_type: str,
     ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger hook signature
         _ = call_type
-        restore_map, _, _ = self._state_store.pop_logging_restore_map(kwargs)
-        if restore_map:
-            restored: Final = restore_response(result, restore_map, "async_logging_hook")
-            return kwargs, restored
+        self._state_store.clear_inflight_snapshot(kwargs)
+        if not self._config.retain_business_payload_in_logs:
+            _scrub_logging_payload(kwargs)
         return kwargs, result
 
     async def async_post_call_streaming_iterator_hook(
@@ -641,6 +989,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if state is None:
             async for chunk in response:
                 yield chunk
+            self._state_store.clear_inflight_snapshot(request_data)
             return
 
         completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
@@ -650,12 +999,17 @@ class LocalPresidioGuardrail(CustomGuardrail):
                     chunk, state, self._state_store.finish_tool_notice
                 )
                 if finished and not completed:
+                    for tail_chunk in state.flush_remaining():
+                        yield tail_chunk
                     self._state_store.complete_stream_state(request_key)
                     completed = True
                 yield restored_chunk
+            for tail_chunk in state.flush_remaining():
+                yield tail_chunk
         finally:
             if not completed:
                 self._state_store.complete_stream_state(request_key)
+            self._state_store.clear_inflight_snapshot(request_data)
 
     async def async_post_call_failure_hook(
         self,

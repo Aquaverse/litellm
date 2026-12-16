@@ -17,6 +17,13 @@ from litellm.caching.caching import DualCache
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import (
+    mint_internal_classifier_context,
+)
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.errors import (
+    DetectorExecutionError,
+    RecipientPolicyViolationError,
+)
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
     LocalPresidioDependencies,
     LocalPresidioGuardrail,
@@ -24,9 +31,13 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import redact_image_bytes
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import (
     DetectedEntity,
+    GuardrailAuditRecord,
     OcrLine,
     RecognizerResultProtocol,
+    SemanticCheckResult,
+    SemanticSpan,
 )
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.protocol_adapter import compute_payload_version
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
     PiiDetector,
     RegexFallbackAnalyzer,
@@ -330,7 +341,7 @@ async def test_pre_call_post_call_logging_and_tool_restore_authorization() -> No
     fake_person: Final = masked_prompt.split("Send summary to ", 1)[1].split(" at ", 1)[0]
     fake_email: Final = masked_prompt.rsplit(" at ", 1)[1]
 
-    model_reply: dict[str, object] = {
+    model_reply: dict[str, object] = {  # mutable-ok: mutable response payload for detachment test
         "choices": [
             {
                 "finish_reason": "tool_calls",
@@ -349,23 +360,50 @@ async def test_pre_call_post_call_logging_and_tool_restore_authorization() -> No
             }
         ]
     }
-    log_copy: dict[str, object] = {
+    log_copy: dict[str, object] = {  # mutable-ok: simulated logger payload copy
         "choices": [{"finish_reason": "stop", "message": {"content": f"Logged {fake_person}"}}]
     }
+    log_kwargs: dict[str, object] = {  # mutable-ok: simulated logging hook kwargs
+        **req,
+        "served_output_texts": [f"Logged {fake_person}"],
+        "model_call_details": {"served_output_texts": [f"Logged {fake_person}"]},
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": masked_prompt}],
+            "response": f"Logged {fake_person}",
+        },
+    }
 
-    await guardrail.async_post_call_success_hook(req, auth, model_reply)  # pyright: ignore[reportArgumentType]  # dict response payload test
-    _, restored_log = await guardrail.async_logging_hook(req, log_copy, "acompletion")
+    restored_reply: Final = await guardrail.async_post_call_success_hook(
+        req,
+        auth,
+        model_reply,  # pyright: ignore[reportArgumentType]  # dict response payload test
+    )
+    scrubbed_kwargs, scrubbed_log = await guardrail.async_logging_hook(log_kwargs, log_copy, "acompletion")
 
-    reply_choices: Final = model_reply["choices"]
-    assert isinstance(reply_choices, list)
-    reply_msg: Final = reply_choices[0]["message"]
-    assert reply_msg["content"] == "Drafting email for Alice Woods (alice.w@company.com)."
-    assert fake_email in reply_msg["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(restored_reply, dict)
+    restored_choices: Final = restored_reply["choices"]
+    assert isinstance(restored_choices, list)
+    restored_msg: Final = restored_choices[0]["message"]
+    assert restored_msg["content"] == "Drafting email for Alice Woods (alice.w@company.com)."
+    assert fake_email in restored_msg["tool_calls"][0]["function"]["arguments"]
 
-    assert isinstance(restored_log, dict)
-    log_choices: Final = restored_log["choices"]
+    orig_choices: Final = model_reply["choices"]
+    assert isinstance(orig_choices, list)
+    assert fake_person in orig_choices[0]["message"]["content"]
+    assert "Alice Woods" not in orig_choices[0]["message"]["content"]
+
+    assert req["standard_callback_dynamic_params"] == {"turn_off_message_logging": True}
+    assert "served_output_texts" not in scrubbed_kwargs
+    scrubbed_details: Final = scrubbed_kwargs["model_call_details"]
+    assert isinstance(scrubbed_details, dict) and "served_output_texts" not in scrubbed_details
+    std_log_obj: Final = scrubbed_kwargs["standard_logging_object"]
+    assert isinstance(std_log_obj, dict) and std_log_obj["messages"] == "[REDACTED_BY_LOCAL_PRESIDIO]"
+
+    assert isinstance(scrubbed_log, dict)
+    log_choices: Final = scrubbed_log["choices"]
     assert isinstance(log_choices, list)
-    assert log_choices[0]["message"]["content"] == "Logged Alice Woods"
+    assert log_choices[0]["message"]["content"] == f"Logged {fake_person}"
+    assert "Alice Woods" not in json.dumps(scrubbed_log)
 
 
 @pytest.mark.asyncio
@@ -578,7 +616,7 @@ async def test_apply_guardrail_endpoint_interface_masks_and_restores() -> None:
 
 
 @pytest.mark.asyncio
-async def test_remote_presidio_onnx_analyzer_auto_mixed_script_and_fallback(
+async def test_remote_presidio_onnx_analyzer_auto_mixed_script_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime_token: Final = "-".join(("presidio", "unit", "token", "9876"))
@@ -593,7 +631,7 @@ async def test_remote_presidio_onnx_analyzer_auto_mixed_script_and_fallback(
     assert cfg.remote_analyzer_api_key == runtime_token
 
     prompt: Final = "王建国和 John Smith 在上海市浦东新区世纪大道100号的 Microsoft 开会，电话 +86 138 0013 8000"
-    observed_calls: list[tuple[str, str, str]] = []
+    observed_calls: list[tuple[str, str, str]] = []  # mutable-ok: records HTTP analyzer calls
 
     def handle_success(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content.decode("utf-8"))
@@ -643,13 +681,14 @@ async def test_remote_presidio_onnx_analyzer_auto_mixed_script_and_fallback(
         base_url=cfg.remote_analyzer_url,
         api_key=cfg.remote_analyzer_api_key,
         http_client=mock_http,
-        fallback=RegexFallbackAnalyzer(),
     )
     guardrail: Final = LocalPresidioGuardrail(
         config=cfg,
         dependencies=LocalPresidioDependencies(analyzer=remote_analyzer, model_replacement_provider=None),
     )
-    req: dict[str, object] = {"messages": [{"role": "user", "content": prompt}]}
+    req: dict[str, object] = {  # mutable-ok: chat request payload
+        "messages": [{"role": "user", "content": prompt}]
+    }
     await guardrail.async_pre_call_hook(data=req)
 
     assert observed_calls == [("http://127.0.0.1:5001/analyze", f"Bearer {runtime_token}", "auto")]
@@ -666,26 +705,725 @@ async def test_remote_presidio_onnx_analyzer_auto_mixed_script_and_fallback(
     fake_reply: Final = ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": outbound_text}}]
     )
-    await guardrail.async_post_call_success_hook(data=req, user_api_key_dict=UserAPIKeyAuth(), response=fake_reply)
-    assert fake_reply.choices[0].message.content == prompt  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+    restored_reply: Final = await guardrail.async_post_call_success_hook(
+        data=req, user_api_key_dict=UserAPIKeyAuth(), response=fake_reply
+    )
+    assert isinstance(restored_reply, ModelResponse)
+    assert restored_reply.choices[0].message.content == prompt  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+    assert fake_reply.choices[0].message.content == outbound_text  # pyright: ignore[reportAttributeAccessIssue]  # detached original preserved
 
     failing_http: Final = HTTPHandler(
         client=httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503, text="unavailable")))
     )
-    fallback_analyzer: Final = RemotePresidioOnnxAnalyzer(
+    failing_analyzer: Final = RemotePresidioOnnxAnalyzer(
         base_url="http://127.0.0.1:5001",
         api_key=runtime_token,
         http_client=failing_http,
         fallback=RegexFallbackAnalyzer(),
     )
-    fallback_guardrail: Final = LocalPresidioGuardrail(
+    with pytest.raises(DetectorExecutionError) as det_err:
+        failing_analyzer.analyze(text="13800138000", language="auto", score_threshold=0.05, entities=["PHONE_NUMBER"])
+    assert det_err.value.code == "detector_unavailable"
+
+    failing_guardrail: Final = LocalPresidioGuardrail(
         config=cfg,
-        dependencies=LocalPresidioDependencies(analyzer=fallback_analyzer, model_replacement_provider=None),
+        dependencies=LocalPresidioDependencies(analyzer=failing_analyzer, model_replacement_provider=None),
     )
-    fallback_req: dict[str, object] = {"messages": [{"role": "user", "content": "备用手机号 13800138000"}]}
-    await fallback_guardrail.async_pre_call_hook(data=fallback_req)
-    fb_msgs: Final = fallback_req["messages"]
-    assert isinstance(fb_msgs, list)
-    fb_first: Final = fb_msgs[0]
-    assert isinstance(fb_first, dict)
-    assert "13800138000" not in str(fb_first["content"])
+    failing_req: dict[str, object] = {  # mutable-ok: chat request payload for fail-closed test
+        "messages": [{"role": "user", "content": "Backup phone 13800138000"}]
+    }
+    with pytest.raises(HTTPException) as exc_info:
+        await failing_guardrail.async_pre_call_hook(data=failing_req)
+    assert exc_info.value.status_code == 400
+    assert isinstance(exc_info.value.detail, dict)
+    assert exc_info.value.detail["code"] == "detector_unavailable"
+    assert exc_info.value.detail["status"] == "paused"
+
+    def raise_timeout(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("analyzer timed out")
+
+    timeout_analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url="http://127.0.0.1:5001",
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(raise_timeout))),
+    )
+    timeout_guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(analyzer=timeout_analyzer, model_replacement_provider=None),
+    )
+    with pytest.raises(HTTPException) as timeout_exc:
+        await timeout_guardrail.async_pre_call_hook(
+            data={"messages": [{"role": "user", "content": "Backup phone 13800138000"}]}
+        )
+    assert timeout_exc.value.status_code == 400
+    assert isinstance(timeout_exc.value.detail, dict)
+    assert timeout_exc.value.detail["code"] == "detector_timeout"
+    assert timeout_exc.value.detail["status"] == "paused"
+
+
+class _StubSemanticClassifier:
+    def __init__(
+        self,
+        *,
+        spans: tuple[SemanticSpan, ...] = (),
+        complete: bool = True,
+        override_version: str | None = None,
+        error: Exception | None = None,
+        use_text_match: bool = False,
+    ) -> None:
+        self._spans: Final = spans
+        self._complete: Final = complete
+        self._override_version: Final = override_version
+        self._error: Final = error
+        self._use_text_match: Final = use_text_match
+
+    async def classify(
+        self,
+        *,
+        text: str,
+        field_path: str,
+        payload_version: str,
+        entities: tuple[str, ...],
+    ) -> SemanticCheckResult:
+        _ = (field_path, entities)
+        if self._error is not None:
+            raise self._error
+        resolved: Final[list[SemanticSpan]] = []  # mutable-ok: builds stub semantic spans
+        for span in self._spans:
+            if self._use_text_match and span.matched_text and span.matched_text in text:
+                idx = text.index(span.matched_text)
+                resolved.append(
+                    SemanticSpan(
+                        start=idx,
+                        end=idx + len(span.matched_text),
+                        entity_type=span.entity_type,
+                        score=span.score,
+                        decision=span.decision,
+                        matched_text=span.matched_text,
+                        source=span.source,
+                    )
+                )
+            elif not self._use_text_match:
+                resolved.append(span)
+        return SemanticCheckResult(
+            payload_version=self._override_version if self._override_version is not None else payload_version,
+            complete=self._complete,
+            spans=tuple(resolved),
+            classifier_id="stub_semantic",
+        )
+
+
+class _RecordingAuditSink:
+    def __init__(self, *, fail_with: Exception | None = None) -> None:
+        self._fail_with: Final = fail_with
+        self.records: Final[list[GuardrailAuditRecord]] = []  # mutable-ok: collects audit records
+
+    async def write_pre_call_audit(self, record: GuardrailAuditRecord) -> None:
+        if self._fail_with is not None:
+            raise self._fail_with
+        self.records.append(record)
+
+
+@pytest.mark.asyncio
+async def test_cross_protocol_responses_and_anthropic_masking_and_detached_restore() -> None:
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON", "Acme Bank": "ORGANIZATION"}),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    api_secret: Final = _build_runtime_api_secret()
+    auth: Final = UserAPIKeyAuth(team_id="team-xproto")
+
+    resp_req: dict[str, object] = {  # mutable-ok: Responses API request payload
+        "instructions": f"Help Alice Woods ({api_secret})",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Reach alice@acme.com"}]},
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": '{"phone": "13800138000"}'},
+            {"type": "custom_tool_call", "call_id": "c2", "name": "crm", "input": {"owner": "Alice Woods"}},
+            {"type": "function_call_output", "call_id": "c1", "output": "Employer: Acme Bank"},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Checking Alice Woods"}]},
+        ],
+        "extra_body": {"audit_note": "Notify alice@acme.com"},
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=resp_req, call_type="aresponses")
+    serialized_resp_req: Final = json.dumps(resp_req, ensure_ascii=False)
+    for sensitive in ("Alice Woods", "alice@acme.com", "13800138000", "Acme Bank", api_secret):
+        assert sensitive not in serialized_resp_req
+
+    fake_phone: Final = json.loads(resp_req["input"][1]["arguments"])["phone"]  # pyright: ignore[reportIndexIssue,reportArgumentType]  # test fixture dict
+    fake_owner: Final = resp_req["input"][2]["input"]["owner"]  # pyright: ignore[reportIndexIssue]  # test fixture dict
+    upstream_resp: dict[str, object] = {  # mutable-ok: simulated Responses upstream object
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": f"Called {fake_owner} on {fake_phone}."}],
+            }
+        ]
+    }
+    restored_resp: Final = await guardrail.async_post_call_success_hook(
+        resp_req,
+        auth,
+        upstream_resp,  # pyright: ignore[reportArgumentType]  # dict response payload test
+    )
+    assert isinstance(restored_resp, dict)
+    assert "Called Alice Woods on 13800138000." in json.dumps(restored_resp)
+    assert "Alice Woods" not in json.dumps(upstream_resp)
+
+    anth_req: dict[str, object] = {  # mutable-ok: Anthropic messages request payload
+        "system": [{"type": "text", "text": f"Primary contact: Alice Woods ({api_secret})"}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "document", "title": "HR", "content": "Email alice@acme.com"},
+                    {"type": "tool_use", "id": "tu1", "name": "mail", "input": {"to": "alice@acme.com"}},
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": [{"type": "text", "text": "13800138000"}]},
+                ],
+            }
+        ],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=anth_req, call_type="anthropic_messages")
+    serialized_anth: Final = json.dumps(anth_req, ensure_ascii=False)
+    for sensitive in ("Alice Woods", "alice@acme.com", "13800138000", api_secret):
+        assert sensitive not in serialized_anth
+
+    fake_email_anth: Final = anth_req["messages"][0]["content"][1]["input"]["to"]  # pyright: ignore[reportIndexIssue]  # test fixture dict
+    upstream_anth: dict[str, object] = {  # mutable-ok: simulated Anthropic response object
+        "content": [{"type": "text", "text": f"Emailed {fake_email_anth}"}],
+        "stop_reason": "end_turn",
+    }
+    restored_anth: Final = await guardrail.async_post_call_success_hook(
+        anth_req,
+        auth,
+        upstream_anth,  # pyright: ignore[reportArgumentType]  # dict response payload test
+    )
+    assert isinstance(restored_anth, dict)
+    assert restored_anth["content"][0]["text"] == "Emailed alice@acme.com"  # pyright: ignore[reportIndexIssue]  # test dict
+    assert upstream_anth["content"][0]["text"] == f"Emailed {fake_email_anth}"  # pyright: ignore[reportIndexIssue]  # detached original
+
+
+@pytest.mark.asyncio
+async def test_cross_protocol_embeddings_completions_and_batches() -> None:
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON"}),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="team-emb")
+
+    emb_req: dict[str, object] = {  # mutable-ok: embeddings request
+        "model": "text-embedding-3-small",
+        "input": ["Alice Woods", "alice@acme.com"],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=emb_req, call_type="aembedding")
+    emb_inputs: Final = emb_req["input"]
+    assert isinstance(emb_inputs, list)
+    assert "Alice Woods" not in emb_inputs[0] and "alice@acme.com" not in emb_inputs[1]
+
+    for bad_input in ([101, 202, 303], [[101, 202]]):
+        with pytest.raises(HTTPException) as token_exc:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=auth,
+                data={"model": "text-embedding-3-small", "input": bad_input},
+                call_type="aembedding",
+            )
+        assert token_exc.value.status_code == 400
+        assert isinstance(token_exc.value.detail, dict)
+        assert token_exc.value.detail["code"] == "unsupported_protocol_payload"
+
+    comp_req: dict[str, object] = {  # mutable-ok: legacy completions request
+        "prompt": "Dear Alice Woods,",
+        "suffix": "Reply to 13800138000",
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=comp_req, call_type="text_completion")
+    assert "Alice Woods" not in str(comp_req["prompt"])
+    assert "13800138000" not in str(comp_req["suffix"])
+
+    batch_line_1: Final = json.dumps(
+        {"custom_id": "1", "body": {"messages": [{"role": "user", "content": "Alice Woods"}]}}
+    )
+    batch_line_2: Final = json.dumps({"custom_id": "2", "body": {"input": "Phone 13800138000"}})
+    batch_req: dict[str, object] = {  # mutable-ok: batch payload
+        "requests": [{"body": {"messages": [{"role": "user", "content": "Contact alice@acme.com"}]}}],
+        "input_file_jsonl": f"{batch_line_1}\n{batch_line_2}",
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=batch_req)
+    assert "alice@acme.com" not in json.dumps(batch_req["requests"])
+    assert "Alice Woods" not in str(batch_req["input_file_jsonl"])
+    assert "13800138000" not in str(batch_req["input_file_jsonl"])
+
+    with pytest.raises(HTTPException) as unknown_exc:
+        await guardrail.async_pre_call_hook(user_api_key_dict=auth, data={"opaque_blob": "Alice Woods"})
+    assert unknown_exc.value.status_code == 400
+    assert isinstance(unknown_exc.value.detail, dict)
+    assert unknown_exc.value.detail["code"] == "unsupported_protocol_payload"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_sse_bytes_streaming_restores_split_surrogate_and_flushes_eof() -> None:
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON"}),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    req: dict[str, object] = {  # mutable-ok: streaming Anthropic request
+        "litellm_call_id": "call-anth-sse-1",
+        "stream": True,
+        "system": "Support",
+        "messages": [{"role": "user", "content": "Ping Alice Woods"}],
+    }
+    auth: Final = UserAPIKeyAuth(team_id="team-sse")
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=req, call_type="anthropic_messages")
+    fake_person: Final = _first_message_text(req).removeprefix("Ping ")
+    split_pos: Final = max(1, len(fake_person) // 2)
+
+    async def raw_sse_chunks() -> AsyncGenerator[bytes, None]:
+        chunk_1 = json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": f"Hi {fake_person[:split_pos]}"},
+            }
+        )
+        chunk_2 = json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": f"{fake_person[split_pos:]}!"},
+            }
+        )
+        yield f"event: content_block_delta\ndata: {chunk_1}\n\n".encode()
+        yield f"event: content_block_delta\ndata: {chunk_2}\n\n".encode()
+
+    fragments: Final[list[str]] = []  # mutable-ok: gathers restored SSE delta text
+    async for raw_frame in guardrail.async_post_call_streaming_iterator_hook(auth, raw_sse_chunks(), req):
+        assert isinstance(raw_frame, bytes)
+        for line in raw_frame.decode("utf-8").splitlines():
+            if line.startswith("data: "):
+                parsed = json.loads(line[6:])
+                delta_text = parsed.get("delta", {}).get("text", "")
+                if isinstance(delta_text, str):
+                    fragments.append(delta_text)
+
+    assert "".join(fragments) == "Hi Alice Woods!"
+
+
+@pytest.mark.asyncio
+async def test_audit_sink_failure_blocks_pre_call_fail_closed() -> None:
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", audit_fail_closed=True),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON"}),
+            semantic_classifier=_StubSemanticClassifier(),
+            audit_sink=_RecordingAuditSink(fail_with=OSError("audit storage unreachable")),
+            model_replacement_provider=None,
+        ),
+    )
+    req: dict[str, object] = {  # mutable-ok: pre-call payload
+        "messages": [{"role": "user", "content": "Call Alice Woods"}]
+    }
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_pre_call_hook(data=req)
+    assert exc_info.value.status_code == 400
+    assert isinstance(exc_info.value.detail, dict)
+    assert exc_info.value.detail["code"] == "audit_write_failed"
+    assert guardrail.stream_restore_map_for_request(req) == {}
+
+
+@pytest.mark.asyncio
+async def test_dual_check_union_confidence_completeness_version_and_symmetric_conflicts() -> None:
+    union_classifier: Final = _StubSemanticClassifier(
+        spans=(SemanticSpan(start=-1, end=-1, entity_type="PERSON", score=0.91, matched_text="Mara Lindqvist"),),
+        use_text_match=True,
+    )
+    union_guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({}),
+            semantic_classifier=union_classifier,
+            model_replacement_provider=None,
+        ),
+    )
+    union_req: dict[str, object] = {  # mutable-ok: union dual-check payload
+        "messages": [{"role": "user", "content": "Badge owner is Mara Lindqvist"}]
+    }
+    await union_guardrail.async_pre_call_hook(data=union_req)
+    assert "Mara Lindqvist" not in _first_message_text(union_req)
+
+    low_conf_guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", min_confidence_threshold=0.70),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({}),
+            semantic_classifier=_StubSemanticClassifier(
+                spans=(SemanticSpan(start=-1, end=-1, entity_type="PERSON", score=0.55, matched_text="Alice Woods"),),
+                use_text_match=True,
+            ),
+            model_replacement_provider=None,
+        ),
+    )
+    with pytest.raises(HTTPException) as low_exc:
+        await low_conf_guardrail.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Alice Woods"}]})
+    assert low_exc.value.status_code == 400
+    assert isinstance(low_exc.value.detail, dict)
+    assert low_exc.value.detail["code"] == "low_confidence_detection"
+    assert low_exc.value.detail["status"] == "paused"
+
+    for bad_classifier in (
+        _StubSemanticClassifier(complete=False),
+        _StubSemanticClassifier(override_version="wrong-version"),
+    ):
+        bad_g = LocalPresidioGuardrail(
+            config=LocalPresidioConfig(pii_replace_enable="true"),
+            dependencies=LocalPresidioDependencies(
+                analyzer=_StubAnalyzer({}),
+                semantic_classifier=bad_classifier,
+                model_replacement_provider=None,
+            ),
+        )
+        with pytest.raises(HTTPException) as ver_exc:
+            await bad_g.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Hello"}]})
+        assert ver_exc.value.status_code == 400
+        assert isinstance(ver_exc.value.detail, dict)
+        assert ver_exc.value.detail["code"] == "detector_unavailable"
+
+    unlocatable_g: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({}),
+            semantic_classifier=_StubSemanticClassifier(
+                spans=(SemanticSpan(start=0, end=5, entity_type="PERSON", score=0.9, matched_text="Ghost"),),
+            ),
+            model_replacement_provider=None,
+        ),
+    )
+    with pytest.raises(HTTPException) as unloc_exc:
+        await unlocatable_g.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Hello world"}]})
+    assert unloc_exc.value.status_code == 400
+    assert isinstance(unloc_exc.value.detail, dict)
+    assert unloc_exc.value.detail["code"] == "unlocatable_span"
+
+    for sem_decision, sem_entity in (("allow", "PERSON"), ("anonymize", "CN_ID_CARD"), ("anonymize", "ORGANIZATION")):
+        sample = "Contact 11010519491231002X today" if sem_entity == "CN_ID_CARD" else "Contact Alice Woods today"
+        rule_map = {} if sem_entity == "CN_ID_CARD" else {"Alice Woods": "PERSON"}
+        conflict_span = SemanticSpan(
+            start=-1,
+            end=-1,
+            entity_type="PERSON" if sem_entity == "CN_ID_CARD" else sem_entity,
+            score=0.92,
+            decision=sem_decision,  # pyright: ignore[reportArgumentType]  # literal tuple union
+            matched_text="11010519491231002X" if sem_entity == "CN_ID_CARD" else "Alice Woods",
+        )
+        conflict_g = LocalPresidioGuardrail(
+            config=LocalPresidioConfig(pii_replace_enable="true"),
+            dependencies=LocalPresidioDependencies(
+                analyzer=_StubAnalyzer(rule_map),
+                semantic_classifier=_StubSemanticClassifier(spans=(conflict_span,), use_text_match=True),
+                model_replacement_provider=None,
+            ),
+        )
+        with pytest.raises(HTTPException) as conf_exc:
+            await conflict_g.async_pre_call_hook(data={"messages": [{"role": "user", "content": sample}]})
+        assert conf_exc.value.status_code == 400
+        assert isinstance(conf_exc.value.detail, dict)
+        assert conf_exc.value.detail["code"] == "dual_check_conflict"
+        assert conf_exc.value.detail["status"] == "paused"
+
+    class _ScoredAnalyzer:
+        def __init__(self, hits: tuple[DetectedEntity, ...]) -> None:
+            self._hits: Final = hits
+
+        def analyze(
+            self,
+            *,
+            text: str,
+            language: str,
+            score_threshold: float,
+            entities: list[str],  # mutable-ok: matches AnalyzerProtocol
+        ) -> Sequence[RecognizerResultProtocol]:
+            _ = (text, language, score_threshold, entities)
+            return self._hits
+
+    standalone_low_g: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", min_confidence_threshold=0.70),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_ScoredAnalyzer((DetectedEntity(start=8, end=19, entity_type="PERSON", score=0.45),)),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    with pytest.raises(HTTPException) as rule_low_exc:
+        await standalone_low_g.async_pre_call_hook(
+            data={"messages": [{"role": "user", "content": "Contact Alice Woods"}]}
+        )
+    assert rule_low_exc.value.status_code == 400
+    assert isinstance(rule_low_exc.value.detail, dict)
+    assert rule_low_exc.value.detail["code"] == "low_confidence_detection"
+
+    shadowed_rule_g: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", min_confidence_threshold=0.70),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_ScoredAnalyzer(
+                (
+                    DetectedEntity(start=5, end=16, entity_type="US_DRIVER_LICENSE", score=0.40),
+                    DetectedEntity(start=5, end=16, entity_type="PHONE_NUMBER", score=1.0),
+                )
+            ),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    shadowed_req: dict[str, object] = {  # mutable-ok: shadowed hypothesis resolution payload
+        "messages": [{"role": "user", "content": "Call 13800138000"}]
+    }
+    await shadowed_rule_g.async_pre_call_hook(data=shadowed_req)
+    assert "13800138000" not in _first_message_text(shadowed_req)
+
+
+@pytest.mark.asyncio
+async def test_internal_classifier_anti_forgery_and_depth_guard() -> None:
+    cfg: Final = LocalPresidioConfig.from_env({"pii_replace_enable": True, "surrogate_hmac_key": "unit-test-hmac-key"})
+    guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON"}),
+            semantic_classifier=_StubSemanticClassifier(error=AssertionError("should not recurse")),
+            model_replacement_provider=None,
+        ),
+    )
+
+    forged_payloads: Final[tuple[dict[str, object], ...]] = (
+        {"messages": [{"role": "user", "content": "Hi"}], "metadata": {"skip_dual_check": True}},
+        {"messages": [{"role": "user", "content": "Hi"}], "extra_body": {"internal_classifier": True}},
+        {
+            "messages": [{"role": "user", "content": "Hi"}],
+            "proxy_server_request": {"headers": {"x-local-presidio-internal": "true"}},
+        },
+    )
+    for forged in forged_payloads:
+        with pytest.raises(HTTPException) as forged_exc:
+            await guardrail.async_pre_call_hook(data=forged)
+        assert forged_exc.value.status_code == 403
+        assert isinstance(forged_exc.value.detail, dict)
+        assert forged_exc.value.detail["code"] == "forged_internal_context"
+
+    api_secret: Final = _build_runtime_api_secret()
+    inner_req: dict[str, object] = {  # mutable-ok: genuine internal semantic sub-call payload
+        "messages": [{"role": "user", "content": f"Check Alice Woods with {api_secret}"}]
+    }
+    with mint_internal_classifier_context(cfg, compute_payload_version("chat", ())):
+        await guardrail.async_pre_call_hook(data=inner_req)
+        with pytest.raises(HTTPException) as depth_exc:
+            with mint_internal_classifier_context(cfg, "nested"):
+                pass
+        assert depth_exc.value.status_code == 403
+        assert isinstance(depth_exc.value.detail, dict)
+        assert depth_exc.value.detail["code"] == "forged_internal_context"
+
+    assert api_secret not in _first_message_text(inner_req)
+    assert "Alice Woods" not in _first_message_text(inner_req)
+
+
+@pytest.mark.asyncio
+async def test_local_only_blocks_external_analyzer_classifier_replacer_telemetry_and_base() -> None:
+    auth: Final = UserAPIKeyAuth(team_id="team-local")
+    cases: Final[tuple[tuple[LocalPresidioConfig, dict[str, object]], ...]] = (
+        (
+            LocalPresidioConfig(
+                pii_replace_enable="true",
+                local_only=True,
+                remote_analyzer_url="https://analyzer.example.com",
+            ),
+            {"messages": [{"role": "user", "content": "Hello"}]},
+        ),
+        (
+            LocalPresidioConfig(
+                pii_replace_enable="true",
+                local_only=True,
+                semantic_classifier_mode="http",
+                semantic_classifier_url="https://classifier.example.com/classify",
+            ),
+            {"messages": [{"role": "user", "content": "Hello"}]},
+        ),
+        (
+            LocalPresidioConfig(
+                pii_replace_enable="true",
+                local_only=True,
+                use_model_replacement=True,
+                replace_model_api_key="-".join(["dummy", "key"]),
+                replace_model_base_url="https://api.openai.com/v1",
+                replace_model_name="gpt-4o-mini",
+            ),
+            {"messages": [{"role": "user", "content": "Hello"}]},
+        ),
+        (
+            LocalPresidioConfig(pii_replace_enable="true", local_only=True),
+            {"messages": [{"role": "user", "content": "Hello"}], "api_base": "https://api.example.com/v1"},
+        ),
+        (
+            LocalPresidioConfig(pii_replace_enable="true", local_only=True),
+            {"messages": [{"role": "user", "content": "Hello"}], "success_callback": ["langfuse"]},
+        ),
+    )
+    for bad_cfg, payload in cases:
+        g = LocalPresidioGuardrail(
+            config=bad_cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=_StubAnalyzer({}),
+                semantic_classifier=_StubSemanticClassifier(),
+            ),
+        )
+        with pytest.raises(HTTPException) as local_exc:
+            await g.async_pre_call_hook(user_api_key_dict=auth, data=dict(payload))
+        assert local_exc.value.status_code == 403
+        assert isinstance(local_exc.value.detail, dict)
+        assert local_exc.value.detail["code"] == "local_only_violation"
+
+
+@pytest.mark.asyncio
+async def test_router_fallback_skips_non_compliant_deployment_with_zero_calls_and_retransforms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.exceptions import ServiceUnavailableError
+    from litellm.router import Router
+    from litellm.types.utils import ModelResponse
+
+    audit_sink: Final = _RecordingAuditSink()
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", allowed_regions=("eu",)),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"Alice Woods": "PERSON", "Acme Bank": "ORGANIZATION"}),
+            semantic_classifier=_StubSemanticClassifier(),
+            audit_sink=audit_sink,
+            model_replacement_provider=None,
+        ),
+    )
+
+    api_key_dummy: Final = "-".join(("unit", "router", "key"))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "priv-primary",
+                "litellm_params": {"model": "openai/primary-eu", "api_key": api_key_dummy},
+                "model_info": {
+                    "id": "dep-primary-eu",
+                    "recipient_id": "openai",
+                    "region": "eu",
+                    "no_retention": True,
+                    "privacy_authorized": True,
+                    "allowed_raw_entities": ["ORGANIZATION"],
+                },
+            },
+            {
+                "model_name": "priv-bad-zdr",
+                "litellm_params": {"model": "openai/backup-zdr-only", "api_key": api_key_dummy},
+                "model_info": {
+                    "id": "dep-bad-zdr",
+                    "recipient_id": "openrouter",
+                    "region": "eu",
+                    "zdr": True,
+                    "privacy_authorized": True,
+                },
+            },
+            {
+                "model_name": "priv-good-eu",
+                "litellm_params": {"model": "openai/backup-good-eu", "api_key": api_key_dummy},
+                "model_info": {
+                    "id": "dep-good-eu",
+                    "recipient_id": "openai",
+                    "region": "eu",
+                    "no_retention": True,
+                    "privacy_authorized": True,
+                    "allowed_raw_entities": [],
+                },
+            },
+        ],
+        fallbacks=[{"priv-primary": ["priv-bad-zdr", "priv-good-eu"]}],
+        num_retries=0,
+    )
+
+    dispatched: Final[list[tuple[str, str]]] = []  # mutable-ok: tracks concrete upstream model calls
+
+    async def fake_openai_acompletion(*_args: object, **kwargs: object) -> ModelResponse:
+        model_arg = str(kwargs.get("model") or "")
+        msgs = kwargs.get("messages")
+        assert isinstance(msgs, list) and msgs
+        text = str(msgs[0]["content"])
+        dispatched.append((model_arg, text))
+        if model_arg == "primary-eu":
+            raise ServiceUnavailableError(message="503", llm_provider="openai", model="primary-eu")
+        assert model_arg == "backup-good-eu"
+        return ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": f"Echo: {text}"}}])
+
+    monkeypatch.setattr(litellm.openai_chat_completions, "acompletion", fake_openai_acompletion)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    req_data: dict[str, object] = {  # mutable-ok: simulated proxy request before Router dispatch
+        "model": "priv-primary",
+        "messages": [{"role": "user", "content": "Alice Woods works at Acme Bank"}],
+        "metadata": {
+            "no_retention": True,
+            "allowed_regions": ["eu"],
+            "allowed_raw_entities": ["ORGANIZATION"],
+            "require_privacy_authorization": True,
+        },
+    }
+    auth: Final = UserAPIKeyAuth(team_id="team-router")
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=req_data)
+    assert "Acme Bank" in _first_message_text(req_data)
+    assert "Alice Woods" not in _first_message_text(req_data)
+
+    raw_response: Final = await router.acompletion(
+        model="priv-primary",
+        messages=req_data["messages"],  # pyright: ignore[reportArgumentType]  # test dict messages list
+        metadata=req_data["metadata"],  # pyright: ignore[reportArgumentType]  # test dict metadata
+    )
+    restored_response: Final = await guardrail.async_post_call_success_hook(
+        req_data,
+        auth,
+        raw_response,  # pyright: ignore[reportArgumentType]  # ModelResponse
+    )
+    assert isinstance(restored_response, ModelResponse)
+    assert restored_response.choices[0].message.content == "Echo: Alice Woods works at Acme Bank"  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+
+    called_models: Final = [entry[0] for entry in dispatched]
+    assert called_models == ["primary-eu", "backup-good-eu"]
+    assert "backup-zdr-only" not in called_models
+    assert "Acme Bank" in dispatched[0][1]
+    assert "Acme Bank" not in dispatched[1][1]
+    assert "Alice Woods" not in dispatched[1][1]
+    assert any(rec.decision == "allow_deployment" and rec.region == "eu" for rec in audit_sink.records)
+
+    fail_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "priv-none-ok",
+                "litellm_params": {"model": "openai/backup-us-blocked", "api_key": api_key_dummy},
+                "model_info": {
+                    "id": "dep-us-blocked",
+                    "recipient_id": "openai",
+                    "region": "us",
+                    "no_retention": True,
+                    "privacy_authorized": True,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    dispatched.clear()
+    with pytest.raises(RecipientPolicyViolationError, match="allowed_regions"):
+        await fail_router.acompletion(
+            model="priv-none-ok",
+            messages=[{"role": "user", "content": "Alice Woods"}],
+            metadata={"allowed_regions": ["eu"], "no_retention": True, "require_privacy_authorization": True},
+        )
+    assert dispatched == []

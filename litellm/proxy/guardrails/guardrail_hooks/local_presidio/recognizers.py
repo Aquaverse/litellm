@@ -24,6 +24,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from .address_rules import find_addresses, trim_address_span
 from .config import LocalPresidioConfig
+from .errors import DetectorExecutionError
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     BASE_ZH_PERSON_EXCLUDED_WORDS,
@@ -853,7 +854,7 @@ class RemotePresidioOnnxAnalyzer:
         self._endpoint: Final = f"{base_url.rstrip('/')}/analyze"
         self._api_key: Final = api_key
         self._timeout: Final = timeout_seconds
-        self._fallback: Final = fallback
+        _ = fallback
         self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
 
     def analyze(
@@ -884,19 +885,12 @@ class RemotePresidioOnnxAnalyzer:
             )
             resp.raise_for_status()
             rows: Final = _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
-        except (httpx.HTTPError, LiteLLMTimeout, ValidationError, ValueError, OSError, RuntimeError) as exc:
-            if self._fallback is not None:
-                verbose_proxy_logger.warning(
-                    "[LocalPresidio] Remote ONNX analyzer failed (%s); falling back to local regex",
-                    exc,
-                )
-                return self._fallback.analyze(
-                    text=text,
-                    language=language,
-                    score_threshold=score_threshold,
-                    entities=entities,
-                )
-            raise
+        except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+            raise DetectorExecutionError(str(exc), code="detector_timeout", detector="remote_presidio_onnx") from exc
+        except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
+            raise DetectorExecutionError(
+                str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
+            ) from exc
 
         return tuple(
             DetectedEntity(
@@ -936,11 +930,18 @@ class PiiDetector:
                 base_url=self._config.remote_analyzer_url,
                 api_key=self._config.remote_analyzer_api_key,
                 timeout_seconds=self._config.remote_analyzer_timeout_seconds,
-                fallback=RegexFallbackAnalyzer(),
+            )
+        if self._config.analyzer_config_path and not os.path.exists(self._config.analyzer_config_path):
+            raise DetectorExecutionError(
+                f"Configured analyzer_config_path does not exist: {self._config.analyzer_config_path}",
+                code="detector_unavailable",
+                detector="local_presidio",
             )
         try:
             return create_configured_analyzer(self._config.analyzer_config_path)
         except (ImportError, AttributeError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            if self._config.analyzer_config_path:
+                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="local_presidio") from exc
             verbose_proxy_logger.warning(
                 "[LocalPresidio] Presidio/SpaCy engine unavailable (%s); falling back to regex analyzer", exc
             )
@@ -1212,7 +1213,14 @@ class PiiDetector:
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
         entities_arg: Final = list(cfg.entities)
         for index, a_lang in enumerate(analyzer_langs):
-            part = engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
+            try:
+                part = engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
+            except DetectorExecutionError:
+                raise
+            except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_timeout", detector="presidio") from exc
+            except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="presidio") from exc
             if index:
                 collected.extend(r for r in part if not CJK_CHAR_RE.search(text[r.start : r.end]))
             else:
