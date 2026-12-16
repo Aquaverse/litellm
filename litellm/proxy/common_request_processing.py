@@ -273,6 +273,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
+from litellm.proxy.workspace_governance import enforce_workspace_pre_call_governance
 from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
@@ -4087,6 +4088,12 @@ class ProxyBaseLLMRequestProcessing:
         messages_before_hooks: Final = _messages_beside_responses_input(
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
+        )
+        _ = await enforce_workspace_pre_call_governance(
+            data=cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
+            user_api_key_dict=user_api_key_dict,
+            route=get_request_route(request=request),
+            route_type=route_type,
         )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,

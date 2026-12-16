@@ -219,6 +219,7 @@ from litellm.proxy.stage_a_protocol import (
     is_stage_a_enabled,
     wrap_stage_a_streaming_iterator,
 )
+from litellm.proxy.workspace_governance.endpoints import router as workspace_governance_router
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -24047,6 +24048,7 @@ include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, alerts_router, RouteCategory.MANAGEMENT)
 include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, workspace_governance_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)
