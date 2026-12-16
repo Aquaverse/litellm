@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Never
@@ -9,7 +8,9 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 from .catalog_builder import (
+    deployment_mapping_sources,
     inspect_endpoint_retention,
+    raw_router_deployments,
     resolve_deployment_provider,
     resolve_live_catalog_versions,
 )
@@ -21,6 +22,7 @@ from .models import (
     SanitizedRoutingReceipt,
     raise_catalog_routing_http_error,
 )
+from .private_endpoints import inspect_private_endpoint
 
 _TRUE_STRINGS: Final[frozenset[str]] = frozenset({"true", "1", "yes"})
 
@@ -34,6 +36,27 @@ def _sanitize_text(val: object) -> str:
     return text
 
 
+def _lookup_router_deployment(
+    llm_router: object,
+    dep_id: str,
+    model_name: str,
+) -> Mapping[str, object] | None:
+    if llm_router is None:
+        return None
+    raw_deps: Final = raw_router_deployments(llm_router)
+    if dep_id:
+        for dep in raw_deps:
+            _, model_info, _ = deployment_mapping_sources(dep)
+            cand_id = str((model_info.get("id") if model_info is not None else None) or dep.get("id") or "").strip()
+            if cand_id == dep_id:
+                return dep
+    if model_name:
+        matches: Final = tuple(dep for dep in raw_deps if str(dep.get("model_name") or "").strip() == model_name)
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 def _extract_deployment_from_context(
     data_map: Mapping[str, object],
     logging_obj: object,
@@ -43,22 +66,30 @@ def _extract_deployment_from_context(
     direct: Final = as_str_mapping(data_map.get("deployment"))
     if direct is not None:
         return direct
-    if logging_obj is not None:
-        call_details: Final = as_str_mapping(getattr(logging_obj, "model_call_details", None))
-        if call_details is not None:
-            dep_id: Final = str(call_details.get("model_id") or (hidden_params or {}).get("model_id") or "").strip()
-            if dep_id and llm_router is not None:
-                reg_fn: Final = getattr(llm_router, "registry", None)
-                if callable(reg_fn):
-                    dep_fn: Final = getattr(reg_fn(), "deployment", None)
-                    dep_obj: Final = dep_fn(dep_id) if callable(dep_fn) else None
-                    if dep_obj is not None:
-                        model_dump_fn: Final = getattr(dep_obj, "model_dump", None)
-                        dumped: Final = (
-                            as_str_mapping(model_dump_fn()) if callable(model_dump_fn) else as_str_mapping(dep_obj)
-                        )
-                        if dumped is not None:
-                            return dumped
+    call_details: Final = (
+        as_str_mapping(getattr(logging_obj, "model_call_details", None)) if logging_obj is not None else None
+    )
+    dep_id: Final = str(
+        (call_details.get("model_id") if call_details is not None else None)
+        or (hidden_params.get("model_id") if hidden_params is not None else None)
+        or ""
+    ).strip()
+    target_model: Final = str(
+        (call_details.get("model") if call_details is not None else None) or data_map.get("model") or ""
+    ).strip()
+    matched_dep: Final = _lookup_router_deployment(llm_router, dep_id, target_model)
+    if matched_dep is not None:
+        return matched_dep
+    if dep_id and llm_router is not None:
+        reg_fn: Final = getattr(llm_router, "registry", None)
+        if callable(reg_fn):
+            dep_fn: Final = getattr(reg_fn(), "deployment", None)
+            dep_obj: Final = dep_fn(dep_id) if callable(dep_fn) else None
+            if dep_obj is not None:
+                model_dump_fn: Final = getattr(dep_obj, "model_dump", None)
+                dumped: Final = as_str_mapping(model_dump_fn()) if callable(model_dump_fn) else as_str_mapping(dep_obj)
+                if dumped is not None:
+                    return dumped
     return {
         "model": data_map.get("model"),
         "litellm_params": as_str_mapping(
@@ -110,6 +141,26 @@ def _reconcile_attempt_outcomes(
     return tuple(out), dispatched_count
 
 
+def _restamp_response_model(response: object, resolved_model: str) -> object:
+    if not resolved_model:
+        return response
+    resp_map: Final = as_str_mapping(response)
+    if resp_map is not None:
+        copied: Final = dict(resp_map)
+        copied["model"] = resolved_model
+        return copied
+    model_copy_fn: Final = getattr(response, "model_copy", None)
+    if callable(model_copy_fn):
+        try:
+            cloned: Final = model_copy_fn()
+            object.__setattr__(cloned, "model", resolved_model)
+        except Exception:  # noqa: BLE001  # falls back cleanly if response object rejects mutation
+            return response
+        else:
+            return cloned
+    return response
+
+
 def _should_attach_body_receipt(
     data_map: Mapping[str, object], spec: ParsedCatalogRoutingSpec | None, headers: object
 ) -> bool:
@@ -123,13 +174,16 @@ def _should_attach_body_receipt(
         for k, v in hdr_map.items():
             if k.lower() == "x-litellm-include-routing-receipt" and str(v).strip().lower() in _TRUE_STRINGS:
                 return True
-    return spec is not None and spec.explicit_catalog_routing
+    return spec is not None and (
+        spec.explicit_catalog_routing or bool(spec.router_profile) or spec.latest_readmission_verified
+    )
 
 
 def _attach_receipt_to_response(response: object, receipt_dict: Mapping[str, object]) -> object:
     receipt_copy: Final = dict(receipt_dict)
-    if isinstance(response, dict):
-        copied: Final = copy.copy(response)
+    resp_map: Final = as_str_mapping(response)
+    if resp_map is not None:
+        copied: Final = dict(resp_map)
         copied["routing_receipt"] = receipt_copy
         return copied
     model_copy_fn: Final = getattr(response, "model_copy", None)
@@ -177,9 +231,8 @@ def finalize_catalog_routing_response(
     call_details: Final = (
         as_str_mapping(getattr(logging_obj, "model_call_details", None)) if logging_obj is not None else None
     )
-    resp_model_raw: Final = (
-        getattr(response, "model", None) if not isinstance(response, Mapping) else response.get("model")
-    )
+    resp_map: Final = as_str_mapping(response)
+    resp_model_raw: Final[object] = resp_map.get("model") if resp_map is not None else getattr(response, "model", None)
     served_model: Final = _sanitize_text(
         (call_details.get("model") if call_details is not None else None)
         or (hidden_params.get("model") if hidden_params is not None else None)
@@ -207,8 +260,15 @@ def finalize_catalog_routing_response(
     price_ver: Final = spec.pricing_version if spec is not None else live_price
     policy_ver: Final = spec.policy_version if spec is not None else live_cat
     requested_model: Final = (
-        (spec.primary_model or served_model) if spec is not None else str(data_map.get("model") or served_model)
+        (spec.original_requested_model or spec.primary_model or served_model)
+        if spec is not None
+        else str(data_map.get("model") or served_model)
     )
+    resolved_model_val: Final = (spec.resolved_primary_model or served_model) if spec is not None else served_model
+    router_profile_val: Final = spec.router_profile if spec is not None else ""
+    in_region_val: Final = ",".join(sorted(spec.effective_in_region)) if spec is not None else ""
+    priv_used: Final = inspect_private_endpoint(dep_ctx).is_private if dep_ctx else False
+    latest_verified: Final = spec.latest_readmission_verified if spec is not None else False
     adapted_fields: Final = spec.adapted_legacy_fields if spec is not None else ()
 
     attempts, attempt_count = _reconcile_attempt_outcomes(
@@ -232,6 +292,11 @@ def finalize_catalog_routing_response(
         catalog_version=cat_ver,
         pricing_version=price_ver,
         policy_version=policy_ver,
+        resolved_model=resolved_model_val,
+        router_profile=router_profile_val,
+        in_region=in_region_val,
+        private_endpoint_used=priv_used,
+        latest_readmission_verified=latest_verified,
     )
     receipt_dict: Final = receipt.model_dump(mode="json")
 
@@ -241,9 +306,14 @@ def finalize_catalog_routing_response(
     if is_str_keyed_dict(raw_details):
         raw_details["routing_receipt"] = receipt_dict
 
+    out_response: Final[object] = (
+        _restamp_response_model(response, served_model)
+        if spec is not None and (bool(spec.router_profile) or spec.latest_readmission_verified)
+        else response
+    )
     if _should_attach_body_receipt(data_map, spec, headers):
-        return _attach_receipt_to_response(response, receipt_dict)
-    return response
+        return _attach_receipt_to_response(out_response, receipt_dict)
+    return out_response
 
 
 def catalog_routing_headers_from_request_data(request_data: Mapping[str, object] | None) -> Mapping[str, str]:
@@ -254,33 +324,38 @@ def catalog_routing_headers_from_request_data(request_data: Mapping[str, object]
         return MappingProxyType({})
     receipt: Final = as_str_mapping(meta.get("_catalog_routing_receipt"))
     if receipt is not None:
-        return MappingProxyType(
-            {
-                "x-litellm-served-model": _sanitize_text(receipt.get("served_model")),
-                "x-litellm-served-provider": _sanitize_text(receipt.get("served_provider")),
-                "x-litellm-routing-attempts": str(receipt.get("attempt_count") or 1),
-                "x-litellm-catalog-version": _sanitize_text(receipt.get("catalog_version")),
-                "x-litellm-pricing-version": _sanitize_text(receipt.get("pricing_version")),
-                "x-litellm-policy-version": _sanitize_text(receipt.get("policy_version")),
-                "x-litellm-no-retention-verified": "true" if receipt.get("no_retention_verified") is True else "false",
-            }
-        )
+        hdrs: Final[dict[str, str]] = {  # mutable-ok: builds immutable header mapping copy
+            "x-litellm-requested-model": _sanitize_text(receipt.get("requested_model")),
+            "x-litellm-served-model": _sanitize_text(receipt.get("served_model")),
+            "x-litellm-served-provider": _sanitize_text(receipt.get("served_provider")),
+            "x-litellm-routing-attempts": str(receipt.get("attempt_count") or 1),
+            "x-litellm-catalog-version": _sanitize_text(receipt.get("catalog_version")),
+            "x-litellm-pricing-version": _sanitize_text(receipt.get("pricing_version")),
+            "x-litellm-policy-version": _sanitize_text(receipt.get("policy_version")),
+            "x-litellm-no-retention-verified": "true" if receipt.get("no_retention_verified") is True else "false",
+        }
+        if receipt.get("in_region"):
+            hdrs["x-litellm-in-region"] = _sanitize_text(receipt.get("in_region"))
+        if receipt.get("router_profile"):
+            hdrs["x-litellm-router-profile"] = _sanitize_text(receipt.get("router_profile"))
+        return MappingProxyType(hdrs)
     raw_spec: Final = meta.get("_catalog_routing_spec")
     if isinstance(raw_spec, ParsedCatalogRoutingSpec):
-        return MappingProxyType(
-            {
-                "x-litellm-catalog-version": raw_spec.catalog_version,
-                "x-litellm-pricing-version": raw_spec.pricing_version,
-                "x-litellm-policy-version": raw_spec.policy_version,
-            }
-        )
+        spec_hdrs: Final[dict[str, str]] = {  # mutable-ok: builds immutable header mapping copy
+            "x-litellm-catalog-version": raw_spec.catalog_version,
+            "x-litellm-pricing-version": raw_spec.pricing_version,
+            "x-litellm-policy-version": raw_spec.policy_version,
+        }
+        if raw_spec.effective_in_region:
+            spec_hdrs["x-litellm-in-region"] = ",".join(sorted(raw_spec.effective_in_region))
+        return MappingProxyType(spec_hdrs)
     return MappingProxyType({})
 
 
 def raise_http_for_no_eligible_deployment(exc: NoEligibleDeploymentError) -> Never:
     reasons: Final = tuple(_sanitize_text(r) for r in object_items(exc.reasons))
     raise_catalog_routing_http_error(
-        code="no_eligible_deployment",
+        code=exc.code,
         message=str(exc),
         param="provider",
         status_code=exc.status_code,

@@ -54,6 +54,10 @@ class CatalogEndpointSummary(BaseModel):
     supported_parameters: tuple[str, ...] = ()
     pricing: CatalogPricingInfo
     status: Literal["active", "cooldown"] = "active"
+    jurisdiction: str = ""
+    private_endpoint: bool = False
+    endpoint_kind: Literal["public", "enterprise_private", "local_on_prem"] = "public"
+    workspace_id: str | None = None
 
 
 class CatalogModelEntry(BaseModel):
@@ -69,6 +73,9 @@ class CatalogModelEntry(BaseModel):
     capabilities: CatalogCapabilitiesInfo
     supported_parameters: tuple[str, ...] = ()
     endpoints: tuple[CatalogEndpointSummary, ...] = ()
+    is_dedicated_router: bool = False
+    is_latest_alias: bool = False
+    resolves_to: str | None = None
 
 
 class CatalogModelsResponse(BaseModel):
@@ -110,6 +117,11 @@ class SanitizedRoutingReceipt(BaseModel):
     catalog_version: str
     pricing_version: str
     policy_version: str
+    resolved_model: str = ""
+    router_profile: str = ""
+    in_region: str = ""
+    private_endpoint_used: bool = False
+    latest_readmission_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +144,7 @@ class ProviderRoutingPreferences:
     data_collection: Literal["allow", "deny"] | None = None
     quantizations: frozenset[str] = field(default_factory=frozenset)
     sort: Literal["price", "latency", "throughput"] | None = None
+    in_region: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,15 +163,29 @@ class ParsedCatalogRoutingSpec:
     pricing_version: str
     policy_version: str
     explicit_catalog_routing: bool
+    original_requested_model: str = ""
+    resolved_primary_model: str = ""
+    router_profile: str = ""
+    effective_in_region: frozenset[str] = field(default_factory=frozenset)
+    caller_workspace_id: str | None = None
+    caller_is_admin: bool = False
+    latest_readmission_verified: bool = False
 
 
 class NoEligibleDeploymentError(ValueError):
-    def __init__(self, *, model: str, reasons: Sequence[str]) -> None:
+    def __init__(
+        self,
+        *,
+        model: str,
+        reasons: Sequence[str],
+        code: str = "no_eligible_deployment",
+        status_code: int = 422,
+    ) -> None:
         reason_tuple: Final[tuple[str, ...]] = tuple(reasons)
         summary: Final = "; ".join(reason_tuple[:3]) or "No eligible deployment satisfies routing constraints"
         super().__init__(summary)
-        self.code: Final = "no_eligible_deployment"
-        self.status_code: Final = 422
+        self.code: Final = code
+        self.status_code: Final = status_code
         self.model: Final = model
         self.reasons: Final[tuple[str, ...]] = reason_tuple
 
