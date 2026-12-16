@@ -10,6 +10,8 @@ Handles:
 
 from typing import Final
 
+from fastapi import HTTPException
+
 from litellm._logging import verbose_proxy_logger
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
@@ -71,6 +73,8 @@ class PolicyResolver:
         policy_name: str,
         policies: dict[str, Policy],
         context: PolicyMatchContext | None = None,
+        *,
+        strict_non_overridable: bool = False,
     ) -> ResolvedPolicy:
         """
         Resolve the final guardrails for a single policy, including inheritance.
@@ -84,6 +88,7 @@ class PolicyResolver:
             policy_name: Name of the policy to resolve
             policies: Dictionary of all policies
             context: Optional request context for evaluating conditions
+            strict_non_overridable: When true, raise HTTP 403 if a child policy removes a non-overridable guardrail
 
         Returns:
             ResolvedPolicy with final guardrails list
@@ -92,8 +97,9 @@ class PolicyResolver:
 
         inheritance_chain: Final = PolicyResolver.resolve_inheritance_chain(policy_name=policy_name, policies=policies)
 
-        # Start with empty set of guardrails
+        # Start with empty sets of guardrails and mandatory non-overridable guardrails
         guardrails: Final[set[str]] = set()
+        mandatory_guardrails: Final = set[str]()
 
         # Apply each policy in the chain (from root to leaf)
         for chain_policy_name in inheritance_chain:
@@ -112,12 +118,40 @@ class PolicyResolver:
                     )
                     continue
 
+            # Track mandatory non-overridable guardrails from tenant/parent baseline
+            for mandatory_name in policy.guardrails.get_non_overridable():
+                mandatory_guardrails.add(mandatory_name)
+                guardrails.add(mandatory_name)
+
             # Add guardrails from guardrails.add
             for guardrail in policy.guardrails.get_add():
                 guardrails.add(guardrail)
 
-            # Remove guardrails from guardrails.remove
+            # Remove guardrails from guardrails.remove unless protected as non-overridable
             for guardrail in policy.guardrails.get_remove():
+                if guardrail in mandatory_guardrails:
+                    if strict_non_overridable:
+                        raise HTTPException(
+                            status_code=403,
+                            detail={
+                                "error": {
+                                    "domain": "governance",
+                                    "code": "mandatory_guardrail_removal_forbidden",
+                                    "guardrail": guardrail,
+                                    "policy": chain_policy_name,
+                                    "message": (
+                                        f"Policy '{chain_policy_name}' cannot remove non-overridable "
+                                        f"guardrail '{guardrail}'."
+                                    ),
+                                }
+                            },
+                        )
+                    verbose_proxy_logger.warning(
+                        "Policy '%s' attempted to remove non-overridable guardrail '%s'; keeping it active.",
+                        chain_policy_name,
+                        guardrail,
+                    )
+                    continue
                 guardrails.discard(guardrail)
 
         return ResolvedPolicy(

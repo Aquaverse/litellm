@@ -33,6 +33,8 @@ _SKIP_STRUCTURAL_KEYS: Final[frozenset[str]] = frozenset(
         "media_type",
         "signature",
         "status",
+        "encrypted_content",
+        "effort",
     }
 )
 
@@ -52,8 +54,19 @@ _SUPPORTED_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 _SECRET_SCAN_SKIP_KEYS: Final[frozenset[str]] = frozenset(
-    {"metadata", "litellm_trace_id", "proxy_server_request", "user_api_key_dict"}
+    {
+        "metadata",
+        "litellm_trace_id",
+        "proxy_server_request",
+        "user_api_key_dict",
+        "encrypted_content",
+        "signature",
+    }
 )
+
+
+def _is_redacted_thinking_data(container: Mapping[str, object], key: str) -> bool:
+    return key == "data" and container.get("type") == "redacted_thinking"
 
 
 def _make_dict_field_setter(
@@ -178,9 +191,12 @@ def _walk_dict_segments(
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int,
     visited: set[int],  # mutable-ok: cycle guard
+    skip_structural_keys: bool = True,
 ) -> None:
     for key, item in container.items():
-        if key in _SKIP_STRUCTURAL_KEYS and isinstance(item, str):
+        if _is_redacted_thinking_data(container, key):
+            continue
+        if skip_structural_keys and key in _SKIP_STRUCTURAL_KEYS and isinstance(item, str):
             continue
         child_path = f"{field_path}.{key}" if field_path else key
         if isinstance(item, str):
@@ -202,6 +218,7 @@ def _walk_dict_segments(
             out=out,
             depth=depth + 1,
             seen=visited,
+            skip_structural_keys=skip_structural_keys,
         )
 
 
@@ -215,6 +232,7 @@ def _walk_seq_segments(
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int,
     visited: set[int],  # mutable-ok: cycle guard
+    skip_structural_keys: bool = True,
 ) -> None:
     for idx, item in enumerate(items):
         child_path = f"{field_path}[{idx}]"
@@ -237,6 +255,7 @@ def _walk_seq_segments(
             out=out,
             depth=depth + 1,
             seen=visited,
+            skip_structural_keys=skip_structural_keys,
         )
 
 
@@ -250,6 +269,7 @@ def _walk_json_segments(
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int = 0,
     seen: set[int] | None = None,  # mutable-ok: cycle guard
+    skip_structural_keys: bool = True,
 ) -> None:
     if depth > MAX_JSON_DEPTH:
         raise_guardrail_blocked(
@@ -279,6 +299,7 @@ def _walk_json_segments(
             out=out,
             depth=depth,
             visited=visited,
+            skip_structural_keys=skip_structural_keys,
         )
         return
     items: Final = as_object_list(value)
@@ -296,6 +317,7 @@ def _walk_json_segments(
             out=out,
             depth=depth,
             visited=visited,
+            skip_structural_keys=skip_structural_keys,
         )
 
 
@@ -385,6 +407,138 @@ def _extract_responses_payload(
         )
 
 
+def _extract_anthropic_document_block(
+    block: dict[str, object],  # mutable-ok: binds writable setters onto Anthropic document fields
+    *,
+    field_path: str,
+    role: str,
+    analyze: bool,
+    out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
+) -> None:
+    for meta_key in ("title", "context"):
+        raw_meta = block.get(meta_key)
+        if isinstance(raw_meta, str) and raw_meta:
+            _append_segment_if_nonempty(
+                raw_meta,
+                setter=_make_dict_field_setter(block, meta_key),
+                field_path=f"{field_path}.{meta_key}",
+                role=role,
+                analyze=analyze,
+                out=out,
+            )
+    doc_content: Final = block.get("content")
+    if doc_content is not None:
+        doc_setter: Final = _make_dict_field_setter(block, "content") if isinstance(doc_content, str) else None
+        _walk_json_segments(
+            doc_content,
+            setter=doc_setter,
+            field_path=f"{field_path}.content",
+            role=role,
+            analyze=analyze,
+            out=out,
+        )
+    src: Final = block.get("source")
+    if not is_str_keyed_dict(src):
+        return
+    src_type: Final = str(src.get("type") or "").lower()
+    media_type: Final = str(src.get("media_type") or "").lower()
+    if src_type not in {"text", "content"} and not media_type.startswith("text/"):
+        return
+    for src_key in ("data", "content"):
+        raw_src_val = src.get(src_key)
+        if raw_src_val is not None:
+            src_setter = _make_dict_field_setter(src, src_key) if isinstance(raw_src_val, str) else None
+            _walk_json_segments(
+                raw_src_val,
+                setter=src_setter,
+                field_path=f"{field_path}.source.{src_key}",
+                role=role,
+                analyze=analyze,
+                out=out,
+            )
+
+
+def _extract_anthropic_tool_result_block(
+    block: dict[str, object],  # mutable-ok: binds writable setters onto tool_result content
+    *,
+    field_path: str,
+    analyze: bool,
+    out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
+) -> None:
+    raw_inner: Final = block.get("content")
+    if raw_inner is None:
+        return
+    if isinstance(raw_inner, str):
+        _walk_json_segments(
+            raw_inner,
+            setter=_make_dict_field_setter(block, "content"),
+            field_path=field_path,
+            role="tool",
+            analyze=analyze,
+            out=out,
+            skip_structural_keys=False,
+        )
+        return
+    if is_str_keyed_dict(raw_inner):
+        _walk_json_segments(
+            raw_inner,
+            setter=None,
+            field_path=field_path,
+            role="tool",
+            analyze=analyze,
+            out=out,
+            skip_structural_keys=False,
+        )
+        return
+    inner_list: Final = as_object_list(raw_inner)
+    if inner_list is None:
+        return
+    for sub_idx, sub_item in enumerate(inner_list):
+        sub_path = f"{field_path}[{sub_idx}]"
+        if isinstance(sub_item, str):
+            _append_segment_if_nonempty(
+                sub_item,
+                setter=_make_list_str_setter(raw_inner, sub_idx),
+                field_path=sub_path,
+                role="tool",
+                analyze=analyze,
+                out=out,
+            )
+            continue
+        if not is_str_keyed_dict(sub_item):
+            continue
+        sub_type = sub_item.get("type")
+        if sub_type == "text":
+            txt_val = sub_item.get("text")
+            if isinstance(txt_val, str):
+                _append_segment_if_nonempty(
+                    txt_val,
+                    setter=_make_dict_field_setter(sub_item, "text"),
+                    field_path=f"{sub_path}.text",
+                    role="tool",
+                    analyze=analyze,
+                    out=out,
+                )
+        elif sub_type == "document":
+            _extract_anthropic_document_block(
+                sub_item,
+                field_path=sub_path,
+                role="tool",
+                analyze=analyze,
+                out=out,
+            )
+        elif sub_type != "image":
+            _walk_json_segments(
+                sub_item,
+                setter=None,
+                field_path=sub_path,
+                role="tool",
+                analyze=analyze,
+                out=out,
+                skip_structural_keys=False,
+            )
+
+
 def _extract_anthropic_extensions(
     data: dict[str, object],  # mutable-ok: setters mutate outbound payload fields
     config: LocalPresidioConfig,
@@ -417,29 +571,45 @@ def _extract_anthropic_extensions(
             if not is_str_keyed_dict(block):
                 continue
             btype = str(block.get("type") or "")
-            if btype not in {"tool_use", "tool_result", "document", "thinking", "input_json"}:
-                continue
+            blk_path = f"messages[{msg_idx}].content[{blk_idx}]"
             analyze_blk = include_all_roles or (role in config.analyze_roles) or ("tool" in config.analyze_roles)
-            if btype in {"tool_use", "document", "thinking", "input_json"}:
-                _walk_json_segments(
+            if btype == "tool_use":
+                raw_tool_input = block.get("input")
+                if raw_tool_input is not None:
+                    inp_setter = _make_dict_field_setter(block, "input") if isinstance(raw_tool_input, str) else None
+                    _walk_json_segments(
+                        raw_tool_input,
+                        setter=inp_setter,
+                        field_path=f"{blk_path}.input",
+                        role=role,
+                        analyze=analyze_blk,
+                        out=out,
+                        skip_structural_keys=False,
+                    )
+            elif btype == "tool_result":
+                _extract_anthropic_tool_result_block(
                     block,
-                    setter=None,
-                    field_path=f"messages[{msg_idx}].content[{blk_idx}]",
+                    field_path=f"{blk_path}.content",
+                    analyze=include_all_roles or ("tool" in config.analyze_roles) or (role in config.analyze_roles),
+                    out=out,
+                )
+            elif btype == "document":
+                _extract_anthropic_document_block(
+                    block,
+                    field_path=blk_path,
                     role=role,
                     analyze=analyze_blk,
                     out=out,
                 )
-            elif btype == "tool_result":
-                raw_inner = block.get("content")
-                if not isinstance(raw_inner, str) and raw_inner is not None:
-                    _walk_json_segments(
-                        raw_inner,
-                        setter=None,
-                        field_path=f"messages[{msg_idx}].content[{blk_idx}].content",
-                        role="tool",
-                        analyze=include_all_roles or ("tool" in config.analyze_roles),
-                        out=out,
-                    )
+            elif btype in {"thinking", "input_json"}:
+                _walk_json_segments(
+                    block,
+                    setter=None,
+                    field_path=blk_path,
+                    role=role,
+                    analyze=analyze_blk,
+                    out=out,
+                )
 
 
 def _extract_embeddings_or_completions(
@@ -683,7 +853,7 @@ def scan_raw_leaves_for_secrets(value: object, depth: int = 0) -> tuple[str, ...
     if mapping is not None:
         hits: Final[list[str]] = []  # mutable-ok: collects leaked secret texts
         for key, item in mapping.items():
-            if key in _SECRET_SCAN_SKIP_KEYS:
+            if key in _SECRET_SCAN_SKIP_KEYS or _is_redacted_thinking_data(mapping, key):
                 continue
             hits.extend(scan_raw_leaves_for_secrets(item, depth + 1))
         return tuple(hits)

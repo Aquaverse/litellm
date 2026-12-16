@@ -5,7 +5,8 @@ import copy
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
@@ -32,6 +33,7 @@ from .dual_check import (
 )
 from .errors import (
     AuditWriteFailure,
+    PolicyRelaxationFailure,
     RecipientPolicyViolationError,
     RecipientPolicyViolationFailure,
     raise_guardrail_blocked,
@@ -53,12 +55,15 @@ from .model_replacer import OpenAICompatibleReplacementProvider, generate_model_
 from .models import (
     AnalyzerProtocol,
     AuditSinkProtocol,
+    DecisionState,
     GenderDetectorProtocol,
     GuardrailAuditRecord,
     ImageJob,
     ModelReplacementProviderProtocol,
     OcrBackendProtocol,
     OcrLine,
+    PdfRendererProtocol,
+    PrivacyPolicyReceipt,
     ReplacementEdit,
     RestoreMap,
     SemanticClassifierProtocol,
@@ -79,6 +84,7 @@ from .notices import (
     pick_notice_lang,
     range_is_within_any,
 )
+from .pdf_processor import enforce_multimodal_admission, finalize_pdf_jobs, prepare_pdf_jobs
 from .protocol_adapter import (
     compute_payload_version,
     extract_protocol_payload,
@@ -90,12 +96,14 @@ from .protocol_adapter import (
 from .recipient_policy import (
     DefaultMetadataAuditSink,
     DeploymentRecipientProfile,
+    RequestPrivacyConstraints,
     evaluate_recipient_compliance,
     extract_privacy_constraints,
 )
 from .recognizers import PiiDetector, catalog_metadata_ranges, overlaps_ranges
 from .restorer import (
     append_notice_to_response,
+    attach_privacy_receipt,
     detach_response,
     restore_response,
     restore_sensitive_text,
@@ -103,6 +111,17 @@ from .restorer import (
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer
+from .tiered_policy import (
+    EffectiveRequestPolicy,
+    PolicyAction,
+    apply_segment_with_policy,
+    detect_custom_category_spans,
+    evaluate_policy_intersection,
+    policy_defines_explicit_action,
+    prepare_structured_records_if_aggregated,
+    process_structured_records_in_payload,
+    resolve_effective_action,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -124,6 +143,7 @@ class LocalPresidioDependencies:
     dual_cache: DualCache | None = None
     semantic_classifier: SemanticClassifierProtocol | None = None
     audit_sink: AuditSinkProtocol | None = None
+    pdf_renderer: PdfRendererProtocol | None = None
 
 
 def _ensure_bidirectional_hooks(
@@ -172,6 +192,97 @@ def _collect_entity_types(segments: Sequence[TextSegment]) -> frozenset[str]:
         for span in seg.spans:
             types.add(span[2])
     return frozenset(types)
+
+
+def _merge_spans_preserving_existing(
+    existing: tuple[SpanTuple, ...],
+    extra: tuple[SpanTuple, ...],
+) -> tuple[SpanTuple, ...]:
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    occ: Final[tuple[tuple[int, int], ...]] = tuple((sp[0], sp[1]) for sp in existing)
+    kept: Final = tuple(sp for sp in extra if not overlaps_ranges(sp[0], sp[1], occ))
+    if not kept:
+        return existing
+    return tuple(sorted((*existing, *kept), key=lambda sp: (sp[0], sp[1])))
+
+
+def _pseudonymize_spans_for_segment(
+    seg: TextSegment,
+    policy: EffectiveRequestPolicy | None,
+) -> tuple[SpanTuple, ...]:
+    if policy is None or not policy.enabled:
+        return seg.spans
+    return tuple(
+        sp
+        for sp in seg.spans
+        if resolve_effective_action(
+            policy,
+            category=sp[2],
+            field_path=seg.field_path,
+            text_context=seg.text,
+        )
+        == PolicyAction.PSEUDONYMIZE
+    )
+
+
+def _replace_single_segment(
+    seg: TextSegment,
+    anonymizer: ConversationAnonymizer,
+    policy: EffectiveRequestPolicy | None,
+) -> tuple[str, tuple[str, ...]]:
+    if not seg.analyze:
+        return seg.text, ()
+    if policy is not None and policy.enabled:
+        return apply_segment_with_policy(seg, anonymizer=anonymizer, policy=policy)
+    return anonymizer.replace(seg.text, seg.spans), ()
+
+
+def _store_receipt_in_metadata(
+    data: dict[str, object],  # mutable-ok: sets receipt on request metadata
+    receipt: PrivacyPolicyReceipt,
+) -> None:
+    meta: Final = data.get("metadata")
+    if is_str_keyed_dict(meta):
+        meta["_privacy_receipt"] = receipt.to_dict()
+        return
+    if meta is None:
+        data["metadata"] = {"_privacy_receipt": receipt.to_dict()}  # rebind-ok: initializes metadata dict
+
+
+def _populate_image_job_edits(
+    anonymizer: ConversationAnonymizer,
+    image_jobs: Sequence[ImageJob],
+    image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
+) -> int:
+    for job in image_jobs:
+        job_edits: list[tuple[OcrLine, tuple[ReplacementEdit, ...]]] = []  # mutable-ok: collects per-line edits
+        for img_job, line, seg in image_segments:
+            if img_job is not job:
+                continue
+            reps = anonymizer.find_replacements(seg.text, seg.spans)
+            if reps:
+                job_edits.append((line, reps))
+        job.edits = tuple(job_edits)
+    return sum(_job_edit_count(job) for job in image_jobs)
+
+
+def _collect_high_risk_residuals(new_text: str, anonymizer: ConversationAnonymizer) -> tuple[str, ...]:
+    residual_high_risk: Final[list[str]] = []  # mutable-ok: tracks leaked high-risk entity types
+    meta_ranges: tuple[tuple[int, int], ...] | None = None  # rebind-ok: lazily computed on first candidate match
+    for orig, ent_type in anonymizer.entity_types.items():
+        if ent_type not in HIGH_RISK_ENTITY_TYPES or not orig or orig not in new_text:
+            continue
+        if ent_type in IRREVERSIBLE_ENTITY_TYPES:
+            residual_high_risk.append(ent_type)
+            continue
+        if meta_ranges is None:
+            meta_ranges = catalog_metadata_ranges(new_text)
+        if any(not overlaps_ranges(m.start(), m.end(), meta_ranges) for m in re.finditer(re.escape(orig), new_text)):
+            residual_high_risk.append(ent_type)
+    return tuple(residual_high_risk)
 
 
 def _ensure_no_payload_logging_controls(data: dict[str, object]) -> None:  # mutable-ok: sets turn_off_message_logging
@@ -256,6 +367,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
         self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
+        self._pdf_renderer: Final[PdfRendererProtocol | None] = deps.pdf_renderer
 
     @staticmethod
     def get_config_model() -> type[LocalPresidioGuardrailConfigModel]:
@@ -318,6 +430,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         blocked_values: frozenset[str],
         *,
         no_retention: bool = False,
+        policy: EffectiveRequestPolicy | None = None,
     ) -> ConversationAnonymizer:
         cfg: Final = self._config
         excluded: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
@@ -329,7 +442,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 gender_detector=self._gender_detector,
             )
             for seg in analyze_segments:
-                ephemeral.register(seg.text, seg.spans, seg.lang)
+                ephemeral.register(seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang)
             overrides, expected = await generate_model_replacements(
                 self._model_provider,
                 ephemeral,
@@ -345,7 +458,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             stable: Final = await self._state_store.get_or_create_session_anonymizer(session_key, blocked_values)
             prev_originals: Final = frozenset(stable.entity_map)
             for seg in analyze_segments:
-                stable.register(seg.text, seg.spans, seg.lang)
+                stable.register(seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang)
             candidate: Final = stable.snapshot()
             new_origs: Final = tuple(orig for orig in candidate.entity_map if orig not in prev_originals)
             retry_origs: Final = tuple(
@@ -488,18 +601,10 @@ class LocalPresidioGuardrail(CustomGuardrail):
         all_segments: Sequence[TextSegment],
         image_jobs: Sequence[ImageJob],
         image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
-    ) -> int:
-        for job in image_jobs:
-            job_edits: list[tuple[OcrLine, tuple[ReplacementEdit, ...]]] = []  # mutable-ok: collects per-line edits
-            for img_job, line, seg in image_segments:
-                if img_job is not job:
-                    continue
-                reps = anonymizer.find_replacements(seg.text, seg.spans)
-                if reps:
-                    job_edits.append((line, reps))
-            job.edits = tuple(job_edits)
-
-        expected_img_regions: Final = sum(_job_edit_count(job) for job in image_jobs)
+        *,
+        policy: EffectiveRequestPolicy | None = None,
+    ) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
+        expected_img_regions: Final = _populate_image_job_edits(anonymizer, image_jobs, image_segments)
         actual_img_regions: Final = (
             await asyncio.to_thread(apply_image_redactions, image_jobs, self._config.image_font) if image_jobs else 0
         )
@@ -507,31 +612,24 @@ class LocalPresidioGuardrail(CustomGuardrail):
             raise_blocked("PII safety validation failed: image redaction was incomplete")
 
         changed_segments = 0  # rebind-ok: counts rewritten text segments
+        seg_actions: Final[list[str]] = []  # mutable-ok: tracks policy actions across segments
+        seg_paths: Final[list[str]] = []  # mutable-ok: tracks modified field paths across segments
         residual_high_risk: Final[list[str]] = []  # mutable-ok: tracks leaked high-risk entity types
         for seg in all_segments:
-            if seg.setter is None:
+            if seg.setter is None and not (policy is not None and policy.enabled):
                 continue
-            new_text = anonymizer.replace(seg.text, seg.spans if seg.analyze else ())
-            if new_text != seg.text:
+            new_text, used_actions = _replace_single_segment(seg, anonymizer, policy)
+            if used_actions:
+                seg_actions.extend(used_actions)
+                seg_paths.append(seg.field_path or seg.role)
+            if seg.setter is not None and new_text != seg.text:
                 seg.setter(new_text)
                 changed_segments += 1
-            meta_ranges: tuple[tuple[int, int], ...] | None = None
-            for orig, ent_type in anonymizer.entity_types.items():
-                if ent_type not in HIGH_RISK_ENTITY_TYPES or not orig or orig not in new_text:
-                    continue
-                if ent_type in IRREVERSIBLE_ENTITY_TYPES:
-                    residual_high_risk.append(ent_type)
-                    continue
-                if meta_ranges is None:
-                    meta_ranges = catalog_metadata_ranges(new_text)
-                if any(
-                    not overlaps_ranges(m.start(), m.end(), meta_ranges) for m in re.finditer(re.escape(orig), new_text)
-                ):
-                    residual_high_risk.append(ent_type)
+            residual_high_risk.extend(_collect_high_risk_residuals(new_text, anonymizer))
 
         if residual_high_risk:
             raise_blocked("PII safety validation failed: high-risk source values remain in the outbound model payload")
-        return changed_segments
+        return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths))
 
     def _with_replacement_notice(
         self,
@@ -571,6 +669,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             notice=notice_text,
             notice_turn=notice_turn,
             allow_tool_restore=base_map.allow_tool_restore,
+            allow_ui_restore=base_map.allow_ui_restore,
+            receipt=base_map.receipt,
         )
 
     async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
@@ -647,10 +747,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
         profile: DeploymentRecipientProfile,
         call_type: str | None,
     ) -> None:
-        effective_raw: Final = (
+        raw_intersection: Final = (
             (snap.constraints.allowed_raw_entities & profile.allowed_raw_entities)
             if snap.constraints.allowed_raw_entities
             else profile.allowed_raw_entities
+        )
+        effective_raw: Final = (
+            frozenset(ent for ent in raw_intersection if not policy_defines_explicit_action(snap.effective_policy, ent))
+            if snap.effective_policy is not None and snap.effective_policy.enabled
+            else raw_intersection
         )
         effective_no_retention: Final = snap.constraints.no_retention or profile.no_retention
         if effective_raw == snap.applied_allowed_raw_entities and effective_no_retention == snap.applied_no_retention:
@@ -680,18 +785,25 @@ class LocalPresidioGuardrail(CustomGuardrail):
             view.segments,
             blocked_vals,
             no_retention=effective_no_retention,
+            policy=snap.effective_policy,
         )
         for seg in view.segments:
             if seg.setter is None:
                 continue
-            new_text = anonymizer.replace(seg.text, seg.spans if seg.analyze else ())
+            new_text, _ = _replace_single_segment(seg, anonymizer, snap.effective_policy)
             if new_text != seg.text:
                 seg.setter(new_text)
 
         if scan_raw_leaves_for_secrets(kwargs):
             raise_guardrail_blocked(RecipientPolicyViolationFailure("Execution secret leaked during re-transformation"))
 
-        updated_map: Final = RestoreMap(anonymizer.restore_map(), allow_tool_restore=snap.allow_tool_restore)
+        allow_ui: Final = snap.effective_policy.allow_ui_restore if snap.effective_policy is not None else True
+        updated_map: Final = RestoreMap(
+            anonymizer.restore_map(),
+            allow_tool_restore=snap.allow_tool_restore,
+            allow_ui_restore=allow_ui,
+            receipt=snap.policy_receipt,
+        )
         self._state_store.save_request_restore_map(kwargs, updated_map, requested_stream=(kwargs.get("stream") is True))
         updated_snap: Final = InflightRequestSnapshot(
             protocol=snap.protocol,
@@ -708,6 +820,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             blocked_values=blocked_vals,
             allow_tool_restore=snap.allow_tool_restore,
             created_at=snap.created_at,
+            effective_policy=snap.effective_policy,
+            policy_receipt=snap.policy_receipt,
         )
         self._state_store.save_inflight_snapshot(kwargs, updated_snap)
 
@@ -732,6 +846,16 @@ class LocalPresidioGuardrail(CustomGuardrail):
             has_external_model_provider=(self._model_provider is not None),
         )
         profile: Final = self._merge_profile_with_cache(kwargs)
+        evaluate_policy_intersection(kwargs, cfg, recipient_id=profile.recipient_id)
+        if snap is not None and snap.effective_policy is not None:
+            norm_recipient: Final = profile.recipient_id.strip().lower()
+            if norm_recipient and norm_recipient in snap.effective_policy.tenant.forbidden_recipients:
+                raise_guardrail_blocked(
+                    PolicyRelaxationFailure(
+                        f"Recipient '{profile.recipient_id}' is forbidden by tenant baseline",
+                        policy_version=snap.effective_policy.policy_version,
+                    )
+                )
         detected_types: Final[frozenset[str]] = snap.detected_entity_types if snap is not None else frozenset()
         if snap is not None or constraints.has_recipient_constraints() or profile.privacy_authorized is False:
             violation: Final = evaluate_recipient_compliance(profile, constraints, detected_types)
@@ -764,6 +888,120 @@ class LocalPresidioGuardrail(CustomGuardrail):
         await self._write_audit_or_fail(audit_rec, kwargs)
         return kwargs
 
+    def _merge_policy_constraints(
+        self,
+        data: Mapping[str, object],
+        policy: EffectiveRequestPolicy,
+    ) -> RequestPrivacyConstraints:
+        base: Final = extract_privacy_constraints(data, self._config)
+        return replace(
+            base,
+            local_only=base.local_only or policy.local_only,
+            no_retention=base.no_retention or policy.no_retention,
+        )
+
+    async def _collect_image_segments(
+        self,
+        messages: Sequence[object],
+        skip_part_ids: AbstractSet[int],
+    ) -> tuple[tuple[ImageJob, ...], Sequence[tuple[ImageJob, OcrLine, TextSegment]], tuple[TextSegment, ...]]:
+        image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
+        if messages:
+            enforce_non_text_policy(messages, self._config, image_jobs, skip_part_ids=skip_part_ids)
+        image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
+        return tuple(image_jobs), image_segments, ocr_only_segments
+
+    def _finalize_turn_notice_context(
+        self,
+        data: Mapping[str, object],
+        messages: Sequence[object],
+        *,
+        is_context_summary: bool,
+        raw_session_key: str,
+        allow_ui_restore: bool,
+    ) -> tuple[bool, str, bool]:
+        cfg: Final = self._config
+        show_turn_notice: Final = (
+            allow_ui_restore and bool(messages) and cfg.show_replacements and not is_context_summary
+        )
+        latest_user_idx: Final = latest_direct_user_index(messages) if show_turn_notice else -1
+        turn_key: Final = (
+            notice_turn_key(data, messages, latest_user_idx)
+            if show_turn_notice and bool(raw_session_key) and cfg.show_replacements_scope != "all"
+            else ""
+        )
+        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(raw_session_key, turn_key)
+        return show_turn_notice, turn_key, pending_tool_notice
+
+    def _merge_custom_and_check_disallowed(
+        self,
+        all_segments: Sequence[TextSegment],
+        view_segments: Sequence[TextSegment],
+        policy: EffectiveRequestPolicy,
+        constraints: RequestPrivacyConstraints,
+    ) -> tuple[tuple[tuple[SpanTuple, ...], ...], frozenset[str], frozenset[str]]:
+        if policy.enabled:
+            for seg in all_segments:
+                if seg.analyze and seg.text.strip():
+                    extra = detect_custom_category_spans(seg.text, policy)
+                    seg.spans = _merge_spans_preserving_existing(seg.spans, extra)
+        detected_spans_per_seg: Final = tuple(seg.spans for seg in view_segments)
+        detected_entity_types: Final = _collect_entity_types(all_segments)
+        disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types
+        if disallowed_hits:
+            joined_disallowed: Final = ",".join(sorted(disallowed_hits))
+            raise_guardrail_blocked(
+                RecipientPolicyViolationFailure(f"Detected disallowed PII entities: {joined_disallowed}")
+            )
+        effective_allowed_raw: Final = (
+            frozenset(
+                ent for ent in constraints.allowed_raw_entities if not policy_defines_explicit_action(policy, ent)
+            )
+            if policy.enabled
+            else constraints.allowed_raw_entities
+        )
+        if effective_allowed_raw:
+            for seg in view_segments:
+                seg.spans = _filter_spans_for_raw_allowlist(seg.spans, effective_allowed_raw)
+        return detected_spans_per_seg, detected_entity_types, effective_allowed_raw
+
+    def _build_policy_receipt(
+        self,
+        *,
+        policy: EffectiveRequestPolicy,
+        actions_groups: Sequence[tuple[str, ...]],
+        paths_groups: Sequence[tuple[str, ...]],
+        changed_segments: int,
+        redacted_secrets: int,
+        agg_changed: bool,
+        pdf_paths: tuple[str, ...],
+        has_redacted_images: bool,
+        allow_tool_restore: bool,
+    ) -> PrivacyPolicyReceipt | None:
+        if not (policy.enabled or pdf_paths or agg_changed):
+            return None
+        all_actions: Final = tuple(dict.fromkeys(chain.from_iterable(actions_groups)))
+        all_paths: Final = tuple(dict.fromkeys(chain.from_iterable(paths_groups)))
+        transformed: Final = (
+            changed_segments > 0
+            or redacted_secrets > 0
+            or agg_changed
+            or bool(pdf_paths)
+            or has_redacted_images
+            or any(not act.startswith("allow_raw:") for act in all_actions)
+        )
+        decision_state: Final[DecisionState] = "allow_transformed" if transformed else "allow_raw"
+        return PrivacyPolicyReceipt(
+            decision_state=decision_state,
+            policy_version=policy.policy_version,
+            applied_actions=all_actions,
+            triggered_field_paths=all_paths,
+            reason_code="ok",
+            ui_restore_authorized=policy.allow_ui_restore,
+            tool_restore_authorized=allow_tool_restore,
+            recipient_id=policy.recipient_id,
+        )
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth | None = None,
@@ -782,7 +1020,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         t_total_start: Final = time.perf_counter()
         cfg: Final = self._config
         is_internal_call: Final = verify_internal_context_or_raise(data, cfg)
-        constraints: Final = extract_privacy_constraints(data, cfg)
+        policy: Final = evaluate_policy_intersection(data, cfg)
+        constraints: Final = self._merge_policy_constraints(data, policy)
         enforce_local_only_boundaries(
             data,
             cfg,
@@ -797,7 +1036,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         call_str: Final = str(call_type) if call_type else None
         redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
 
-        if not self._pii_replace_enabled(data):
+        if not self._pii_replace_enabled(data) and not policy.enabled:
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
             extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
             self._state_store.drop_pending_restore_map(data)
@@ -807,12 +1046,19 @@ class LocalPresidioGuardrail(CustomGuardrail):
             )
             return data
 
+        enforce_multimodal_admission(data, cfg, policy_version=policy.policy_version)
         messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
         is_context_summary: Final = clean_request_history(messages) if messages else False
-        image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
-        if messages:
-            enforce_non_text_policy(messages, cfg, image_jobs)
-        image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
+        pdf_jobs, pdf_segments = await prepare_pdf_jobs(
+            data,
+            cfg,
+            self._ocr_manager,
+            policy_version=policy.policy_version,
+            renderer=self._pdf_renderer,
+        )
+        agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
+        skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
+        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(messages, skip_pdf_ids)
 
         view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
         raw_session_key: Final = (
@@ -823,43 +1069,39 @@ class LocalPresidioGuardrail(CustomGuardrail):
         post_l4_texts: Final = snapshot_payload_texts(view.segments)
         payload_version: Final = compute_payload_version(view.protocol, view.segments)
 
-        show_turn_notice: Final = bool(messages) and cfg.show_replacements and not is_context_summary
-        latest_user_idx: Final = latest_direct_user_index(messages) if show_turn_notice else -1
-        turn_key: Final = (
-            notice_turn_key(data, messages, latest_user_idx)
-            if show_turn_notice and bool(raw_session_key) and cfg.show_replacements_scope != "all"
-            else ""
+        show_turn_notice, turn_key, pending_tool_notice = self._finalize_turn_notice_context(
+            data,
+            messages,
+            is_context_summary=is_context_summary,
+            raw_session_key=raw_session_key,
+            allow_ui_restore=policy.allow_ui_restore,
         )
-        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(raw_session_key, turn_key)
 
-        all_segments: Final = (*view.segments, *ocr_only_segments)
+        all_segments: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
         analyze_segments: Final = tuple(seg for seg in all_segments if seg.analyze and seg.text.strip())
-        if not analyze_segments and not pending_tool_notice:
+        has_policy_work: Final = bool(pdf_jobs or agg_changed or policy.enabled)
+        if not analyze_segments and not pending_tool_notice and not has_policy_work:
             return data
 
-        rule_cnt, sem_cnt, cache_hits, char_len = await self._dual_check.inspect_segments(
-            segments=analyze_segments,
-            payload_version=payload_version,
-            is_internal_call=is_internal_call,
+        rule_cnt, sem_cnt, cache_hits, char_len = (
+            await self._dual_check.inspect_segments(
+                segments=analyze_segments,
+                payload_version=payload_version,
+                is_internal_call=is_internal_call,
+            )
+            if analyze_segments
+            else (0, 0, 0, 0)
         )
         for job in image_jobs:
             job_segs = tuple(seg for img_job, _, seg in image_segments if img_job is job)
             add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)
 
-        detected_spans_per_seg: Final = tuple(seg.spans for seg in view.segments)
-        detected_entity_types: Final = _collect_entity_types(all_segments)
-        disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types
-        if disallowed_hits:
-            joined_disallowed: Final = ",".join(sorted(disallowed_hits))
-            raise_guardrail_blocked(
-                RecipientPolicyViolationFailure(f"Detected disallowed PII entities: {joined_disallowed}")
-            )
-
-        for seg in view.segments:
-            seg.spans = _filter_spans_for_raw_allowlist(seg.spans, constraints.allowed_raw_entities)
+        detected_spans_per_seg, detected_entity_types, effective_allowed_raw = self._merge_custom_and_check_disallowed(
+            all_segments, view.segments, policy, constraints
+        )
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
-        if not blocked_vals and not pending_tool_notice:
+        if not blocked_vals and not pending_tool_notice and not has_policy_work:
             return data
 
         self._state_store.cleanup_stale_restore_maps()
@@ -868,17 +1110,57 @@ class LocalPresidioGuardrail(CustomGuardrail):
             analyze_segments,
             blocked_vals,
             no_retention=constraints.no_retention,
+            policy=policy,
         )
-        changed_segments: Final = await self._apply_image_and_text_replacements(
-            anonymizer, all_segments, image_jobs, image_segments
+        struct_actions, struct_paths = process_structured_records_in_payload(
+            data,
+            policy=policy,
+            anonymizer=anonymizer,
+            skip_aggregate=agg_changed,
+        )
+        changed_segments, seg_actions, seg_paths = await self._apply_image_and_text_replacements(
+            anonymizer,
+            all_segments,
+            image_jobs,
+            image_segments,
+            policy=policy,
+        )
+        pdf_paths: Final[tuple[str, ...]] = (
+            (
+                await finalize_pdf_jobs(
+                    pdf_jobs,
+                    anonymizer,
+                    cfg,
+                    self._ocr_manager,
+                    policy_version=policy.policy_version,
+                )
+            )[1]
+            if pdf_jobs
+            else ()
         )
         if scan_raw_leaves_for_secrets(data):
             raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
 
-        allow_tool_restore: Final = self._tool_restore_authorized(data)
+        allow_tool_restore: Final = self._tool_restore_authorized(data) and policy.allow_tool_restore
+        pdf_actions: Final[tuple[str, ...]] = ("pdf_sanitize",) if pdf_paths else ()
+        receipt: Final = self._build_policy_receipt(
+            policy=policy,
+            actions_groups=(agg_actions, struct_actions, seg_actions, pdf_actions),
+            paths_groups=(agg_paths, struct_paths, seg_paths, pdf_paths),
+            changed_segments=changed_segments,
+            redacted_secrets=redacted_secrets,
+            agg_changed=agg_changed,
+            pdf_paths=pdf_paths,
+            has_redacted_images=any(bool(job.edits) for job in image_jobs),
+            allow_tool_restore=allow_tool_restore,
+        )
+        if receipt is not None:
+            _store_receipt_in_metadata(data, receipt)
         base_restore_map: Final = RestoreMap(
             anonymizer.restore_map(),
             allow_tool_restore=allow_tool_restore,
+            allow_ui_restore=policy.allow_ui_restore,
+            receipt=receipt,
         )
         restore_map: Final = (
             self._with_replacement_notice(
@@ -902,7 +1184,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             post_l4_texts=post_l4_texts,
             detected_spans_per_segment=detected_spans_per_seg,
             detected_entity_types=detected_entity_types,
-            applied_allowed_raw_entities=constraints.allowed_raw_entities,
+            applied_allowed_raw_entities=effective_allowed_raw,
             applied_no_retention=constraints.no_retention,
             session_key=raw_session_key,
             rule_span_count=rule_cnt,
@@ -912,6 +1194,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             blocked_values=blocked_vals,
             allow_tool_restore=allow_tool_restore,
             created_at=time.time(),
+            effective_policy=policy,
+            policy_receipt=receipt,
         )
         self._state_store.save_inflight_snapshot(data, inflight_snap)
         audit_id: Final = stream_key or (keys[0] if keys else "")
@@ -959,11 +1243,18 @@ class LocalPresidioGuardrail(CustomGuardrail):
         _ = user_api_key_dict
         restore_map, _, _ = self._state_store.pop_client_restore_map(data)
         self._state_store.clear_inflight_snapshot(data)
-        if not restore_map:
+        if restore_map is None or (not restore_map and restore_map.receipt is None):
             return response
         detached: Final = detach_response(response)
-        restored: Final = restore_response(detached, restore_map, "async_post_call_success_hook")
-        append_notice_to_response(restored, restore_map, self._state_store.finish_tool_notice)
+        restored: Final = (
+            restore_response(detached, restore_map, "async_post_call_success_hook")
+            if restore_map and restore_map.allow_ui_restore
+            else detached
+        )
+        if restore_map and restore_map.allow_ui_restore:
+            append_notice_to_response(restored, restore_map, self._state_store.finish_tool_notice)
+        if restore_map.receipt is not None:
+            attach_privacy_receipt(restored, restore_map.receipt)
         return restored
 
     async def async_logging_hook(
