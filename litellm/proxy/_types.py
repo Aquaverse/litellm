@@ -778,6 +778,18 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/customer_members",
             "/management/v1/customer_members/{customer_member_id}",
             "/management/v1/customer_members/daily/activity",
+            "/management/v1/governance/workspaces",
+            "/management/v1/governance/workspaces/policies",
+            "/management/v1/governance/workspaces/{workspace_id}",
+            "/management/v1/governance/workspaces/{workspace_id}/effective-policy",
+            "/management/v1/governance/keys",
+            "/management/v1/governance/keys/rotate",
+            "/management/v1/governance/keys/revoke",
+            "/management/v1/governance/resources",
+            "/management/v1/governance/resources/access",
+            "/management/v1/governance/config/rollback",
+            "/management/v1/governance/audit",
+            "/management/v1/governance/health",
         ]
         + key_management_routes
         + mcp_management_routes
