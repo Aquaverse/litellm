@@ -110,6 +110,8 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_object_list,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -234,6 +236,10 @@ from litellm.proxy.common_utils.sse_keepalive import (
     wrap_sse_stream_with_keepalive_pings,
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
+from litellm.proxy.extension_protocols import (
+    enforce_extension_protocol_resolved_pre_call,
+    maybe_wrap_anthropic_sse_stream,
+)
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
@@ -253,6 +259,10 @@ from litellm.proxy.route_llm_request import (
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
+from litellm.proxy.stage_a_protocol import (
+    enforce_stage_a_resolved_pre_call,
+    finalize_stage_a_non_streaming_response,
+)
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     HookRun,
@@ -631,6 +641,66 @@ def _logged_input_after_hooks(
         return _LOGGED_MESSAGES.validate_python(data.get("input" if logs_input else "messages")) or None
     except ValidationError:
         return None
+
+
+def _embedding_logged_messages(raw_input: object) -> Sequence[object] | None:
+    if isinstance(raw_input, str):
+        return ({"role": "user", "content": raw_input},)
+    items: Final = as_object_list(raw_input)
+    if items is None:
+        return None
+    return tuple({"role": "user", "content": item if isinstance(item, str) else str(item)} for item in items)
+
+
+def _sync_post_hook_logged_inputs(
+    logging_obj: LiteLLMLoggingObj,
+    data: Mapping[str, object],
+    route_type: str,
+    messages_before_hooks: object,
+) -> None:
+    logged_input: Final = _logged_input_after_hooks(data, route_type, messages_before_hooks)
+    if logged_input:
+        logging_obj.update_messages(logged_input)
+
+    if route_type == "aembedding" and "input" in data:
+        raw_inp: Final = data["input"]
+        logging_obj.model_call_details["input"] = raw_inp  # rebind-ok: syncs post-guardrail input onto Logging
+        emb_msgs: Final = _embedding_logged_messages(raw_inp)
+        if emb_msgs:
+            logging_obj.update_messages(emb_msgs)
+        return
+
+    if route_type == "aresponses" and "input" in data:
+        resp_inp: Final = data["input"]
+        logging_obj.model_call_details["input"] = resp_inp  # rebind-ok: syncs post-guardrail input onto Logging
+        if isinstance(resp_inp, str):
+            logging_obj.update_messages(resp_inp)
+        return
+
+    if route_type == "anthropic_messages":
+        if "messages" in data:
+            msgs: Final = data["messages"]
+            logging_obj.model_call_details["input"] = msgs  # rebind-ok: sync log
+        if "system" in data:
+            red_sys: Final = data["system"]
+            if "system" in logging_obj.model_call_details:
+                logging_obj.model_call_details["system"] = red_sys  # rebind-ok: sync log
+            opt_params: Final = logging_obj.model_call_details.get("optional_params")
+            if is_str_keyed_dict(opt_params) and "system" in opt_params:
+                opt_params["system"] = red_sys
+
+
+def _stream_failure_raw_message(failure: object) -> str:
+    if isinstance(failure, HTTPException):
+        detail: Final = as_str_mapping(failure.detail)
+        if detail is not None:
+            err_map: Final = as_str_mapping(detail.get("error"))
+            if err_map is not None and err_map.get("message") is not None:
+                return str(err_map["message"])
+            if detail.get("message") is not None:
+                return str(detail["message"])
+        return str(failure.detail or failure)
+    return str(getattr(failure, "message", failure))
 
 
 def _deferred_stream_logging_is_armed(request_data: Mapping[str, object]) -> bool:
@@ -3975,6 +4045,21 @@ class ProxyBaseLLMRequestProcessing:
         # the policy names for the model call, before those guardrails get a chance
         # to run below.
         await _arm_auto_router_compression(data=self.data, llm_router=llm_router)
+        enforce_stage_a_resolved_pre_call(
+            route_type=route_type,
+            data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            llm_router=llm_router,
+            proxy_logging_obj=proxy_logging_obj,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
+            headers=request.headers,
+        )
+        enforce_extension_protocol_resolved_pre_call(
+            route_type=route_type,
+            data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
+            headers=request.headers,
+        )
         await prepare_catalog_routing_request(
             route_type=route_type,
             data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
@@ -4021,9 +4106,12 @@ class ProxyBaseLLMRequestProcessing:
         # add_litellm_data_to_request predates that mutation.
         refresh_proxy_server_request_body_snapshot(self.data, guardrails_applied=True)
 
-        logged_input: Final = _logged_input_after_hooks(self.data, route_type, messages_before_hooks)
-        if logged_input:
-            logging_obj.update_messages(logged_input)
+        _sync_post_hook_logged_inputs(
+            logging_obj,
+            self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            route_type,
+            messages_before_hooks,
+        )
 
         if (
             self.served_model is not None
@@ -4848,7 +4936,11 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj=proxy_logging_obj,
                         )
                         selected_data_generator = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
-                            response=response,
+                            response=maybe_wrap_anthropic_sse_stream(
+                                response=response,
+                                request_data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+                                general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
+                            ),
                             user_api_key_dict=user_api_key_dict,
                             request_data=self.data,
                             proxy_logging_obj=proxy_logging_obj,
@@ -4931,6 +5023,14 @@ class ProxyBaseLLMRequestProcessing:
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,
                 response=response,
+            )
+            response = finalize_stage_a_non_streaming_response(  # rebind-ok: Stage A post-restore check
+                route_type=route_type,
+                data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+                response=response,
+                logging_obj=logging_obj,
+                general_settings=general_settings,
+                llm_router=llm_router,
             )
             response = finalize_catalog_routing_response(  # rebind-ok: attaches sanitized routing receipt
                 data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
@@ -6414,13 +6514,13 @@ class ProxyBaseLLMRequestProcessing:
                 failure,
             )
 
-            if isinstance(failure, HTTPException):
+            if isinstance(failure, HTTPException) and not delivered_chunk:
                 if failure is e:
                     raise
                 raise failure from e
             stream_error_status: Final = error_status_code(failure, status.HTTP_500_INTERNAL_SERVER_ERROR)
             proxy_exception: Final = ProxyException(
-                message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
+                message=redact_internal_details_from_client_message(_stream_failure_raw_message(failure)),
                 type=openai_error_type(failure, stream_error_status),
                 param=openai_error_param(failure),
                 code=stream_error_status,

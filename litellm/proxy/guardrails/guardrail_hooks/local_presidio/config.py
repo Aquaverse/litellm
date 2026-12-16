@@ -194,6 +194,17 @@ class LocalPresidioConfig:
     allowed_regions: tuple[str, ...] = ()
     disallowed_entity_types: tuple[str, ...] = ()
     allowed_raw_entities: tuple[str, ...] = ()
+    policy_version: str = "v1-default"
+    tenant_policy_json: str = ""
+    allow_ui_restore: bool = True
+    allow_tool_restore: bool = True
+    min_aggregation_group_size: int = 2
+    pdf_output_mode: str = "text"
+    pdf_max_pages: int = 32
+    pdf_max_bytes: int = 20 * 1024 * 1024
+    pdf_min_ocr_chars: int = 4
+    pdf_min_ocr_confidence: float = 0.70
+    admitted_modalities: tuple[str, ...] = ("text", "image", "pdf")
 
     def fingerprint(self) -> str:
         flags: Final = (
@@ -305,6 +316,12 @@ class LocalPresidioConfig:
             5.0,
             0.2,
         )
+        pdf_ocr_conf_raw: Final = pick_float("pdf_min_ocr_confidence", "PII_PDF_MIN_OCR_CONFIDENCE", 0.70, 0.0)
+        pdf_min_ocr_confidence: Final = min(1.0, pdf_ocr_conf_raw)
+        raw_pdf_mode: Final = pick_str("pdf_output_mode", "PII_PDF_OUTPUT_MODE", "text").lower()
+        pdf_output_mode: Final = raw_pdf_mode if raw_pdf_mode in {"text", "flattened_pdf"} else "text"
+        raw_modalities: Final = pick_str_tuple("admitted_modalities", "PII_ADMITTED_MODALITIES", lower=True)
+        admitted_modalities: Final = raw_modalities or ("text", "image", "pdf")
 
         return cls(
             pii_replace_enable=enable_mode,
@@ -378,4 +395,15 @@ class LocalPresidioConfig:
                 "disallowed_entity_types", "PII_DISALLOWED_ENTITY_TYPES", upper=True
             ),
             allowed_raw_entities=pick_str_tuple("allowed_raw_entities", "PII_ALLOWED_RAW_ENTITIES", upper=True),
+            policy_version=pick_str("policy_version", "PII_POLICY_VERSION", "v1-default"),
+            tenant_policy_json=pick_str("tenant_policy_json", "PII_TENANT_POLICY_JSON", ""),
+            allow_ui_restore=pick_bool("allow_ui_restore", "PII_ALLOW_UI_RESTORE", True),
+            allow_tool_restore=pick_bool("allow_tool_restore", "PII_ALLOW_TOOL_RESTORE", True),
+            min_aggregation_group_size=pick_int("min_aggregation_group_size", "PII_MIN_AGGREGATION_GROUP_SIZE", 2, 1),
+            pdf_output_mode=pdf_output_mode,
+            pdf_max_pages=pick_int("pdf_max_pages", "PII_PDF_MAX_PAGES", 32, 1),
+            pdf_max_bytes=pick_int("pdf_max_bytes", "PII_PDF_MAX_BYTES", 20 * 1024 * 1024, 1024),
+            pdf_min_ocr_chars=pick_int("pdf_min_ocr_chars", "PII_PDF_MIN_OCR_CHARS", 4, 0),
+            pdf_min_ocr_confidence=pdf_min_ocr_confidence,
+            admitted_modalities=admitted_modalities,
         )

@@ -9,16 +9,27 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.guardrails import SupportedGuardrailIntegrations
 
 from .config import LocalPresidioConfig
-from .errors import DetectorExecutionError, GuardrailFailure, RecipientPolicyViolationError
+from .errors import (
+    DetectorExecutionError,
+    GuardrailFailure,
+    PdfInspectionFailure,
+    PolicyRelaxationFailure,
+    RecipientPolicyViolationError,
+    TaskFidelityPausedFailure,
+    UnsupportedModalityFailure,
+)
 from .guardrail import LocalPresidioDependencies, LocalPresidioGuardrail
 from .models import (
     AuditSinkProtocol,
     GuardrailAuditRecord,
+    PdfRendererProtocol,
+    PrivacyPolicyReceipt,
     SemanticCheckResult,
     SemanticClassifierProtocol,
     SemanticSpan,
 )
 from .recognizers import RemotePresidioOnnxAnalyzer
+from .tiered_policy import EffectiveRequestPolicy, PolicyAction, SensitivityLevel
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -65,6 +76,17 @@ _CONFIG_FIELDS: Final[tuple[str, ...]] = (
     "allowed_regions",
     "disallowed_entity_types",
     "allowed_raw_entities",
+    "policy_version",
+    "tenant_policy_json",
+    "allow_ui_restore",
+    "allow_tool_restore",
+    "min_aggregation_group_size",
+    "pdf_output_mode",
+    "pdf_max_pages",
+    "pdf_max_bytes",
+    "pdf_min_ocr_chars",
+    "pdf_min_ocr_confidence",
+    "admitted_modalities",
 )
 
 _NO_EXTRAS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -120,16 +142,25 @@ guardrail_class_registry: Final = {
 __all__ = (
     "AuditSinkProtocol",
     "DetectorExecutionError",
+    "EffectiveRequestPolicy",
     "GuardrailAuditRecord",
     "GuardrailFailure",
     "LocalPresidioConfig",
     "LocalPresidioDependencies",
     "LocalPresidioGuardrail",
+    "PdfInspectionFailure",
+    "PdfRendererProtocol",
+    "PolicyAction",
+    "PolicyRelaxationFailure",
+    "PrivacyPolicyReceipt",
     "RecipientPolicyViolationError",
     "RemotePresidioOnnxAnalyzer",
     "SemanticCheckResult",
     "SemanticClassifierProtocol",
     "SemanticSpan",
+    "SensitivityLevel",
+    "TaskFidelityPausedFailure",
+    "UnsupportedModalityFailure",
     "guardrail_class_registry",
     "guardrail_initializer_registry",
     "initialize_guardrail",

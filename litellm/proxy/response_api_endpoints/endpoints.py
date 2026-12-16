@@ -121,6 +121,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     request_tags_from_request_data,
 )
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
+from litellm.proxy.stage_a_protocol import enforce_stage_a_raw_body_precheck
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
@@ -454,6 +455,12 @@ async def responses_api(
 
     native_data_generator: Final = partial(select_data_generator, responses_stream_errors=True)
     data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
+    enforce_stage_a_raw_body_precheck(
+        route_type="aresponses",
+        data=data,  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped module global dict
+        headers=request.headers,
+    )
     precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
 
     # Check if polling via cache should be used for this request

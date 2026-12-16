@@ -9,6 +9,7 @@ BoundingBox: TypeAlias = tuple[float, float, float, float]
 OcrWordBox: TypeAlias = tuple[int, int, BoundingBox]
 ReplacementEdit: TypeAlias = tuple[int, int, str]
 SpanDecision: TypeAlias = Literal["allow", "anonymize", "redact"]
+DecisionState: TypeAlias = Literal["allow_raw", "allow_transformed", "paused"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,10 +96,36 @@ class ImageJob:
     edits: tuple[tuple[OcrLine, tuple[ReplacementEdit, ...]], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class PrivacyPolicyReceipt:
+    decision_state: DecisionState
+    policy_version: str
+    applied_actions: tuple[str, ...]
+    triggered_field_paths: tuple[str, ...]
+    reason_code: str = "ok"
+    ui_restore_authorized: bool = True
+    tool_restore_authorized: bool = True
+    recipient_id: str = ""
+
+    def to_dict(self) -> dict[str, object]:  # mutable-ok: serializes receipt for response payloads
+        return {
+            "decision_state": self.decision_state,
+            "policy_version": self.policy_version,
+            "applied_actions": list(self.applied_actions),
+            "triggered_field_paths": list(self.triggered_field_paths),
+            "reason_code": self.reason_code,
+            "ui_restore_authorized": self.ui_restore_authorized,
+            "tool_restore_authorized": self.tool_restore_authorized,
+            "recipient_id": self.recipient_id,
+        }
+
+
 class RestoreMap(dict[str, str]):
     notice: str
     notice_turn: tuple[str, str, frozenset[bytes]] | None
     allow_tool_restore: bool
+    allow_ui_restore: bool
+    receipt: PrivacyPolicyReceipt | None
 
     def __init__(
         self,
@@ -107,11 +134,15 @@ class RestoreMap(dict[str, str]):
         notice: str = "",
         notice_turn: tuple[str, str, frozenset[bytes]] | None = None,
         allow_tool_restore: bool = True,
+        allow_ui_restore: bool = True,
+        receipt: PrivacyPolicyReceipt | None = None,
     ) -> None:
         super().__init__(mapping or {})
         self.notice = notice
         self.notice_turn = notice_turn
         self.allow_tool_restore = allow_tool_restore
+        self.allow_ui_restore = allow_ui_restore
+        self.receipt = receipt
 
 
 class RecognizerResultProtocol(Protocol):
@@ -171,3 +202,7 @@ class SemanticClassifierProtocol(Protocol):
 
 class AuditSinkProtocol(Protocol):
     async def write_pre_call_audit(self, record: GuardrailAuditRecord) -> None: ...
+
+
+class PdfRendererProtocol(Protocol):
+    def __call__(self, pdf_bytes: bytes, page_index: int, /) -> bytes: ...
