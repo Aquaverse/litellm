@@ -50,6 +50,7 @@ from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverC
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
+from litellm.proxy.spend_tracking.cost_attribution.models import COST_ATTRIBUTION_MANAGEMENT_ROUTES
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
 )
@@ -817,6 +818,7 @@ class LiteLLMRoutes(enum.Enum):
             "/management/v1/byok/bindings/{workspace_id}",
             "/management/v1/byok/ledger/{workspace_id}",
             "/management/v1/byok/audit",
+            *COST_ATTRIBUTION_MANAGEMENT_ROUTES,
         ]
         + key_management_routes
         + mcp_management_routes

@@ -23,6 +23,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.enterprise_iam import ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.credential_endpoints.byok import BYOK_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.spend_tracking.budget_quarantine import BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES
+from litellm.proxy.spend_tracking.cost_attribution import COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.workspace_governance import (
     WORKSPACE_GOVERNANCE_VIEW_ONLY_BLOCKED_ROUTES,
     enforce_workspace_credential_route_boundary,
@@ -86,6 +87,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         *ENTERPRISE_IAM_VIEW_ONLY_BLOCKED_ROUTES,
         *BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES,
         *BYOK_VIEW_ONLY_BLOCKED_ROUTES,
+        *COST_ATTRIBUTION_VIEW_ONLY_BLOCKED_ROUTES,
     ]
 )
 

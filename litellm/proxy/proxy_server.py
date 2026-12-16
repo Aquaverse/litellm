@@ -186,6 +186,9 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy.analytics_endpoints.cost_attribution_endpoints import (
+    router as cost_attribution_router,
+)
 from litellm.proxy.auth.enterprise_iam.endpoints import (
     auth_router as enterprise_iam_auth_router,
 )
@@ -24059,6 +24062,7 @@ include_router(app, workspace_governance_router, RouteCategory.MANAGEMENT)
 include_router(app, enterprise_iam_auth_router, RouteCategory.AUTH)
 include_router(app, enterprise_iam_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
+include_router(app, cost_attribution_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
 include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
 include_router(app, request_error_router, RouteCategory.MANAGEMENT)
