@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.offline_mode import is_offline_mode
 from litellm.proxy._types import (
     CommonProxyErrors,
 )
+from litellm.proxy.catalog_routing import CatalogModelsResponse, build_public_catalog_response
 from litellm.proxy.db.health_check_latest import latest_by_model_name
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.public_endpoints.model_hub_rows import (
@@ -290,6 +291,22 @@ async def public_model_hub():
 
     health_checks_map: Final = await _legacy_health_checks()
     return [_with_legacy_health(row, health_checks_map) for row in rows]
+
+
+@router.get(
+    "/public/v1/catalog/models",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
+    tags=["public", "model management"],
+    response_model=CatalogModelsResponse,
+)
+async def public_catalog_models() -> CatalogModelsResponse:
+    from litellm.proxy.proxy_server import general_settings, llm_model_list, llm_router
+
+    return build_public_catalog_response(
+        llm_router=llm_router,
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+    )
 
 
 async def _legacy_health_checks() -> Mapping[str, Mapping[str, object]]:

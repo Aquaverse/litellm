@@ -192,6 +192,12 @@ from litellm.proxy.auth.enterprise_iam.endpoints import (
 from litellm.proxy.auth.enterprise_iam.endpoints import (
     router as enterprise_iam_router,
 )
+from litellm.proxy.catalog_routing import (
+    CatalogModelsResponse,
+    build_callable_catalog_response,
+    build_public_catalog_response,
+    precheck_request_catalog_routing_raw_body,
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -210,9 +216,15 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.extension_protocols import enforce_extension_protocol_raw_precheck
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.stage_a_protocol import (
+    enforce_stage_a_raw_body_precheck,
+    is_stage_a_enabled,
+    wrap_stage_a_streaming_iterator,
+)
 from litellm.proxy.workspace_governance.endpoints import router as workspace_governance_router
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
@@ -10856,7 +10868,7 @@ async def async_data_generator(
         "_litellm_skip_openai_stream_done"
     )
     needs_iterator_wrap: Final = proxy_logging_obj.needs_iterator_wrap()
-    stream_iterator: Final = _object_stream(
+    base_stream: Final = _object_stream(
         proxy_logging_obj.async_post_call_streaming_iterator_hook(
             user_api_key_dict=user_api_key_dict,
             response=response,
@@ -10864,6 +10876,16 @@ async def async_data_generator(
         )
         if needs_iterator_wrap
         else response
+    )
+    stream_iterator: Final = (
+        wrap_stage_a_streaming_iterator(
+            stream=base_stream,
+            request_data=request_data,
+            responses_stream=responses_stream_errors,
+        )
+        if request_data.get("_stage_a_protocol_active") is True
+        or is_stage_a_enabled(request_data, current_general_settings())
+        else base_stream
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
@@ -11059,7 +11081,7 @@ async def async_data_generator(
         if error_message is not None:
             yield error_message if error_state is None else error_state.format_error_message(error_message)
         # Chat Completions streams terminate with data: [DONE]; Responses and Google GenAI (?alt=sse) streams do not.
-        if ends_with_openai_done:
+        if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
             yield _OPENAI_STREAM_DONE_FRAME
     except (asyncio.CancelledError, GeneratorExit):
         # Client disconnected mid-stream. CancelledError / GeneratorExit are
@@ -11098,7 +11120,7 @@ async def async_data_generator(
             error_frame: Final = error_state.format_failure(client_error)
             if error_frame is not None:
                 yield error_frame
-            if ends_with_openai_done:
+            if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
                 yield _OPENAI_STREAM_DONE_FRAME
             return
         if isinstance(e, HTTPException) and (not stream_started or not ends_with_openai_done):
@@ -11119,7 +11141,7 @@ async def async_data_generator(
         )
         stream_completed = True
         yield f"data: {error_returned}\n\n"
-        if ends_with_openai_done:
+        if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
             yield _OPENAI_STREAM_DONE_FRAME
     finally:
         await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
@@ -12982,6 +13004,7 @@ async def model_list(
     scope: str | None = None,
     healthy_only: bool | None = False,
     client_version: str | None = None,
+    include_catalog: bool | None = False,
 ):
     """
     Use `/model/info` - to get detailed model information, example - pricing, mode, etc.
@@ -13211,9 +13234,56 @@ async def model_list(
             ),
         )
 
+    if include_catalog:
+        catalog_resp: Final = build_callable_catalog_response(
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            team_id=team_id,
+        )
+        by_id: Final = {entry.id: entry.model_dump(mode="json") for entry in catalog_resp.data}
+        enriched_rows: Final = [
+            {**row, **({"catalog_metadata": by_id[row["id"]]} if row.get("id") in by_id else {})} for row in listing
+        ]
+        return {
+            "data": enriched_rows,
+            "object": "list",
+            "view": catalog_resp.view,
+            "catalog_version": catalog_resp.catalog_version,
+            "pricing_version": catalog_resp.pricing_version,
+        }
+
     return dict(
         data=list(listing),
         object="list",
+    )
+
+
+@router.get(
+    "/v1/catalog/models",
+    dependencies=[Depends(user_api_key_auth)],
+    tags=["model management"],
+    response_model=CatalogModelsResponse,
+)
+@management_endpoint_span_wrapper
+async def catalog_models(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    view: Literal["callable", "public"] = "callable",
+    team_id: str | None = None,
+) -> CatalogModelsResponse:
+    if view == "public":
+        return build_public_catalog_response(
+            llm_router=llm_router,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+            fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        )
+    return build_callable_catalog_response(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        fallback_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # legacy module global
+        team_id=team_id,
     )
 
 
@@ -13489,6 +13559,13 @@ async def chat_completion(
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data: Final = await read_request_body(request=request)
+    enforce_stage_a_raw_body_precheck(
+        route_type="acompletion",
+        data=data,  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped module global dict
+        headers=request.headers,
+    )
+    precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
     if user_api_key_dict is not None:
         if not isinstance(data.get("metadata"), dict):
             # Covers both missing and JSON-string metadata (multipart /
@@ -13778,8 +13855,15 @@ async def embeddings(
 """
     global proxy_logging_obj
     data: Final = await read_request_body(request=request)
+    precheck_request_catalog_routing_raw_body(data)  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
+        enforce_extension_protocol_raw_precheck(
+            route_type="aembedding",
+            data=data,  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped module global dict
+            headers=request.headers,
+        )
         ### HANDLE TOKEN ARRAY INPUT DECODING ###
         # This must happen BEFORE base_process_llm_request() since it modifies the input
         router_model_names: Final = llm_router.registry().names(kind="group_set") if llm_router is not None else []
