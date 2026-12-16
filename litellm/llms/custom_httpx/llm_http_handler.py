@@ -3682,7 +3682,12 @@ class BaseLLMHTTPHandler:
         try:
             return send(input=input)
         except BaseLLMException as error:
-            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            forbid_strip: Final = isinstance(litellm_metadata, Mapping) and (
+                litellm_metadata.get("_stage_a_forbid_silent_reasoning_strip") is True
+            )
+            retry_input: Final = (
+                None if forbid_strip else _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            )
             if retry_input is None:
                 raise
             _record_rejected_reasoning_recovery(logging_obj, error, model=model)
@@ -3922,7 +3927,12 @@ class BaseLLMHTTPHandler:
         try:
             return await send(input=input)
         except BaseLLMException as error:
-            retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            forbid_strip: Final = isinstance(litellm_metadata, Mapping) and (
+                litellm_metadata.get("_stage_a_forbid_silent_reasoning_strip") is True
+            )
+            retry_input: Final = (
+                None if forbid_strip else _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
+            )
             if retry_input is None:
                 raise
             _record_rejected_reasoning_recovery(logging_obj, error, model=model)

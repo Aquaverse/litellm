@@ -1,0 +1,1341 @@
+from __future__ import annotations
+
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+import re
+import threading
+import time
+from bisect import bisect_right
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from typing import Final, Protocol
+
+import httpx
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import Timeout as LiteLLMTimeout
+from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+from .address_rules import find_addresses, trim_address_span
+from .config import LocalPresidioConfig
+from .errors import DetectorExecutionError
+from .lexicons import (
+    BASE_EXCLUDED_WORDS,
+    BASE_ZH_PERSON_EXCLUDED_WORDS,
+    COMMON_PINYIN_SURNAMES,
+    FREEFORM_PII_TYPES,
+    IGNORED_ENTITY_TYPES,
+    IRREVERSIBLE_ENTITY_TYPES,
+    LANGUAGE_ALIASES,
+    LANGUAGE_PROFILES,
+    NER_NON_ENTITY_LABELS,
+    LanguageProfile,
+    load_public_persons,
+    normalize_name,
+)
+from .models import (
+    AnalyzerProtocol,
+    DetectedEntity,
+    GenderDetectorProtocol,
+    PatternSpec,
+    RecognizerResultProtocol,
+    SpanTuple,
+)
+from .person_rules import (
+    CHINESE_NAME_PATTERNS,
+    CJK_CHAR_RE,
+    DE_ADDRESS_VERBS,
+    DE_PERSON_PATTERNS,
+    LATIN_NAMEISH_RE,
+    ORG_DESIGNATOR_RE,
+    clean_latin_person_span,
+    extend_cjk_name_left,
+    extend_latin_name_right,
+    find_contextual_single_latin_names,
+    find_de_names,
+    fix_misclassified_entities,
+    german_person_bounds,
+    german_person_span,
+    has_chinese_person_evidence,
+    has_german_person_label,
+    is_german_name_span,
+    is_plausible_chinese_name,
+    looks_like_place,
+)
+
+HORIZONTAL_WHITESPACE: Final = r"[ \t\u00a0\u202f]+"
+HORIZONTAL_WHITESPACE_RE: Final = re.compile(HORIZONTAL_WHITESPACE)
+ORG_EDUCATION_RE: Final = re.compile(
+    r"\b(?P<en>university|college|school|polytechnic|universität|hochschule)\b"
+    r"|(?P<zh>大学|学院|学校|中学|小学)",
+    re.IGNORECASE,
+)
+ORG_LEGAL_SUFFIX_RE: Final = re.compile(
+    r"(?:\b(?:Co\.,?\s*Ltd\.?|GmbH|Inc\.?|Corp(?:oration)?\.?|LLC|Ltd\.?|Limited|AG|KG)\s*$"
+    r"|(?:股份有限公司|有限责任公司|有限公司)\s*$)",
+    re.IGNORECASE,
+)
+SKILL_INSTRUCTION_HEADER_RE: Final = re.compile(
+    r"Skill location: [^\r\n]+?(?:\r?\n|\\+n)"
+    r"Resolve relative resource paths from the directory containing this SKILL\.md\."
+)
+
+_PHONE_CN_IOT: Final = r"(?:(?:\+?86|0086)[ \t.-]?)?14[0-4][ \t.-]?\d{5}[ \t.-]?\d{5}"
+_PHONE_CN: Final = r"(?:(?:\+?86|0086)[ \t.-]?)?1[3-9]\d[ \t.-]?\d{4}[ \t.-]?\d{4}"
+_PHONE_US: Final = (
+    r"(?:(?:\+?1|001)[ \t.-]?)?\(?[2-9]\d{2}\)?[ \t.-]?\d{3}[ \t.-]\d{4}"
+    r"|(?:(?:\+?1|001)[ \t.-]?)?[2-9]\d{2}-\d{4}"
+)
+_PHONE_INTL: Final = r"\+\d{1,3}(?:[ \t.-]?\d){7,14}"
+_PHONE_DE: Final = r"0[1-9]\d{0,3}(?:[ \t/-]\d{4,8}){1,2}"
+
+PHONE_PATTERN: Final = PatternSpec(
+    name="general_phone_pattern",
+    regex=rf"(?<![A-Za-z0-9_])(?:{_PHONE_CN_IOT}|{_PHONE_CN}|{_PHONE_US}|{_PHONE_INTL}|{_PHONE_DE})(?![A-Za-z0-9_])",
+    score=1.0,
+)
+EMAIL_PATTERN: Final = PatternSpec(
+    name="general_email_pattern",
+    regex=r"(?i)[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b",
+    score=1.0,
+)
+CN_ID_PATTERN: Final = PatternSpec(
+    name="cn_id_card_pattern",
+    regex=(
+        r"(?<![0-9A-Za-z_])[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])"
+        r"(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z_])"
+    ),
+    score=1.0,
+)
+DE_TAX_ID_PATTERN: Final = PatternSpec(
+    name="de_tax_id_pattern",
+    regex=r"(?<![0-9A-Za-z_])[1-9]\d{10}(?![0-9A-Za-z_])",
+    score=1.0,
+)
+DE_SV_NUMBER_PATTERN: Final = PatternSpec(
+    name="de_sv_number_pattern",
+    regex=r"(?<![0-9A-Za-z_])\d{8}[A-Z]\d{3}(?![0-9A-Za-z_])",
+    score=1.0,
+)
+DE_BIRTHDATE_PATTERN: Final = PatternSpec(
+    name="de_birthdate_pattern",
+    regex=r"(?<=Geburtsdatum)[.\s:]*?(\d{2}\.\d{2}\.\d{4})",
+    score=1.0,
+)
+DE_IBAN_PATTERN: Final = PatternSpec(
+    name="de_iban_pattern",
+    regex=r"DE\d{2}(?:[ ]?[A-Z0-9]{4}){4}[ ]?[A-Z0-9]{2}(?![A-Za-z0-9])",
+    score=1.0,
+)
+
+PHONE_CONTEXT: Final[tuple[str, ...]] = (
+    "phone",
+    "number",
+    "call",
+    "mobile",
+    "cell",
+    "telephone",
+    "tel",
+    "contact",
+    "phone number",
+    "mobile number",
+    "telephone number",
+    "电话号码",
+    "电话",
+    "手机",
+    "手机号",
+    "手机号码",
+    "联系电话",
+)
+
+_PEM_DASHES: Final = "-" * 5
+_PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
+_PEM_FOOTER: Final = _PEM_DASHES + "END"
+_PEM_KEY_SUFFIX: Final = "PRIVATE KEY" + _PEM_DASHES
+
+EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
+    (
+        "PRIVATE_KEY",
+        re.compile(
+            rf"{_PEM_HEADER}(?: [A-Z0-9]+)? {_PEM_KEY_SUFFIX}.*?{_PEM_FOOTER}(?: [A-Z0-9]+)? {_PEM_KEY_SUFFIX}",
+            re.DOTALL,
+        ),
+        0,
+    ),
+    (
+        "JWT",
+        re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
+        0,
+    ),
+    ("API_KEY", re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"), 0),
+    (
+        "API_KEY",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
+            r"|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}"
+            r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{20,})(?![A-Za-z0-9_])"
+        ),
+        0,
+    ),
+    ("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0),
+    ("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{12,})"), 1),
+    (
+        "API_KEY",
+        re.compile(
+            r"(?i)\b(?:api[_ -]?key|access[_ -]?key|client[_ -]?secret)"
+            r"['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9._~+/=-]{12,})"
+        ),
+        1,
+    ),
+    (
+        "PASSWORD",
+        re.compile(
+            r"""(?i)\b(?:password|passwd|pwd)['"]?[ \t]*[:=][ \t]*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,'";]+)"""
+        ),
+        1,
+    ),
+    (
+        "SECRET",
+        re.compile(
+            r"(?i)[?&#](?:token|access_token|auth_token|reset_token|"
+            r"sig|signature|x-amz-signature|x-amz-security-token|x-goog-signature)"
+            r"""=([^&#\s<>"']+)"""
+        ),
+        1,
+    ),
+    (
+        "OTP",
+        re.compile(
+            r"(?i)\b(?:otp|one[ -]?time[ -]?password|verification[ -]?code)['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9-]{3,16})"
+        ),
+        1,
+    ),
+    ("CVV_CVC", re.compile(r"(?i)\b(?:cvv|cvc)['\"]?[ \t]*[:=][ \t]*['\"]?(\d{3,4})"), 1),
+    ("PIN", re.compile(r"(?i)\bpin['\"]?[ \t]*[:=][ \t]*['\"]?(\d{4,12})"), 1),
+    (
+        "RECOVERY_CODE",
+        re.compile(r"(?i)\b(?:recovery|backup)[ -]?code['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9-]{6,32})"),
+        1,
+    ),
+)
+
+_PASSWORD_SCHEMA_RE: Final = re.compile(r'\{\s*(?:\}|"(?:type|description|title|format|anyOf|oneOf|\$ref)"\s*:)')
+_WECHAT_ID_RE: Final = re.compile(
+    r"(?i)(?:(?<![a-z0-9_])wechat(?:[ _-]?id)?|微信(?:号|ID)?)"
+    r"""["']?[ \t]*[:：=][ \t]*["']?([a-z][a-z0-9_-]{5,19})(?![a-z0-9_@-])"""
+)
+_US_SSN_SHAPE_RE: Final = re.compile(r"(?<!\d)\d{3}([-. ])\d{2}\1\d{4}(?!\d)")
+_US_ONLY_ENTITIES: Final[frozenset[str]] = frozenset({"US_DRIVER_LICENSE", "US_SSN"})
+_US_DRIVER_LICENSE_CTX_RE: Final = re.compile(r"(?i)\b(?:u\.?s\.?\s+)?driver(?:'s)?\s+licen[cs]e\b")
+_US_SSN_CTX_RE: Final = re.compile(r"(?i)\b(?:ssn|social(?:\s|-)+security(?:(?:\s|-)+number)?)\b")
+_US_ENTITY_CONTEXT_GAP_RE: Final = re.compile(r"^[\s:：#=()\[\]{},;,.\-—–]*$")
+_DE_DOCUMENT_ENTITIES: Final[frozenset[str]] = frozenset({"DE_TAX_ID"})
+
+_DE_LANGUAGE_HINTS: Final = re.compile(
+    r"\b(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|und|oder|aber|ist|sind|"
+    r"war|waren|für|fur|von|vom|zu|zum|zur|mit|auf|im|aus|bei|nach|vor|über|uber|"
+    r"unter|durch|um|an|als|wie|nicht|kein|keine|sich|dass|wird|werden|wurde|"
+    r"haben|hat|habe|kann|können|konnen|muss|müssen|mussen|soll|sollte|darf|"
+    r"möchte|mochte|bitte|danke|sehr|guten|hallo|herr|herrn|frau|name|straße|"
+    r"strasse|geburtsdatum|steuer|versicherung|arbeit|gehalt|mitarbeiter|anlage|"
+    r"stand|jahr|monat|tag|euro|summe|bezüge|bezuge|abzüge|abzuge|bescheinigung|"
+    r"krankenversicherung|rentenversicherung|lohn|steuerklasse|nummer|telefon|"
+    r"adresse|wohnort)\b",
+    re.IGNORECASE,
+)
+_EN_LANGUAGE_HINTS: Final = re.compile(
+    r"\b(?:the|and|for|with|is|are|was|were|to|of|in|on|at|by|from|as|that|this|"
+    r"it|you|we|they|not|have|has|will|can|would|should|please|hello|thanks|"
+    r"name|phone|email|address|dear|mr|mrs|ms)\b",
+    re.IGNORECASE,
+)
+_DE_DOCUMENT_HINTS: Final = re.compile(
+    r"\b(?:steuerklasse|steuer-?id|steuernummer|steuer-?nummer|geburtsdatum|"
+    r"krankenkasse|krankenversicherung|rentenversicherung|sozialversicherung|"
+    r"versicherungsnummer|arbeitgeber|arbeitnehmer|bruttolohn|nettolohn|"
+    r"gehaltsabrechnung|lohnsteuer|personalnummer|mitarbeiter-?nr|pers\.-?nr|"
+    r"bezüge|bezuge|abzüge|abzuge|solidaritätszuschlag|kirchensteuer|"
+    r"bezeichnung[ \t]+einheit[ \t]+menge)\b",
+    re.IGNORECASE,
+)
+_DE_PERSON_SENTENCE_HINTS: Final = re.compile(rf"\b(?:{DE_ADDRESS_VERBS})[ \t]+Sie\b", re.IGNORECASE)
+
+_JSON_STRING_RE: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JSON_KEY_SUFFIX_RE: Final = re.compile(r"\s*:")
+_EMBEDDED_JSON_FIELD_BOUNDARY_RE: Final = re.compile(r'\\*"\s*,\s*\\*"[^"\\\r\n]{1,80}\\*"\s*:')
+_CATALOG_PATH_RE: Final = re.compile(r"(?i)(?:^|[\s\"'])/(?:Users|home|app)(?:/|\b)")
+_SKILL_PROMPT_CATALOG_RE: Final = re.compile(r"<available_skills>(.*?)</available_skills>", re.DOTALL)
+_SKILL_PROMPT_DESCRIPTION_RE: Final = re.compile(
+    r"<skill>\s*<name>[^<]*</name>\s*<description>([^<]*)</description>\s*<location>[^<]*SKILL\.md</location>"
+)
+_COMPACTED_TRANSCRIPT_RE: Final = re.compile(r"<conversation>(.*?)</conversation>", re.IGNORECASE | re.DOTALL)
+_COMPACTED_RECORD_MARKER_RE: Final = re.compile(
+    r"^\[(?P<label>user|assistant|system|developer|tool|function|internal system input|"
+    r"synthetic input|operator input|unknown-origin input|"
+    r"[^\]\r\n]{1,48}\s+(?:result|tool calls))\](?:\s+sender=\{[^\r\n]*\})?:[ \t]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIXED_COMPACTED_LABELS: Final[frozenset[str]] = frozenset({"system", "developer", "internal system input"})
+_SWIFT_SYNTAX_RE: Final = re.compile(
+    r"(?:['\";{}][ \t]*import[ \t]+(?P<module>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+    r"|=[ \t]*(?P<constructor>[A-Za-z_]\w*\([ \t]*[A-Za-z_]\w*[ \t]*)(?=:))"
+)
+_RESUME_MONTH: Final = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_ORG_RESUME_DATE_RE: Final = re.compile(
+    rf"\b(?:19|20)\d{{2}}(?=[ \t]*[-–—])|\b{_RESUME_MONTH}\.?[ \t]+(?:19|20)\d{{2}}\b",
+    re.IGNORECASE,
+)
+_TRAILING_RESUME_MONTH_RE: Final = re.compile(rf"[ \t]+{_RESUME_MONTH}\.?$", re.IGNORECASE)
+_RESUME_LINE_BREAK: Final = r"(?:\r?\n|\\+n)"
+_RESUME_DEGREE_LINE_RE: Final = re.compile(
+    rf"{_RESUME_LINE_BREAK}[ \t]*(?:(?:[BM]\.[A-Z]\.|[BM]Sc\.?|Ph\.D\.)(?=[ \t]|$)|(?:Bachelor|Master|Doctorate)\b)",
+    re.IGNORECASE,
+)
+_RESUME_NAME_HEADER_RE: Final = re.compile(
+    rf"(?:\bR[eé]sum[eé]\b(?:[^\r\n\\]{{0,40}})?|(?i:page)[ \t]+1)"
+    rf"[ \t]*{_RESUME_LINE_BREAK}(?:[ \t]*{_RESUME_LINE_BREAK})?"
+    rf"[ \t]*(?P<name>(?-i:[A-Z]{{2,12}}(?:[ \t]+[A-Z]{{2,12}}){{1,2}}))"
+    rf"[ \t]*(?={_RESUME_LINE_BREAK})",
+    re.IGNORECASE,
+)
+_RESUME_CONTACT_RE: Final = re.compile(
+    r"(?:\b|(?<=\\n))(?:phone|mobile|tel|email|contact)[ \t]*:"
+    r"[ \t]*(?:[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\+?\d[\d ().-]{6,})",
+    re.IGNORECASE,
+)
+_PLATFORM_LIST_END_RE: Final = re.compile(r"^[^.!?。！？]{0,100}\band\s+other\s+platforms\b", re.IGNORECASE)
+_GOOGLE_SERVICE_CONTEXT_RE: Final = re.compile(rf"{HORIZONTAL_WHITESPACE}(?:workspace|slides|account)\b", re.IGNORECASE)
+
+
+def _catalog_patterns(
+    escape_depth: int,
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    slash_count: Final = 1 << escape_depth
+    quote: Final = re.escape("\\" * (slash_count - 1) + '"')
+    slash: Final = re.escape("\\" * slash_count)
+    unicode_escape: Final = "|".join(re.escape("\\" * (1 << lv)) + r"u[0-9a-fA-F]{4}" for lv in range(escape_depth + 1))
+    string_body: Final = rf'(?:[^"\\\x00-\x1f]|{slash}(?:{quote}|{slash}|[/bfnrt])|{unicode_escape})*'
+    string: Final = rf"{quote}{string_body}{quote}"
+    spaces: Final = (r"\s", *(re.escape("\\" * (1 << lv)) + r"[rnt]" for lv in range(escape_depth)))
+    ws: Final = rf"(?:{'|'.join(spaces)})*"
+    sep: Final = rf"{ws},{ws}"
+    colon: Final = rf"{ws}:{ws}"
+    name: Final = rf"{quote}name{quote}{colon}{string}{sep}"
+    label: Final = rf"{quote}label{quote}{colon}{string}{sep}"
+    input_field: Final = (
+        rf"{quote}input{quote}{colon}(?P<input>{string})"
+        rf"(?:{sep}{quote}parameters{quote}{colon}(?P<parameters>\{{))?"
+    )
+    skill_loc: Final = rf"{quote}location{quote}{colon}{quote}{string_body}SKILL\.md{quote}"
+    catalog: Final = re.compile(
+        rf"{name}(?P<tool>{label})?{quote}description{quote}{colon}"
+        rf"(?P<description>{string}){sep}(?(tool){input_field}|{skill_loc})"
+    )
+    skill_text: Final = re.compile(
+        rf"{quote}text{quote}{colon}(?P<content>{quote}(?P<body>Skill location: {string_body}){quote})"
+    )
+    swift_cmd: Final = re.compile(
+        rf"{quote}command{quote}{colon}{quote}(?P<body>swift[ \t]+-e[ \t]+(?:'|{slash}{quote}){string_body}){quote}"
+    )
+    return catalog, re.compile(rf"{string}|[{{}}\[\]]"), skill_text, swift_cmd
+
+
+_CATALOG_PATTERNS: Final = tuple(_catalog_patterns(depth) for depth in range(3))
+
+
+def looks_german_document(text: str) -> bool:
+    if not text:
+        return False
+    if re.search(r"[äöüßÄÖÜ]", text) or _DE_DOCUMENT_HINTS.search(text):
+        return True
+    if _DE_PERSON_SENTENCE_HINTS.search(text) or re.search(r"\b(?:Herrn|Herr|Frau)[ \t]+[A-ZÄÖÜ]", text):
+        return True
+    de_hits: Final = len(_DE_LANGUAGE_HINTS.findall(text))
+    return de_hits >= 3 and de_hits > len(_EN_LANGUAGE_HINTS.findall(text))
+
+
+def detect_language(text: str) -> str:
+    if not text:
+        return "en"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    if re.search(r"[äöüßÄÖÜ]", text):
+        return "de"
+    de_hits: Final = len(_DE_LANGUAGE_HINTS.findall(text))
+    if de_hits >= 3 and de_hits > len(_EN_LANGUAGE_HINTS.findall(text)):
+        return "de"
+    return "en"
+
+
+def language_profile(tag: str) -> LanguageProfile:
+    normalized: Final = (tag or "").strip().lower().replace("_", "-")
+    key: Final = LANGUAGE_ALIASES.get(normalized, normalized)
+    return LANGUAGE_PROFILES.get(key, LANGUAGE_PROFILES["en"])
+
+
+def analyzer_language(tag: str) -> str:
+    return language_profile(tag).analyzer
+
+
+def _iter_rapidocr_langs() -> Iterator[str]:
+    for profile in LANGUAGE_PROFILES.values():
+        if profile.rapidocr:
+            yield from profile.ocr
+
+
+def rapidocr_languages() -> frozenset[str]:
+    return frozenset(_iter_rapidocr_langs())
+
+
+def _iter_compacted_ranges(text: str) -> Iterator[tuple[int, int]]:
+    for conversation in _COMPACTED_TRANSCRIPT_RE.finditer(text):
+        start, end = conversation.span(1)
+        markers = tuple(_COMPACTED_RECORD_MARKER_RE.finditer(text, start, end))
+        for index, marker in enumerate(markers):
+            block_end = markers[index + 1].start() if index + 1 < len(markers) else end
+            if marker.group("label").lower() in _FIXED_COMPACTED_LABELS:
+                yield marker.start(), block_end
+
+
+def _append_catalog_entry_ranges(
+    text: str,
+    catalog: re.Pattern[str],
+    tokens: re.Pattern[str],
+    ranges: list[tuple[int, int]],  # mutable-ok: appends matched catalog entry ranges
+) -> None:
+    for match in catalog.finditer(text):
+        ranges.append(match.span("description"))
+        if match.group("input") is not None:
+            ranges.append(match.span("input"))
+        if match.group("parameters") is not None:
+            param_start = match.start("parameters")
+            depth = 0
+            for tok in tokens.finditer(text, param_start):
+                val = tok.group()
+                if val in {"{", "["}:
+                    depth += 1
+                elif val in {"}", "]"}:
+                    depth -= 1
+                    if depth == 0:
+                        ranges.append((param_start, tok.end()))
+                        break
+
+
+def catalog_metadata_ranges(text: str) -> tuple[tuple[int, int], ...]:
+    ranges: Final[list[tuple[int, int]]] = list(_iter_compacted_ranges(text))  # mutable-ok: local accumulator
+    has_catalog: Final = '"description' in text and ('"location' in text or '"input' in text)
+    has_skill: Final = "Skill location: " in text and '"text' in text
+    has_swift: Final = "swift" in text and "-e" in text and '"command' in text
+    if has_catalog or has_skill or has_swift:
+        for catalog, tokens, skill_text, swift_cmd in _CATALOG_PATTERNS:
+            if has_swift:
+                for cmd in swift_cmd.finditer(text):
+                    for syntax in _SWIFT_SYNTAX_RE.finditer(text, *cmd.span("body")):
+                        if syntax.lastgroup:
+                            ranges.append(syntax.span(syntax.lastgroup))
+            if has_skill:
+                for match in skill_text.finditer(text):
+                    if SKILL_INSTRUCTION_HEADER_RE.match(text, match.start("body"), match.end("body")):
+                        ranges.append(match.span("content"))
+            if has_catalog:
+                _append_catalog_entry_ranges(text, catalog, tokens, ranges)
+    for cat in _SKILL_PROMPT_CATALOG_RE.finditer(text):
+        for match in _SKILL_PROMPT_DESCRIPTION_RE.finditer(text, cat.start(1), cat.end(1)):
+            ranges.append(match.span(1))
+    return tuple(ranges)
+
+
+def json_value_ranges(text: str) -> tuple[tuple[int, int], ...] | None:
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return tuple(
+        (match.start() + 1, match.end() - 1)
+        for match in _JSON_STRING_RE.finditer(text)
+        if not _JSON_KEY_SUFFIX_RE.match(text, match.end())
+    )
+
+
+def freeform_span_in_field(
+    text: str,
+    start: int,
+    end: int,
+    ranges: Sequence[tuple[int, int]] | None,
+) -> bool:
+    value: Final = text[start:end]
+    if "|" in value or _EMBEDDED_JSON_FIELD_BOUNDARY_RE.search(value) or _CATALOG_PATH_RE.search(value):
+        return False
+    if ranges is None:
+        return True
+    index: Final = bisect_right(list(ranges), (start, len(text))) - 1
+    return index >= 0 and end <= ranges[index][1]
+
+
+def overlaps_ranges(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
+    return any(start < right and end > left for left, right in ranges)
+
+
+def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
+    label: Final = value.strip(" \t:：")
+    if label in NER_NON_ENTITY_LABELS:
+        return True
+    if label == "google" and _GOOGLE_SERVICE_CONTEXT_RE.match(text, end, end + 40):
+        return True
+    if label == "nexus" and text[start - 1 : start] == "[" and text[end : end + 12].lower() == " open tasks]":
+        return True
+    if label not in {"dayu", "qimao", "xiaohongshu"} or text[end : end + 1] != ",":
+        return False
+    return _PLATFORM_LIST_END_RE.match(text[end : end + 130]) is not None
+
+
+def _iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
+    for entity_type, pattern, group in EXECUTION_SECRET_PATTERNS:
+        for match in pattern.finditer(text):
+            raw_start, raw_end = match.span(group)
+            if entity_type == "PASSWORD" and text[raw_start] == "{" and _PASSWORD_SCHEMA_RE.match(text, raw_start):
+                continue
+            trimmed_start = raw_start + 1 if entity_type == "PASSWORD" and text[raw_start] in {"'", '"'} else raw_start
+            trimmed_end = raw_end - 1 if entity_type == "PASSWORD" and text[raw_start] in {"'", '"'} else raw_end
+            if trimmed_start >= trimmed_end or re.fullmatch(r"\[REDACTED:[A-Z_]+\]", text[trimmed_start:trimmed_end]):
+                continue
+            yield DetectedEntity(trimmed_start, trimmed_end, entity_type, 1.0)
+
+
+def find_execution_secrets(text: str) -> tuple[DetectedEntity, ...]:
+    ordered: Final = sorted(_iter_execution_secret_candidates(text), key=lambda v: (v.start, -(v.end - v.start)))
+    selected: Final[list[DetectedEntity]] = []  # mutable-ok: merges overlapping secret spans
+    for item in ordered:
+        if selected and item.start < selected[-1].end:
+            prev = selected[-1]
+            selected[-1] = DetectedEntity(prev.start, max(prev.end, item.end), prev.entity_type, prev.score)
+        else:
+            selected.append(item)
+    return tuple(selected)
+
+
+def redact_execution_secrets_text(text: str) -> tuple[str, int]:
+    spans: Final = find_execution_secrets(text)
+    result = text  # rebind-ok: applies secret replacements back-to-front
+    for item in reversed(spans):
+        result = result[: item.start] + f"[REDACTED:{item.entity_type}]" + result[item.end :]
+    return result, len(spans)
+
+
+def has_explicit_us_entity_context(text: str, start: int, entity_type: str, end: int | None = None) -> bool:
+    pattern: Final = (
+        _US_DRIVER_LICENSE_CTX_RE
+        if entity_type == "US_DRIVER_LICENSE"
+        else (_US_SSN_CTX_RE if entity_type == "US_SSN" else None)
+    )
+    if pattern is None:
+        return False
+    actual_end: Final = start if end is None else end
+    before: Final = text[max(0, start - 64) : start]
+    for match in pattern.finditer(before):
+        if _US_ENTITY_CONTEXT_GAP_RE.fullmatch(before[match.end() :]):
+            return True
+    after: Final = text[actual_end : min(len(text), actual_end + 64)]
+    for match in pattern.finditer(after):
+        if _US_ENTITY_CONTEXT_GAP_RE.fullmatch(after[: match.start()]):
+            return True
+    return False
+
+
+def find_labeled_us_ssn(text: str, entities: Sequence[str]) -> tuple[DetectedEntity, ...]:
+    if "US_SSN" not in entities:
+        return ()
+    return tuple(
+        DetectedEntity(match.start(), match.end(), "US_SSN", 0.85)
+        for match in _US_SSN_SHAPE_RE.finditer(text)
+        if has_explicit_us_entity_context(text, match.start(), "US_SSN", match.end())
+    )
+
+
+def _is_inside_us_ssn_shape(text: str, start: int, end: int) -> bool:
+    for match in _US_SSN_SHAPE_RE.finditer(text, max(0, start - 12), min(len(text), end + 12)):
+        if match.start() <= start and end <= match.end():
+            return True
+    return False
+
+
+def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> tuple[SpanTuple, ...]:
+    seen: Final[set[tuple[int, int, str]]] = set()  # mutable-ok: deduplicates span coordinates
+    spans: Final[list[SpanTuple]] = []  # mutable-ok: local accumulator converted immediately to tuple
+    ranges: Final = json_value_ranges(text)
+    metadata_ranges: Final = catalog_metadata_ranges(text)
+    for res in results:
+        if res.entity_type in IGNORED_ENTITY_TYPES:
+            continue
+        start = res.start
+        end = res.end
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if start >= end:
+            continue
+        if res.entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(start, end, metadata_ranges):
+            continue
+        if res.entity_type in FREEFORM_PII_TYPES and not freeform_span_in_field(text, start, end, ranges):
+            continue
+        key = (start, end, res.entity_type)
+        if key not in seen:
+            seen.add(key)
+            spans.append((start, end, res.entity_type, float(res.score)))
+    return tuple(spans)
+
+
+def resolve_overlaps(spans: Sequence[SpanTuple]) -> tuple[SpanTuple, ...]:
+    ordered: Final = sorted(spans, key=lambda s: (-(s[1] - s[0]), -s[3], s[0]))
+    chosen: Final[list[SpanTuple]] = []  # mutable-ok: greedy non-overlapping span selector
+    for span in ordered:
+        if all(span[1] <= existing[0] or span[0] >= existing[1] for existing in chosen):
+            chosen.append(span)
+    return tuple(sorted(chosen, key=lambda s: s[0]))
+
+
+def _dedupe_entities(results: Sequence[DetectedEntity]) -> tuple[DetectedEntity, ...]:
+    seen: Final[set[tuple[int, int, str]]] = set()  # mutable-ok: deduplicates exact spans across dual-lang passes
+    unique: Final[list[DetectedEntity]] = []  # mutable-ok: local accumulator
+    for res in results:
+        key = (res.start, res.end, res.entity_type)
+        if key not in seen:
+            seen.add(key)
+            unique.append(res)
+    return tuple(unique)
+
+
+def _find_installed_spacy_model(candidates: Sequence[str]) -> str | None:
+    for model_name in candidates:
+        if importlib.util.find_spec(model_name) is not None:
+            return model_name
+    return None
+
+
+def _default_nlp_configuration() -> dict[str, object]:  # mutable-ok: presidio NlpEngineProvider requires dict config
+    en_model: Final = _find_installed_spacy_model(("en_core_web_lg", "en_core_web_md", "en_core_web_sm"))
+    zh_model: Final = _find_installed_spacy_model(("zh_core_web_lg", "zh_core_web_md", "zh_core_web_sm"))
+    models: Final[list[dict[str, str]]] = []  # mutable-ok: presidio config schema
+    if en_model:
+        models.append({"lang_code": "en", "model_name": en_model})
+    if zh_model:
+        models.append({"lang_code": "zh", "model_name": zh_model})
+    if not models:
+        raise RuntimeError(
+            "No SpaCy language model found for LocalPresidio. Install en_core_web_sm / zh_core_web_sm "
+            "or provide analyzer_config_path."
+        )
+    return {"nlp_engine_name": "spacy", "models": models}
+
+
+class _PresidioNerConfig(Protocol):
+    labels_to_ignore: list[str]  # mutable-ok: presidio NerModelConfiguration attribute
+
+
+class _PresidioNlpWithMap(Protocol):
+    @property
+    def nlp(self) -> Mapping[str, object]: ...
+
+
+class _PresidioNlpEngine(Protocol):
+    @property
+    def ner_model_configuration(self) -> _PresidioNerConfig: ...
+
+
+class _PresidioNlpProvider(Protocol):
+    def create_engine(self) -> _PresidioNlpEngine: ...
+
+
+class _PresidioNlpModule(Protocol):
+    def NlpEngineProvider(
+        self,
+        *,
+        conf_file: str | None = None,
+        nlp_configuration: Mapping[str, object] | None = None,
+    ) -> _PresidioNlpProvider: ...
+
+
+class _PresidioRegistry(Protocol):
+    recognizers: list[object]  # mutable-ok: presidio RecognizerRegistry attribute
+
+    def add_recognizer(self, recognizer: object) -> None: ...
+
+
+class _PresidioAnalyzerInstance(AnalyzerProtocol, Protocol):
+    @property
+    def registry(self) -> _PresidioRegistry: ...
+
+
+class _PresidioModule(Protocol):
+    def AnalyzerEngine(
+        self,
+        *,
+        nlp_engine: _PresidioNlpEngine,
+        supported_languages: Sequence[str],
+    ) -> _PresidioAnalyzerInstance: ...
+
+    def PatternRecognizer(
+        self,
+        *,
+        supported_entity: str,
+        patterns: Sequence[object],
+        supported_language: str,
+        context: Sequence[str] | None = None,
+    ) -> object: ...
+
+    def Pattern(self, *, name: str, regex: str, score: float) -> object: ...
+
+
+def create_configured_analyzer(config_path: str = "") -> AnalyzerProtocol:
+    t_start: Final = time.perf_counter()
+    presidio_mod: Final = require_attributes(
+        importlib.import_module("presidio_analyzer"),
+        _PresidioModule,
+        "AnalyzerEngine",
+        "PatternRecognizer",
+        "Pattern",
+    )
+    nlp_mod: Final = require_attributes(
+        importlib.import_module("presidio_analyzer.nlp_engine"),
+        _PresidioNlpModule,
+        "NlpEngineProvider",
+    )
+
+    resolved_path: Final = config_path if config_path and os.path.exists(config_path) else ""
+    provider: Final = (
+        nlp_mod.NlpEngineProvider(conf_file=resolved_path)
+        if resolved_path
+        else nlp_mod.NlpEngineProvider(nlp_configuration=_default_nlp_configuration())
+    )
+    nlp_engine: Final = provider.create_engine()
+    ner_cfg: Final = nlp_engine.ner_model_configuration
+    ner_cfg.labels_to_ignore = [label for label in ner_cfg.labels_to_ignore if label not in {"ORG", "ORGANIZATION"}]
+    supported_langs: Final = (
+        list(nlp_engine.nlp.keys()) if has_attributes(nlp_engine, _PresidioNlpWithMap, "nlp") else ["en", "zh"]
+    )
+    analyzer_inst: Final = presidio_mod.AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=supported_langs)
+
+    removed_names: Final = frozenset({"PhoneRecognizer", "EmailRecognizer", "UrlRecognizer"})
+    analyzer_inst.registry.recognizers = [
+        rec for rec in analyzer_inst.registry.recognizers if type(rec).__name__ not in removed_names
+    ]
+
+    def to_presidio_patterns(specs: Sequence[PatternSpec]) -> list[object]:  # mutable-ok: presidio API expects list
+        return [presidio_mod.Pattern(name=spec.name, regex=spec.regex, score=spec.score) for spec in specs]
+
+    for lang in supported_langs:
+        analyzer_inst.registry.add_recognizer(
+            presidio_mod.PatternRecognizer(
+                supported_entity="PHONE_NUMBER",
+                patterns=to_presidio_patterns((PHONE_PATTERN,)),
+                supported_language=lang,
+                context=list(PHONE_CONTEXT),
+            )
+        )
+        analyzer_inst.registry.add_recognizer(
+            presidio_mod.PatternRecognizer(
+                supported_entity="CN_ID_CARD",
+                patterns=to_presidio_patterns((CN_ID_PATTERN,)),
+                supported_language=lang,
+            )
+        )
+        analyzer_inst.registry.add_recognizer(
+            presidio_mod.PatternRecognizer(
+                supported_entity="EMAIL_ADDRESS",
+                patterns=to_presidio_patterns((EMAIL_PATTERN,)),
+                supported_language=lang,
+            )
+        )
+        for entity_type, spec in (
+            ("DE_TAX_ID", DE_TAX_ID_PATTERN),
+            ("DE_SV_NUMBER", DE_SV_NUMBER_PATTERN),
+            ("DE_BIRTHDATE", DE_BIRTHDATE_PATTERN),
+            ("IBAN_CODE", DE_IBAN_PATTERN),
+        ):
+            analyzer_inst.registry.add_recognizer(
+                presidio_mod.PatternRecognizer(
+                    supported_entity=entity_type,
+                    patterns=to_presidio_patterns((spec,)),
+                    supported_language=lang,
+                )
+            )
+        analyzer_inst.registry.add_recognizer(
+            presidio_mod.PatternRecognizer(
+                supported_entity="PERSON",
+                patterns=to_presidio_patterns(DE_PERSON_PATTERNS),
+                supported_language=lang,
+            )
+        )
+
+    if "zh" in supported_langs:
+        analyzer_inst.registry.add_recognizer(
+            presidio_mod.PatternRecognizer(
+                supported_entity="PERSON",
+                patterns=to_presidio_patterns(CHINESE_NAME_PATTERNS),
+                supported_language="zh",
+            )
+        )
+
+    elapsed_ms: Final = (time.perf_counter() - t_start) * 1000
+    verbose_proxy_logger.info("[LocalPresidio Init] Engine loaded in %.2f ms", elapsed_ms)
+    return analyzer_inst
+
+
+class RegexFallbackAnalyzer:
+    """Pure-Python pattern analyzer used when presidio_analyzer/SpaCy is absent or for deterministic unit tests."""
+
+    def __init__(self) -> None:
+        self._specs: Final[tuple[tuple[str, PatternSpec, int], ...]] = (
+            ("PHONE_NUMBER", PHONE_PATTERN, 0),
+            ("EMAIL_ADDRESS", EMAIL_PATTERN, 0),
+            ("CN_ID_CARD", CN_ID_PATTERN, 0),
+            ("DE_TAX_ID", DE_TAX_ID_PATTERN, 0),
+            ("DE_SV_NUMBER", DE_SV_NUMBER_PATTERN, 0),
+            ("DE_BIRTHDATE", DE_BIRTHDATE_PATTERN, 0),
+            ("IBAN_CODE", DE_IBAN_PATTERN, re.IGNORECASE),
+            *(("PERSON", spec, 0) for spec in CHINESE_NAME_PATTERNS),
+            *(("PERSON", spec, 0) for spec in DE_PERSON_PATTERNS),
+        )
+
+    def analyze(
+        self,
+        *,
+        text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+    ) -> Sequence[RecognizerResultProtocol]:
+        allowed: Final = frozenset(entities)
+        found: Final[list[DetectedEntity]] = []  # mutable-ok: local accumulator
+        for entity_type, spec, flags in self._specs:
+            if entity_type not in allowed or spec.score < score_threshold:
+                continue
+            for match in re.finditer(spec.regex, text, flags):
+                if match.end() > match.start():
+                    found.append(DetectedEntity(match.start(), match.end(), entity_type, spec.score))
+        _ = language
+        return tuple(found)
+
+
+class _RemoteAnalyzeRow(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    start: int
+    end: int
+    entity_type: str
+    score: float
+
+
+_REMOTE_ANALYZE_ADAPTER: Final = TypeAdapter(tuple[_RemoteAnalyzeRow, ...])
+
+
+class RemotePresidioOnnxAnalyzer:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        timeout_seconds: float = 5.0,
+        fallback: AnalyzerProtocol | None = None,
+        http_client: HTTPHandler | None = None,
+    ) -> None:
+        self._endpoint: Final = f"{base_url.rstrip('/')}/analyze"
+        self._api_key: Final = api_key
+        self._timeout: Final = timeout_seconds
+        _ = fallback
+        self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
+
+    def analyze(
+        self,
+        *,
+        text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+    ) -> Sequence[RecognizerResultProtocol]:
+        headers: Final = (
+            {"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"}
+            if self._api_key
+            else {"Accept": "application/json"}
+        )
+        payload: Final = {
+            "text": text,
+            "language": language,
+            "score_threshold": score_threshold,
+            "entities": entities,
+        }
+        try:
+            resp: Final = self._client.client.post(
+                self._endpoint,
+                json=payload,
+                headers=headers,
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            rows: Final = _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
+        except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+            raise DetectorExecutionError(str(exc), code="detector_timeout", detector="remote_presidio_onnx") from exc
+        except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
+            raise DetectorExecutionError(
+                str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
+            ) from exc
+
+        return tuple(
+            DetectedEntity(
+                start=row.start,
+                end=row.end,
+                entity_type=row.entity_type,
+                score=row.score,
+                context_validated=(row.score >= 0.7),
+            )
+            for row in rows
+            if 0 <= row.start < row.end
+        )
+
+
+class PiiDetector:
+    def __init__(
+        self,
+        config: LocalPresidioConfig,
+        *,
+        analyzer: AnalyzerProtocol | None = None,
+        gender_detector: GenderDetectorProtocol | None = None,
+    ) -> None:
+        self._config: Final = config
+        self._injected_analyzer: Final = analyzer
+        self._lazy_analyzer: AnalyzerProtocol | None = None
+        self._analyzer_lock: Final = threading.Lock()
+        self._gender_detector: Final = gender_detector
+        self._public_persons: Final = load_public_persons(config.public_persons_path)
+        self._cache: Final[OrderedDict[str, tuple[str, tuple[SpanTuple, ...]]]] = (  # mutable-ok: bounded LRU cache
+            OrderedDict()
+        )
+        self._cache_lock: Final = threading.Lock()
+
+    def _create_default_analyzer(self) -> AnalyzerProtocol:
+        if self._config.remote_analyzer_url:
+            return RemotePresidioOnnxAnalyzer(
+                base_url=self._config.remote_analyzer_url,
+                api_key=self._config.remote_analyzer_api_key,
+                timeout_seconds=self._config.remote_analyzer_timeout_seconds,
+            )
+        if self._config.analyzer_config_path and not os.path.exists(self._config.analyzer_config_path):
+            raise DetectorExecutionError(
+                f"Configured analyzer_config_path does not exist: {self._config.analyzer_config_path}",
+                code="detector_unavailable",
+                detector="local_presidio",
+            )
+        try:
+            return create_configured_analyzer(self._config.analyzer_config_path)
+        except (ImportError, AttributeError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            if self._config.analyzer_config_path:
+                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="local_presidio") from exc
+            verbose_proxy_logger.warning(
+                "[LocalPresidio] Presidio/SpaCy engine unavailable (%s); falling back to regex analyzer", exc
+            )
+            return RegexFallbackAnalyzer()
+
+    def _get_analyzer(self) -> AnalyzerProtocol:
+        if self._injected_analyzer is not None:
+            return self._injected_analyzer
+        if self._lazy_analyzer is not None:
+            return self._lazy_analyzer
+        with self._analyzer_lock:
+            if self._lazy_analyzer is not None:
+                return self._lazy_analyzer
+            resolved: Final = self._create_default_analyzer()
+            self._lazy_analyzer = resolved
+            return resolved
+
+    def _resolve_unvalidated_person_bounds(
+        self,
+        res: DetectedEntity,
+        text: str,
+        *,
+        german_person: bool,
+        excluded_words: AbstractSet[str],
+    ) -> tuple[int, int] | None:
+        if res.lexicon_validated:
+            return res.start, res.end
+        if res.context_validated:
+            return extend_cjk_name_left(text, res.start, res.end)
+        cleaned: Final = clean_latin_person_span(text, res.start, res.end, excluded_words, self._gender_detector)
+        if cleaned is not None:
+            return extend_cjk_name_left(text, cleaned[0], cleaned[1])
+        if has_german_person_label(text, res.start) or (
+            german_person and is_german_name_span(text, res.start, res.end)
+        ):
+            return res.start, res.end
+        return None
+
+    def _filter_person(
+        self,
+        res: DetectedEntity,
+        text: str,
+        *,
+        german_document: bool,
+        german_person: bool,
+        excluded_words: AbstractSet[str],
+    ) -> DetectedEntity | None:
+        if res.start >= res.end or (german_document and not self._config.detect_de_person):
+            return None
+        initial_bounds: Final = self._resolve_unvalidated_person_bounds(
+            res, text, german_person=german_person, excluded_words=excluded_words
+        )
+        if initial_bounds is None:
+            return None
+        ext_start, ext_end = extend_latin_name_right(text, initial_bounds[0], initial_bounds[1], excluded_words)
+        has_cjk: Final = bool(CJK_CHAR_RE.search(text[ext_start:ext_end]))
+        final_bounds: Final = (
+            german_person_span(text, ext_start, ext_end, excluded_words, self._gender_detector)
+            if german_person and not has_cjk and not res.context_validated
+            else (ext_start, ext_end)
+        )
+        if final_bounds is None:
+            return None
+        p_start, p_end = final_bounds
+        cjk_span: Final = text[p_start:p_end].strip()
+        if re.search(r"[\u4e00-\u9fff]", cjk_span) and not (
+            (res.context_validated and is_plausible_chinese_name(cjk_span))
+            or has_chinese_person_evidence(text, p_start, p_end)
+        ):
+            return None
+        if looks_like_place(text, p_start, p_end):
+            return None
+        zh_excluded: Final = BASE_ZH_PERSON_EXCLUDED_WORDS | self._config.extra_zh_person_excluded_words
+        if text[p_start:p_end].strip() in zh_excluded:
+            return None
+        return DetectedEntity(
+            p_start,
+            p_end,
+            res.entity_type,
+            res.score,
+            lexicon_validated=res.lexicon_validated,
+            context_validated=res.context_validated,
+        )
+
+    def _filter_organization(
+        self,
+        res: DetectedEntity,
+        text: str,
+        *,
+        german_document: bool,
+    ) -> DetectedEntity | None:
+        degree: Final = _RESUME_DEGREE_LINE_RE.search(text, res.start, res.end + 12)
+        institution: Final = text[res.start : degree.start()].rstrip() if degree and degree.start() < res.end else ""
+        deg_end: Final = (
+            res.start + len(institution)
+            if degree and degree.start() < res.end and ORG_EDUCATION_RE.search(institution)
+            else res.end
+        )
+        raw: Final = text[res.start : deg_end]
+        date_match: Final = _ORG_RESUME_DATE_RE.search(text[res.start : deg_end + 12])
+        if date_match and date_match.start() < len(raw):
+            name: Final = raw[: date_match.start()].rstrip(" \t,-–—")
+            if not (ORG_EDUCATION_RE.search(name) or ORG_LEGAL_SUFFIX_RE.search(name)):
+                return None
+        else:
+            without_month: Final = _TRAILING_RESUME_MONTH_RE.sub(
+                "", HORIZONTAL_WHITESPACE_RE.sub(" ", raw.strip().lower())
+            )
+            if without_month in NER_NON_ENTITY_LABELS:
+                return None
+        final_end: Final = (
+            res.start + len(raw[: date_match.start()].rstrip(" \t,-–—"))
+            if date_match and date_match.start() < len(raw)
+            else deg_end
+        )
+        matched_text: Final = text[res.start : final_end].strip().lower()
+        if re.fullmatch(r"[\u4e00-\u9fff]{2,12}(?:省|市|区|县|镇|乡|街道)", matched_text):
+            return None
+        if " " not in matched_text and re.match(
+            r"[ \t]+is[ \t]+an?[ \t]+(?:amino acid|chemical element)\b",
+            text[final_end:],
+            re.IGNORECASE,
+        ):
+            return None
+        admin_match: Final = re.fullmatch(r"(?:the )?(.+) administration", matched_text)
+        if admin_match and normalize_name(admin_match[1]) in self._public_persons:
+            return None
+        if german_document and not ORG_DESIGNATOR_RE.search(matched_text):
+            return None
+        return DetectedEntity(res.start, final_end, res.entity_type, res.score)
+
+    def _narrow_address_or_birthdate(
+        self,
+        res: DetectedEntity,
+        text: str,
+        *,
+        german_document: bool,
+    ) -> DetectedEntity | None:
+        if res.entity_type == "STREET_ADDRESS":
+            addr_start, addr_end = trim_address_span(
+                text, res.start, res.end, self._config.extra_zh_address_excluded_words
+            )
+            if addr_start >= addr_end:
+                return None
+            if german_document:
+                addr_text: Final = text[addr_start:addr_end].strip()
+                if not re.search(r"[A-Za-zÄÖÜäöüß]{3,}", addr_text):
+                    return None
+                if re.fullmatch(
+                    r"(?i:(?:str|str\.|strasse|straße|weg|platz|allee|gasse|damm|ring)\.?[ \t]*\d{1,4}[a-z]?)",
+                    addr_text,
+                ):
+                    return None
+            return DetectedEntity(addr_start, addr_end, "STREET_ADDRESS", res.score)
+        if res.entity_type == "DE_BIRTHDATE":
+            date_match: Final = re.search(r"\d{2}\.\d{2}\.\d{4}", text[res.start : res.end])
+            if date_match:
+                b_start: Final = res.start + date_match.start()
+                return DetectedEntity(b_start, b_start + len(date_match.group()), "DE_BIRTHDATE", res.score)
+        return res
+
+    def _filter_entity(
+        self,
+        res: DetectedEntity,
+        text: str,
+        *,
+        german_document: bool,
+        german_person: bool,
+        excluded_words: AbstractSet[str],
+    ) -> DetectedEntity | None:
+        cfg: Final = self._config
+        if res.entity_type == "CN_ID_CARD" and not cfg.detect_cn_id:
+            return None
+        if res.entity_type in {"DE_TAX_ID", "DE_SV_NUMBER", "DE_BIRTHDATE"} and not cfg.detect_de_id:
+            return None
+        if (
+            res.entity_type == "IBAN_CODE"
+            and not cfg.detect_de_id
+            and re.sub(r"\s+", "", text[res.start : res.end]).upper().startswith("DE")
+        ):
+            return None
+
+        after_person: Final = (
+            self._filter_person(
+                res,
+                text,
+                german_document=german_document,
+                german_person=german_person,
+                excluded_words=excluded_words,
+            )
+            if res.entity_type == "PERSON"
+            else res
+        )
+        if after_person is None:
+            return None
+
+        narrowed: Final = self._narrow_address_or_birthdate(after_person, text, german_document=german_document)
+        if narrowed is None:
+            return None
+
+        if narrowed.entity_type == "PHONE_NUMBER":
+            if _is_inside_us_ssn_shape(text, narrowed.start, narrowed.end):
+                return None
+            line_start: Final = text.rfind("\n", 0, narrowed.start) + 1
+            if re.search(r"[A-Z]{2}\d{2}[ \t][A-Z0-9]{4}", text[line_start : narrowed.start]):
+                return None
+
+        if (
+            german_document
+            and narrowed.entity_type in _US_ONLY_ENTITIES
+            and not has_explicit_us_entity_context(text, narrowed.start, narrowed.entity_type, narrowed.end)
+        ):
+            return None
+
+        pre_org_lower: Final = text[narrowed.start : narrowed.end].strip().lower()
+        if narrowed.entity_type in {"PERSON", "ORGANIZATION"}:
+            normalized_label: Final = HORIZONTAL_WHITESPACE_RE.sub(" ", pre_org_lower)
+            if (
+                is_non_entity_label(text, narrowed.start, narrowed.end, normalized_label)
+                or "@" in pre_org_lower
+                or not any(ch.isalpha() for ch in pre_org_lower)
+            ):
+                return None
+
+        final_cand: Final = (
+            self._filter_organization(narrowed, text, german_document=german_document)
+            if narrowed.entity_type == "ORGANIZATION"
+            else narrowed
+        )
+        if final_cand is None:
+            return None
+
+        matched_lower: Final = text[final_cand.start : final_cand.end].strip().lower()
+        if matched_lower in excluded_words or final_cand.entity_type in IGNORED_ENTITY_TYPES:
+            return None
+        if (
+            final_cand.entity_type == "PERSON"
+            and matched_lower
+            and normalize_name(matched_lower) in self._public_persons
+        ):
+            return None
+        return final_cand
+
+    def detect_pii_spans(self, text: str) -> tuple[str, tuple[SpanTuple, ...], bool]:
+        cfg: Final = self._config
+        cache_key: Final = hashlib.sha1(
+            (cfg.fingerprint() + "\x00" + text).encode("utf-8", "surrogatepass")
+        ).hexdigest()
+        with self._cache_lock:
+            cached: Final = self._cache.get(cache_key)
+            if cached is not None:
+                self._cache.move_to_end(cache_key)
+                return cached[0], cached[1], True
+
+        detected_lang: Final = detect_language(text)
+        german_doc: Final = looks_german_document(text)
+        lang: Final = "de" if german_doc and detected_lang == "en" else detected_lang
+        german_person: Final = german_doc and cfg.detect_de_person
+        primary_lang: Final = analyzer_language(lang)
+        run_en_second: Final = (
+            cfg.mixed_script_analysis and primary_lang == "zh" and bool(LATIN_NAMEISH_RE.search(text))
+        )
+        engine: Final = self._get_analyzer()
+        analyzer_langs: Final = (
+            ("auto",)
+            if isinstance(engine, RemotePresidioOnnxAnalyzer)
+            else ((primary_lang, "en") if run_en_second else (primary_lang,))
+        )
+        collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
+        entities_arg: Final = list(cfg.entities)
+        for index, a_lang in enumerate(analyzer_langs):
+            try:
+                part = engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
+            except DetectorExecutionError:
+                raise
+            except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_timeout", detector="presidio") from exc
+            except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="presidio") from exc
+            if index:
+                collected.extend(r for r in part if not CJK_CHAR_RE.search(text[r.start : r.end]))
+            else:
+                collected.extend(part)
+
+        excluded_words: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
+        deduped: Final = _dedupe_entities(fix_misclassified_entities(collected, text, self._gender_detector))
+        contextual: Final = find_contextual_single_latin_names(
+            text,
+            allow_zh=cfg.mixed_script_analysis and primary_lang == "zh",
+            allow_de=german_person,
+            excluded_words=excluded_words,
+            detector=self._gender_detector,
+        )
+        with_de_names: Final = (
+            (*deduped, *contextual, *find_de_names(text, enabled=cfg.detect_de_person))
+            if german_person
+            else (
+                tuple(r for r in (*deduped, *contextual) if r.entity_type not in _DE_DOCUMENT_ENTITIES)
+                if not german_doc
+                else (*deduped, *contextual)
+            )
+        )
+
+        adjusted_persons: Final = (
+            tuple(
+                DetectedEntity(
+                    *german_person_bounds(text, r.start, r.end),
+                    r.entity_type,
+                    r.score,
+                    lexicon_validated=r.lexicon_validated,
+                    context_validated=r.context_validated,
+                )
+                if r.entity_type == "PERSON"
+                else r
+                for r in with_de_names
+            )
+            if german_doc
+            else with_de_names
+        )
+        person_ranges: Final = tuple(
+            (r.start, r.end) for r in adjusted_persons if r.entity_type == "PERSON" and r.start < r.end
+        )
+        wechat_hits: Final = tuple(
+            DetectedEntity(m.start(1), m.end(1), "WECHAT_ID", 1.0) for m in _WECHAT_ID_RE.finditer(text)
+        )
+        combined: Final = (
+            *adjusted_persons,
+            *find_addresses(text, enabled=cfg.detect_address),
+            *find_labeled_us_ssn(text, cfg.entities),
+            *wechat_hits,
+            *find_execution_secrets(text),
+        )
+
+        trimmed_addresses: Final[list[DetectedEntity]] = []  # mutable-ok: trims address overlap with preceding person
+        for res in combined:
+            if res.entity_type != "STREET_ADDRESS":
+                trimmed_addresses.append(res)
+                continue
+            new_start = res.start
+            for ps, pe in person_ranges:
+                if ps <= new_start < pe:
+                    new_start = pe
+                    break
+            trimmed_addresses.append(DetectedEntity(new_start, res.end, res.entity_type, res.score))
+
+        filtered: Final[list[DetectedEntity]] = []  # mutable-ok: accumulates validated entities
+        for res in trimmed_addresses:
+            kept = self._filter_entity(
+                res,
+                text,
+                german_document=german_doc,
+                german_person=german_person,
+                excluded_words=excluded_words,
+            )
+            if kept is not None:
+                filtered.append(kept)
+
+        ctx_people: Final = {
+            res.start: res.end for res in filtered if res.entity_type == "PERSON" and res.context_validated
+        }
+        after_ctx: Final = (
+            [res for res in filtered if res.entity_type != "ORGANIZATION" or ctx_people.get(res.start, -1) < res.end]
+            if ctx_people
+            else filtered
+        )
+
+        resume_names: Final = (
+            tuple(
+                DetectedEntity(*match.span("name"), "PERSON", 0.95)
+                for match in _RESUME_NAME_HEADER_RE.finditer(text)
+                if match.group("name").split()[0].title() in COMMON_PINYIN_SURNAMES
+                and _RESUME_CONTACT_RE.search(text, match.end("name"), match.end("name") + 160)
+            )
+            if "PERSON" in cfg.entities and (not german_doc or cfg.detect_de_person)
+            else ()
+        )
+        name_ranges: Final = tuple((n.start, n.end) for n in resume_names)
+        final_entities: Final[Sequence[DetectedEntity]] = (
+            (
+                *resume_names,
+                *(
+                    res
+                    for res in after_ctx
+                    if res.entity_type not in {"PERSON", "ORGANIZATION"}
+                    or not overlaps_ranges(res.start, res.end, name_ranges)
+                ),
+            )
+            if resume_names
+            else after_ctx
+        )
+
+        spans: Final = normalize_spans(text, final_entities)
+        with self._cache_lock:
+            self._cache[cache_key] = (lang, spans)
+            while len(self._cache) > max(cfg.analysis_cache_size, 1):
+                self._cache.popitem(last=False)
+        return lang, spans, False
