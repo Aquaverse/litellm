@@ -245,6 +245,10 @@ from litellm.proxy.route_llm_request import (
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
+from litellm.proxy.stage_a_protocol import (
+    enforce_stage_a_resolved_pre_call,
+    finalize_stage_a_non_streaming_response,
+)
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     HookRun,
@@ -3965,6 +3969,14 @@ class ProxyBaseLLMRequestProcessing:
         # the policy names for the model call, before those guardrails get a chance
         # to run below.
         await _arm_auto_router_compression(data=self.data, llm_router=llm_router)
+        enforce_stage_a_resolved_pre_call(
+            route_type=route_type,
+            data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+            llm_router=llm_router,
+            proxy_logging_obj=proxy_logging_obj,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped legacy dict
+            headers=request.headers,
+        )
 
         _ = bind_v2_request_scope(self.data, user_api_key_dict, request.headers)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
         if self._tags_before_guardrails is None:
@@ -4911,6 +4923,14 @@ class ProxyBaseLLMRequestProcessing:
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,
                 response=response,
+            )
+            response = finalize_stage_a_non_streaming_response(  # rebind-ok: Stage A post-restore check
+                route_type=route_type,
+                data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is an untyped legacy dict
+                response=response,
+                logging_obj=logging_obj,
+                general_settings=general_settings,
+                llm_router=llm_router,
             )
             record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict

@@ -33,6 +33,8 @@ _SKIP_STRUCTURAL_KEYS: Final[frozenset[str]] = frozenset(
         "media_type",
         "signature",
         "status",
+        "encrypted_content",
+        "effort",
     }
 )
 
@@ -52,8 +54,19 @@ _SUPPORTED_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 _SECRET_SCAN_SKIP_KEYS: Final[frozenset[str]] = frozenset(
-    {"metadata", "litellm_trace_id", "proxy_server_request", "user_api_key_dict"}
+    {
+        "metadata",
+        "litellm_trace_id",
+        "proxy_server_request",
+        "user_api_key_dict",
+        "encrypted_content",
+        "signature",
+    }
 )
+
+
+def _is_redacted_thinking_data(container: Mapping[str, object], key: str) -> bool:
+    return key == "data" and container.get("type") == "redacted_thinking"
 
 
 def _make_dict_field_setter(
@@ -180,6 +193,8 @@ def _walk_dict_segments(
     visited: set[int],  # mutable-ok: cycle guard
 ) -> None:
     for key, item in container.items():
+        if _is_redacted_thinking_data(container, key):
+            continue
         if key in _SKIP_STRUCTURAL_KEYS and isinstance(item, str):
             continue
         child_path = f"{field_path}.{key}" if field_path else key
@@ -683,7 +698,7 @@ def scan_raw_leaves_for_secrets(value: object, depth: int = 0) -> tuple[str, ...
     if mapping is not None:
         hits: Final[list[str]] = []  # mutable-ok: collects leaked secret texts
         for key, item in mapping.items():
-            if key in _SECRET_SCAN_SKIP_KEYS:
+            if key in _SECRET_SCAN_SKIP_KEYS or _is_redacted_thinking_data(mapping, key):
                 continue
             hits.extend(scan_raw_leaves_for_secrets(item, depth + 1))
         return tuple(hits)

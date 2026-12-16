@@ -207,6 +207,11 @@ from litellm.proxy.common_utils.token_count_settings import (
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
+from litellm.proxy.stage_a_protocol import (
+    enforce_stage_a_raw_body_precheck,
+    is_stage_a_enabled,
+    wrap_stage_a_streaming_iterator,
+)
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -10849,7 +10854,7 @@ async def async_data_generator(
         "_litellm_skip_openai_stream_done"
     )
     needs_iterator_wrap: Final = proxy_logging_obj.needs_iterator_wrap()
-    stream_iterator: Final = _object_stream(
+    base_stream: Final = _object_stream(
         proxy_logging_obj.async_post_call_streaming_iterator_hook(
             user_api_key_dict=user_api_key_dict,
             response=response,
@@ -10857,6 +10862,16 @@ async def async_data_generator(
         )
         if needs_iterator_wrap
         else response
+    )
+    stream_iterator: Final = (
+        wrap_stage_a_streaming_iterator(
+            stream=base_stream,
+            request_data=request_data,
+            responses_stream=responses_stream_errors,
+        )
+        if request_data.get("_stage_a_protocol_active") is True
+        or is_stage_a_enabled(request_data, current_general_settings())
+        else base_stream
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
@@ -11052,7 +11067,7 @@ async def async_data_generator(
         if error_message is not None:
             yield error_message if error_state is None else error_state.format_error_message(error_message)
         # Chat Completions streams terminate with data: [DONE]; Responses and Google GenAI (?alt=sse) streams do not.
-        if ends_with_openai_done:
+        if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
             yield _OPENAI_STREAM_DONE_FRAME
     except (asyncio.CancelledError, GeneratorExit):
         # Client disconnected mid-stream. CancelledError / GeneratorExit are
@@ -11091,7 +11106,7 @@ async def async_data_generator(
             error_frame: Final = error_state.format_failure(client_error)
             if error_frame is not None:
                 yield error_frame
-            if ends_with_openai_done:
+            if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
                 yield _OPENAI_STREAM_DONE_FRAME
             return
         if isinstance(e, HTTPException) and (not stream_started or not ends_with_openai_done):
@@ -11112,7 +11127,7 @@ async def async_data_generator(
         )
         stream_completed = True
         yield f"data: {error_returned}\n\n"
-        if ends_with_openai_done:
+        if ends_with_openai_done and not request_data.get("_litellm_skip_openai_stream_done"):
             yield _OPENAI_STREAM_DONE_FRAME
     finally:
         await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
@@ -13482,6 +13497,12 @@ async def chat_completion(
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data: Final = await read_request_body(request=request)
+    enforce_stage_a_raw_body_precheck(
+        route_type="acompletion",
+        data=data,  # pyright: ignore[reportUnknownArgumentType]  # read_request_body returns an untyped dict
+        general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # general_settings is an untyped module global dict
+        headers=request.headers,
+    )
     if user_api_key_dict is not None:
         if not isinstance(data.get("metadata"), dict):
             # Covers both missing and JSON-string metadata (multipart /
