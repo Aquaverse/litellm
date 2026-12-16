@@ -34,6 +34,11 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
+from litellm.proxy.credential_endpoints.byok.storage import (
+    WorkspaceByokStoredEnvelope,
+    decode_workspace_byok_envelope,
+    encode_workspace_byok_envelope,
+)
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -355,3 +360,69 @@ def _connection_from_ciphertext(ciphertext: str) -> Mapping[str, str] | None:
         "github_host": payload.github_host,
         "github_login": payload.github_login,
     }
+
+
+def workspace_credential_owner_id(workspace_id: str) -> str:
+    """Return the scoped owner identifier stored in LiteLLM_UserProviderCredentials for a workspace."""
+    return f"workspace:{workspace_id.strip()}"
+
+
+async def upsert_workspace_provider_credential(
+    prisma_client: "PrismaClient",
+    envelope: WorkspaceByokStoredEnvelope,
+) -> None:
+    """Persist an encrypted workspace BYOK envelope into LiteLLM_UserProviderCredentials."""
+    owner_id: Final = workspace_credential_owner_id(envelope.workspace_id)
+    encoded: Final = encode_workspace_byok_envelope(envelope)
+    await _table(prisma_client).upsert(
+        where={"user_id_credential_name": {"user_id": owner_id, "credential_name": envelope.credential_name}},
+        data={
+            "create": {
+                "user_id": owner_id,
+                "credential_name": envelope.credential_name,
+                "provider": envelope.provider,
+                "credential_b64": encoded,
+            },
+            "update": {"credential_b64": encoded, "provider": envelope.provider},
+        },
+    )
+
+
+async def get_workspace_provider_credential(
+    prisma_client: "PrismaClient",
+    workspace_id: str,
+    credential_name: str,
+) -> WorkspaceByokStoredEnvelope | None:
+    """Fetch a stored encrypted workspace BYOK envelope from LiteLLM_UserProviderCredentials."""
+    owner_id: Final = workspace_credential_owner_id(workspace_id)
+    row: Final = await _table(prisma_client).find_unique(
+        where={"user_id_credential_name": {"user_id": owner_id, "credential_name": credential_name}}
+    )
+    if row is None:
+        return None
+    return decode_workspace_byok_envelope(row.credential_b64)
+
+
+async def list_workspace_provider_credentials(
+    prisma_client: "PrismaClient",
+    workspace_id: str,
+) -> tuple[WorkspaceByokStoredEnvelope, ...]:
+    """List all encrypted BYOK envelopes owned by the specified workspace."""
+    owner_id: Final = workspace_credential_owner_id(workspace_id)
+    rows: Final = await _table(prisma_client).find_many(where={"user_id": owner_id})
+    return tuple(env for row in rows if (env := decode_workspace_byok_envelope(row.credential_b64)) is not None)
+
+
+async def delete_workspace_provider_credential(
+    prisma_client: "PrismaClient",
+    cache: "UserApiKeyCache | None",
+    workspace_id: str,
+    credential_name: str,
+) -> bool:
+    """Delete a workspace BYOK row and write a tombstone in Redis when cache is configured."""
+    owner_id: Final = workspace_credential_owner_id(workspace_id)
+    if cache is not None:
+        _ = await invalidate_user_provider_credential_cache(cache, owner_id, credential_name)
+    existing: Final = await get_workspace_provider_credential(prisma_client, workspace_id, credential_name)
+    await _table(prisma_client).delete_many(where={"user_id": owner_id, "credential_name": credential_name})
+    return existing is not None

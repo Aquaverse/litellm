@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.credential_endpoints.byok import BYOK_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.proxy.spend_tracking.budget_quarantine import BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
@@ -77,6 +78,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
         *BUDGET_QUARANTINE_VIEW_ONLY_BLOCKED_ROUTES,
+        *BYOK_VIEW_ONLY_BLOCKED_ROUTES,
     ]
 )
 

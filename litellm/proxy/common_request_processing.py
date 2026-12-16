@@ -225,6 +225,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     seal_open_sse_frame,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.credential_endpoints.byok import raise_http_for_byok_error, unwrap_byok_credential_error
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
@@ -4653,6 +4654,8 @@ class ProxyBaseLLMRequestProcessing:
                                 await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
                         finally:
                             _close_completed_llm_stream_in_background(llm_call_task)
+                        if (byok_err := unwrap_byok_credential_error(error)) is not None:
+                            raise_http_for_byok_error(byok_err)
                         raise
                 finally:
                     del llm_responses
