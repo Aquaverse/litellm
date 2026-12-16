@@ -11,8 +11,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.management_endpoints.common_utils import user_api_key_has_admin_view
+from litellm.proxy._types import UserAPIKeyAuth
 
 from .models import (
     CatalogArchitectureInfo,
@@ -22,6 +21,12 @@ from .models import (
     CatalogModelsResponse,
     CatalogPricingInfo,
 )
+from .private_endpoints import (
+    can_workspace_access_deployment,
+    inspect_private_endpoint,
+    resolve_authenticated_workspace_id,
+)
+from .region_policy import infer_jurisdiction
 
 _TRUE_STRINGS: Final[frozenset[str]] = frozenset({"true", "1", "yes"})
 _FALSE_STRINGS: Final[frozenset[str]] = frozenset({"false", "0", "no"})
@@ -41,6 +46,10 @@ class _HasCooldownChecks(Protocol):
 
 class _HasModelCostLookup(Protocol):
     model_cost: Mapping[str, object]
+
+
+class _HasSupportedOpenAIParams(Protocol):
+    def get_supported_openai_params(self, model: str, custom_llm_provider: str | None = None) -> object: ...
 
 
 def _pick_bool(key: str, sources: Sequence[Mapping[str, object] | None], default: bool | None = None) -> bool | None:
@@ -300,11 +309,13 @@ def _derive_supported_params(
     resp_schema: bool,
     reasoning: bool,
 ) -> tuple[str, ...]:
-    raw_supported: Final[Sequence[object]] = (
-        as_object_list(litellm.get_supported_openai_params(model=probe_model, custom_llm_provider=probe_provider)) or ()
-        if probe_model
-        else ()
+    litellm_obj: Final[object] = litellm
+    raw_params_obj: Final[object] = (
+        litellm_obj.get_supported_openai_params(model=probe_model, custom_llm_provider=probe_provider)
+        if probe_model and has_attributes(litellm_obj, _HasSupportedOpenAIParams, "get_supported_openai_params")
+        else None
     )
+    raw_supported: Final[Sequence[object]] = as_object_list(raw_params_obj) or ()
     base_params: Final = frozenset(str(p).strip().lower() for p in raw_supported if str(p).strip())
     extras: Final = (
         (("tools", "tool_choice") if fn_call else ())
@@ -314,8 +325,18 @@ def _derive_supported_params(
     return tuple(sorted(base_params | frozenset(extras)))
 
 
-def _raw_router_deployments(llm_router: object, fallback_model_list: object = None) -> tuple[Mapping[str, object], ...]:
+def raw_router_deployments(llm_router: object, fallback_model_list: object = None) -> tuple[Mapping[str, object], ...]:
     if llm_router is not None:
+        reg_fn: Final[object] = getattr(llm_router, "registry", None)
+        if callable(reg_fn):
+            reg_obj: Final[object] = reg_fn()
+            all_fn: Final[object] = getattr(reg_obj, "all", None)
+            if callable(all_fn):
+                parsed_reg: Final = tuple(
+                    reg_item for dep in object_items(all_fn()) if (reg_item := as_str_mapping(dep)) is not None
+                )
+                if parsed_reg:
+                    return parsed_reg
         get_list_fn: Final = getattr(llm_router, "get_model_list", None)
         raw_list: Final[object] = get_list_fn() if callable(get_list_fn) else getattr(llm_router, "model_list", None)
         parsed: Final = tuple(item for dep in object_items(raw_list) if (item := as_str_mapping(dep)) is not None)
@@ -328,7 +349,7 @@ def _raw_router_deployments(llm_router: object, fallback_model_list: object = No
     return ()
 
 
-def _deployment_is_blocked(llm_router: object, dep: Mapping[str, object]) -> bool:
+def deployment_is_blocked(llm_router: object, dep: Mapping[str, object]) -> bool:
     if llm_router is None or not has_attributes(llm_router, _HasHealthReader, "health"):
         return False
     health_obj: Final = llm_router.health()
@@ -342,7 +363,7 @@ def _deployment_is_blocked(llm_router: object, dep: Mapping[str, object]) -> boo
     return _pick_bool("blocked", (model_info, dep), False) is True
 
 
-def _deployment_in_cooldown(llm_router: object, dep: Mapping[str, object]) -> bool:
+def deployment_in_cooldown(llm_router: object, dep: Mapping[str, object]) -> bool:
     if llm_router is None or not has_attributes(llm_router, _HasCooldownChecks, "is_model_in_cooldown"):
         return False
     _, model_info, _ = deployment_mapping_sources(dep)
@@ -362,20 +383,12 @@ def _deployment_is_public(dep: Mapping[str, object]) -> bool:
         return False
     if _pick_bool("discoverable", sources, True) is False:
         return False
-    if _pick_bool("private_endpoint", sources, False) is True:
-        return False
-    if _pick_str("team_id", sources):
-        return False
-    return _pick_bool("team_only", sources, False) is not True
+    return not inspect_private_endpoint(dep).is_private
 
 
 def _deployment_team_allows(dep: Mapping[str, object], effective_team_id: str | None) -> bool:
-    _, model_info, litellm_params = deployment_mapping_sources(dep)
-    sources: Final = (model_info, litellm_params, dep)
-    dep_team: Final = _pick_str("team_id", sources)
-    if not dep_team:
-        return True
-    return effective_team_id is not None and dep_team == effective_team_id
+    ok, _ = can_workspace_access_deployment(dep, caller_workspace_id=effective_team_id, for_catalog_view=True)
+    return ok
 
 
 def _build_endpoint_summary(dep: Mapping[str, object], *, in_cooldown: bool) -> CatalogEndpointSummary:
@@ -385,9 +398,12 @@ def _build_endpoint_summary(dep: Mapping[str, object], *, in_cooldown: bool) -> 
     ret_cat, no_ret_ok, tool_ret_ok, data_coll = inspect_endpoint_retention(dep)
     quant: Final = _pick_str("quantization", (model_info, litellm_params, dep)) or None
     pricing: Final = resolve_deployment_pricing(dep)
+    region: Final = resolve_deployment_region(dep)
+    priv: Final = inspect_private_endpoint(dep)
+    ws_id: Final = sorted(priv.owner_workspaces)[0] if priv.owner_workspaces else None
     return CatalogEndpointSummary(
         provider=resolve_deployment_provider(dep),
-        region=resolve_deployment_region(dep),
+        region=region,
         retention_category=ret_cat,
         no_retention_verified=no_ret_ok,
         tool_retention_verified=tool_ret_ok,
@@ -398,6 +414,10 @@ def _build_endpoint_summary(dep: Mapping[str, object], *, in_cooldown: bool) -> 
         supported_parameters=supported_params,
         pricing=pricing,
         status="cooldown" if in_cooldown else "active",
+        jurisdiction=infer_jurisdiction(region),
+        private_endpoint=priv.is_private,
+        endpoint_kind=priv.endpoint_kind,
+        workspace_id=ws_id,
     )
 
 
@@ -423,7 +443,7 @@ def _aggregate_model_entry(
     model_name: str, deployments: Sequence[Mapping[str, object]], *, llm_router: object
 ) -> CatalogModelEntry:
     endpoints: Final = tuple(
-        _build_endpoint_summary(dep, in_cooldown=_deployment_in_cooldown(llm_router, dep)) for dep in deployments
+        _build_endpoint_summary(dep, in_cooldown=deployment_in_cooldown(llm_router, dep)) for dep in deployments
     )
     cap_tuples: Final = tuple(resolve_deployment_capabilities(dep) for dep in deployments)
     caps_only: Final = tuple(item[0] for item in cap_tuples)
@@ -458,6 +478,13 @@ def _aggregate_model_entry(
         currency="USD",
     )
 
+    first_dep_sources: Final = deployment_mapping_sources(deployments[0])[1:] if deployments else (None, None)
+    resolves_to: Final = _pick_str("resolves_to", first_dep_sources) or _pick_str("pinned_version", first_dep_sources)
+    is_latest: Final = bool(
+        model_name.endswith((":latest", "-latest"))
+        or _pick_bool("is_latest_alias", first_dep_sources, False) is True
+        or bool(resolves_to)
+    )
     return CatalogModelEntry(
         id=model_name,
         name=model_name,
@@ -469,6 +496,8 @@ def _aggregate_model_entry(
         capabilities=merged_caps,
         supported_parameters=union_params,
         endpoints=endpoints,
+        is_latest_alias=is_latest,
+        resolves_to=resolves_to or None,
     )
 
 
@@ -504,8 +533,8 @@ def compute_catalog_and_pricing_versions(entries: Sequence[CatalogModelEntry]) -
 
 
 def resolve_live_catalog_versions(llm_router: object, fallback_model_list: object = None) -> tuple[str, str]:
-    raw: Final = _raw_router_deployments(llm_router, fallback_model_list)
-    active: Final = tuple(dep for dep in raw if not _deployment_is_blocked(llm_router, dep))
+    raw: Final = raw_router_deployments(llm_router, fallback_model_list)
+    active: Final = tuple(dep for dep in raw if not deployment_is_blocked(llm_router, dep))
     grouped: Final = _group_deployments_by_model(active)
     entries: Final = tuple(
         _aggregate_model_entry(name, deps, llm_router=llm_router) for name, deps in sorted(grouped.items())
@@ -519,9 +548,9 @@ def build_public_catalog_response(
     fallback_model_list: object = None,
 ) -> CatalogModelsResponse:
     _ = general_settings
-    raw: Final = _raw_router_deployments(llm_router, fallback_model_list)
+    raw: Final = raw_router_deployments(llm_router, fallback_model_list)
     public_deps: Final = tuple(
-        dep for dep in raw if not _deployment_is_blocked(llm_router, dep) and _deployment_is_public(dep)
+        dep for dep in raw if not deployment_is_blocked(llm_router, dep) and _deployment_is_public(dep)
     )
     grouped: Final = _group_deployments_by_model(public_deps)
     entries: Final = tuple(
@@ -536,14 +565,20 @@ def build_public_catalog_response(
     )
 
 
-def _caller_allows_model(
+def user_key_models(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
+    """Return configured allowed model patterns from a UserAPIKeyAuth object safely."""
+    raw_models: Final[object] = getattr(user_api_key_dict, "models", None)
+    return tuple(str(m) for m in object_items(raw_models) if str(m))
+
+
+def caller_allows_model(
     model_name: str,
     *,
     user_api_key_dict: UserAPIKeyAuth,
     team_models: Sequence[str],
     is_admin: bool,
 ) -> bool:
-    key_models: Final[tuple[str, ...]] = tuple(str(m) for m in object_items(user_api_key_dict.models))
+    key_models: Final[tuple[str, ...]] = user_key_models(user_api_key_dict)
     wildcard_markers: Final = {"all-proxy-models", "all-team-models"}
 
     if not key_models:
@@ -569,16 +604,17 @@ def build_callable_catalog_response(
     general_settings: object = None,
     fallback_model_list: object = None,
     team_id: str | None = None,
+    include_dedicated_routers: bool = False,
 ) -> CatalogModelsResponse:
-    _ = general_settings
-    effective_team_id: Final = team_id or user_api_key_dict.team_id
-    is_admin: Final = (
-        user_api_key_has_admin_view(user_api_key_dict) or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    gs_map: Final = as_str_mapping(general_settings)
+    effective_team_id, is_admin = resolve_authenticated_workspace_id(
+        user_api_key_dict,
+        fallback_team_id=team_id,
     )
     team_models_list: Final = list(getattr(user_api_key_dict, "team_models", None) or ())
 
-    raw: Final = _raw_router_deployments(llm_router, fallback_model_list)
-    active_deps: Final = tuple(dep for dep in raw if not _deployment_is_blocked(llm_router, dep))
+    raw: Final = raw_router_deployments(llm_router, fallback_model_list)
+    active_deps: Final = tuple(dep for dep in raw if not deployment_is_blocked(llm_router, dep))
     version_scope_deps: Final = tuple(
         dep
         for dep in active_deps
@@ -593,19 +629,38 @@ def build_callable_catalog_response(
 
     callable_deps: Final = tuple(dep for dep in active_deps if _deployment_team_allows(dep, effective_team_id))
     grouped: Final = _group_deployments_by_model(callable_deps)
-    visible_entries: Final = tuple(
+    visible_entries: Final = list(
         _aggregate_model_entry(name, deps, llm_router=llm_router)
         for name, deps in sorted(grouped.items())
-        if _caller_allows_model(
+        if caller_allows_model(
             name,
             user_api_key_dict=user_api_key_dict,
             team_models=team_models_list,
             is_admin=is_admin,
         )
     )
+    should_include_routers: Final = include_dedicated_routers or bool(
+        gs_map is not None
+        and (gs_map.get("include_dedicated_routers_in_catalog") is True or gs_map.get("dedicated_routers") is not None)
+    )
+    if should_include_routers:
+        from .dedicated_routers import list_callable_dedicated_router_entries
+
+        router_entries: Final = list_callable_dedicated_router_entries(
+            llm_router=llm_router,
+            general_settings=gs_map,
+            user_api_key_dict=user_api_key_dict,
+            caller_workspace_id=effective_team_id,
+            is_admin=is_admin,
+        )
+        seen_ids: Final = {entry.id for entry in visible_entries}
+        for r_entry in router_entries:
+            if r_entry.id not in seen_ids:
+                visible_entries.append(r_entry)
+
     return CatalogModelsResponse(
         view="callable",
         catalog_version=cat_ver,
         pricing_version=price_ver,
-        data=visible_entries,
+        data=tuple(visible_entries),
     )

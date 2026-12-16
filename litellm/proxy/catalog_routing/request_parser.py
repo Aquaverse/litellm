@@ -7,13 +7,34 @@ from uuid import uuid4
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recipient_policy import (
+    RequestPrivacyConstraints,
+    extract_privacy_constraints,
+)
 
-from .catalog_builder import resolve_live_catalog_versions
+from .catalog_builder import (
+    deployment_is_blocked,
+    raw_router_deployments,
+    resolve_deployment_region,
+    resolve_live_catalog_versions,
+)
 from .models import (
     MaxPriceSpec,
     ParsedCatalogRoutingSpec,
     ProviderRoutingPreferences,
     raise_catalog_routing_http_error,
+)
+from .private_endpoints import (
+    can_workspace_access_deployment,
+    inspect_private_endpoint,
+    resolve_authenticated_workspace_id,
+)
+from .region_policy import (
+    enforce_in_region_data_flow_boundaries,
+    parse_region_tokens,
+    region_satisfies_allowed,
+    resolve_effective_in_region_policy,
 )
 
 _ALLOWED_PROVIDER_KEYS: Final[frozenset[str]] = frozenset(
@@ -32,6 +53,8 @@ _ALLOWED_PROVIDER_KEYS: Final[frozenset[str]] = frozenset(
         "data_collection",
         "quantizations",
         "sort",
+        "in_region",
+        "allowed_regions",
     }
 )
 _ALLOWED_MAX_PRICE_KEYS: Final[frozenset[str]] = frozenset(
@@ -363,6 +386,10 @@ def _parse_provider_preferences(
 
     data_collection: Final = _parse_data_collection(pmap.get("data_collection"))
     sort_val: Final = _parse_sort_value(pmap.get("sort"))
+    in_region_raw: Final = pmap.get("in_region") if "in_region" in pmap else pmap.get("allowed_regions")
+    in_region: Final = parse_region_tokens(in_region_raw)
+    if "allowed_regions" in pmap and "in_region" not in pmap:
+        adapted.append("provider.allowed_regions->provider.in_region")
 
     max_price: Final = _parse_max_price(pmap.get("max_price"))
     return (
@@ -378,6 +405,7 @@ def _parse_provider_preferences(
             data_collection=data_collection,
             quantizations=quantizations,
             sort=sort_val,
+            in_region=in_region,
         ),
         tuple(adapted),
     )
@@ -554,7 +582,218 @@ def parse_catalog_routing_spec_from_kwargs(
         pricing_version=price_ver,
         policy_version=policy_ver,
         explicit_catalog_routing=True,
+        original_requested_model=primary_model,
+        resolved_primary_model=primary_model,
+        effective_in_region=prefs.in_region,
     )
+
+
+def _check_model_region_and_private_admission(
+    model_name: str,
+    *,
+    llm_router: object,
+    caller_workspace_id: str | None,
+    effective_in_region: frozenset[str],
+) -> tuple[bool, str, int]:
+    all_deps: Final = tuple(
+        dep
+        for dep in raw_router_deployments(llm_router)
+        if str(dep.get("model_name") or "").strip() == model_name and not deployment_is_blocked(llm_router, dep)
+    )
+    if not all_deps:
+        return True, "", 200
+
+    priv_denied = False  # rebind-ok: tracks whether any failure was tenant isolation
+    reg_denied = False  # rebind-ok: tracks whether any failure was region violation
+    for dep in all_deps:
+        ws_ok, _ = can_workspace_access_deployment(dep, caller_workspace_id=caller_workspace_id)
+        if not ws_ok:
+            priv_denied = True
+            continue
+        if effective_in_region:
+            dep_reg = resolve_deployment_region(dep)
+            if not region_satisfies_allowed(dep_reg, effective_in_region):
+                reg_denied = True
+                continue
+        return True, "", 200
+
+    if priv_denied and not reg_denied:
+        return False, "private_endpoint_access_denied", 403
+    if reg_denied:
+        return False, "in_region_no_eligible_deployment", 422
+    return True, "", 200
+
+
+def _resolve_stage_b_targets(
+    *,
+    primary_model: str,
+    fallback_models: tuple[str, ...],
+    data: Mapping[str, object],
+    llm_router: object,
+    base_spec: ParsedCatalogRoutingSpec,
+    privacy_constraints: RequestPrivacyConstraints,
+    user_api_key_dict: UserAPIKeyAuth | None,
+    gs_map: Mapping[str, object] | None,
+) -> tuple[str, tuple[str, ...], str, bool]:
+    if llm_router is None or not primary_model:
+        return primary_model, fallback_models, "", False
+
+    from .dedicated_routers import is_dedicated_router_model, resolve_dedicated_router_candidates
+    from .latest_resolution import is_latest_alias_name, readmit_resolved_snapshot_model, resolve_latest_alias_target
+
+    if is_dedicated_router_model(primary_model, gs_map):
+        resolved_prim, resolved_fbs = resolve_dedicated_router_candidates(
+            router_model=primary_model,
+            data=data,
+            llm_router=llm_router,
+            spec=base_spec,
+            privacy_constraints=privacy_constraints,
+            user_api_key_dict=user_api_key_dict,
+            general_settings=gs_map,
+        )
+        return resolved_prim, resolved_fbs, primary_model, False
+
+    is_latest: Final = is_latest_alias_name(primary_model, llm_router=llm_router, general_settings=gs_map)
+    eff_primary: Final = (
+        resolve_latest_alias_target(
+            primary_model,
+            llm_router=llm_router,
+            general_settings=gs_map,
+        )
+        if is_latest
+        else primary_model
+    )
+    if is_latest:
+        readmit_resolved_snapshot_model(
+            alias_name=primary_model,
+            resolved_model=eff_primary,
+            data=data,
+            llm_router=llm_router,
+            spec=base_spec,
+            privacy_constraints=privacy_constraints,
+            user_api_key_dict=user_api_key_dict,
+            general_settings=gs_map,
+            allow_filtered_out=False,
+        )
+    latest_ok: Final = is_latest
+
+    out_fbs: Final = list[str]()
+    for fb_model in fallback_models:
+        if is_dedicated_router_model(fb_model, gs_map):
+            r_p, r_fbs = resolve_dedicated_router_candidates(
+                router_model=fb_model,
+                data=data,
+                llm_router=llm_router,
+                spec=base_spec,
+                privacy_constraints=privacy_constraints,
+                user_api_key_dict=user_api_key_dict,
+                general_settings=gs_map,
+            )
+            out_fbs.extend((r_p, *r_fbs))
+        elif is_latest_alias_name(fb_model, llm_router=llm_router, general_settings=gs_map):
+            fb_target = resolve_latest_alias_target(fb_model, llm_router=llm_router, general_settings=gs_map)
+            ok_fb, _ = readmit_resolved_snapshot_model(
+                alias_name=fb_model,
+                resolved_model=fb_target,
+                data=data,
+                llm_router=llm_router,
+                spec=base_spec,
+                privacy_constraints=privacy_constraints,
+                user_api_key_dict=user_api_key_dict,
+                general_settings=gs_map,
+                allow_filtered_out=True,
+            )
+            if ok_fb:
+                out_fbs.append(fb_target)
+        else:
+            out_fbs.append(fb_model)
+    deduped_fbs: Final = tuple(m for m in dict.fromkeys(out_fbs) if m != eff_primary)
+    return eff_primary, deduped_fbs, "", latest_ok
+
+
+def _known_catalog_model_names(llm_router: object) -> frozenset[str]:
+    raw_deps: Final = raw_router_deployments(llm_router)
+    if raw_deps:
+        return frozenset(
+            name
+            for dep in raw_deps
+            if not deployment_is_blocked(llm_router, dep) and (name := str(dep.get("model_name") or "").strip())
+        )
+    names_fn: Final = getattr(llm_router, "get_model_names", None)
+    known_raw: Final[object] = names_fn() if callable(names_fn) else None
+    return frozenset(str(n) for n in object_items(known_raw) if isinstance(n, str))
+
+
+def _validate_resolved_catalog_presence(
+    *,
+    explicit: bool,
+    resolved_primary: str,
+    resolved_fallbacks: tuple[str, ...],
+    llm_router: object,
+) -> None:
+    if not explicit or not resolved_primary or llm_router is None:
+        return
+    known_names: Final = _known_catalog_model_names(llm_router)
+    if known_names and resolved_primary not in known_names and not any(m in known_names for m in resolved_fallbacks):
+        raise_catalog_routing_http_error(
+            code="model_not_available_in_catalog",
+            message=f"Requested model '{resolved_primary}' is not available in the active catalog",
+            param="model",
+            status_code=404,
+        )
+
+
+def _apply_region_and_private_model_filter(
+    *,
+    resolved_primary: str,
+    resolved_fallbacks: tuple[str, ...],
+    llm_router: object,
+    caller_workspace_id: str | None,
+    effective_in_region: frozenset[str],
+    allow_fallbacks: bool,
+) -> tuple[str, tuple[str, ...]]:
+    if llm_router is None or not resolved_primary:
+        return resolved_primary, resolved_fallbacks
+    filtered_fbs: Final = tuple(
+        fb
+        for fb in resolved_fallbacks
+        if _check_model_region_and_private_admission(
+            fb,
+            llm_router=llm_router,
+            caller_workspace_id=caller_workspace_id,
+            effective_in_region=effective_in_region,
+        )[0]
+    )
+    ok_prim, err_code_prim, err_status_prim = _check_model_region_and_private_admission(
+        resolved_primary,
+        llm_router=llm_router,
+        caller_workspace_id=caller_workspace_id,
+        effective_in_region=effective_in_region,
+    )
+    if not ok_prim and (not filtered_fbs or not allow_fallbacks):
+        raise_catalog_routing_http_error(
+            code=err_code_prim,
+            message=f"Model '{resolved_primary}' has no eligible deployment under active workspace/region policy",
+            param="model",
+            status_code=err_status_prim,
+        )
+    if ok_prim:
+        return resolved_primary, filtered_fbs
+    return filtered_fbs[0], filtered_fbs[1:]
+
+
+def _should_register_routing_filter(
+    *,
+    explicit: bool,
+    effective_in_region: frozenset[str],
+    router_profile: str,
+    latest_verified: bool,
+    llm_router: object,
+) -> bool:
+    has_private_models: Final = llm_router is not None and any(
+        inspect_private_endpoint(dep).is_private for dep in raw_router_deployments(llm_router)
+    )
+    return any((explicit, bool(effective_in_region), bool(router_profile), latest_verified, has_private_models))
 
 
 async def prepare_catalog_routing_request(
@@ -566,7 +805,6 @@ async def prepare_catalog_routing_request(
     general_settings: object = None,
     headers: object = None,
 ) -> ParsedCatalogRoutingSpec | None:
-    _ = headers
     if not is_str_keyed_dict(data):
         return None
     if "_raw_catalog_routing_inputs" not in data:
@@ -581,10 +819,28 @@ async def prepare_catalog_routing_request(
         if raw_inputs.get("fallback_models") is not None
         else data.get("fallback_models")
     )
-    explicit: Final = provider_raw is not None or models_raw is not None or fb_models_raw is not None
+    explicit: Final = any((provider_raw is not None, models_raw is not None, fb_models_raw is not None))
 
     gs_map: Final = as_str_mapping(general_settings)
     prefs, adapted_prefs = _parse_provider_preferences(provider_raw, data=data, general_settings=gs_map)
+    caller_ws_id, caller_is_admin = resolve_authenticated_workspace_id(
+        user_api_key_dict,
+        request_metadata=data.get("metadata"),
+    )
+    effective_in_region: Final = resolve_effective_in_region_policy(
+        data=data,
+        provider_in_region=prefs.in_region,
+        user_api_key_dict=user_api_key_dict,
+        general_settings=gs_map,
+        headers=headers,
+    )
+    enforce_in_region_data_flow_boundaries(
+        effective_regions=effective_in_region,
+        data=data,
+        route_type=route_type,
+        general_settings=gs_map,
+    )
+
     primary_model, fallback_models, adapted_fb = _resolve_primary_and_fallbacks(
         current_model=str(data.get("model") or "").strip(),
         models_raw=models_raw,
@@ -592,32 +848,12 @@ async def prepare_catalog_routing_request(
         exclude_primary_from_all=True,
     )
     adapted: Final = (*adapted_prefs, "fallback_models->models") if adapted_fb else adapted_prefs
-
-    if explicit and fallback_models:
-        await _authorize_candidate_models(
-            models_to_check=(primary_model, *fallback_models),
-            user_api_key_dict=user_api_key_dict,
-            llm_router=llm_router,
-        )
-
-    if explicit and primary_model and llm_router is not None:
-        names_fn: Final = getattr(llm_router, "get_model_names", None)
-        known_raw: Final[object] = names_fn() if callable(names_fn) else None
-        known_names: Final = frozenset(str(n) for n in object_items(known_raw) if isinstance(n, str))
-        if known_names and primary_model not in known_names and not any(m in known_names for m in fallback_models):
-            raise_catalog_routing_http_error(
-                code="model_not_available_in_catalog",
-                message=f"Requested model '{primary_model}' is not available in the active catalog",
-                param="model",
-                status_code=404,
-            )
-
     req_params, req_tools, req_schema, req_reasoning, req_vision = _detect_request_requirements(route_type, data)
     cat_ver, price_ver = resolve_live_catalog_versions(llm_router)
     policy_ver: Final = _resolve_policy_version(data, gs_map, cat_ver)
     req_id: Final = str(data.get("litellm_call_id") or uuid4().hex)
 
-    spec: Final = ParsedCatalogRoutingSpec(
+    prelim_spec: Final = ParsedCatalogRoutingSpec(
         routing_request_id=req_id,
         primary_model=primary_model,
         fallback_models=fallback_models,
@@ -632,17 +868,86 @@ async def prepare_catalog_routing_request(
         pricing_version=price_ver,
         policy_version=policy_ver,
         explicit_catalog_routing=explicit,
+        original_requested_model=primary_model,
+        resolved_primary_model=primary_model,
+        effective_in_region=effective_in_region,
+        caller_workspace_id=caller_ws_id,
+        caller_is_admin=caller_is_admin,
     )
 
-    if primary_model:
-        data["model"] = primary_model  # rebind-ok: canonical request model
-    if fallback_models and data.get("fallbacks") is None:
-        data["fallbacks"] = [{primary_model: list(fallback_models)}]  # rebind-ok: maps OpenRouter models into router
+    privacy_cfg: Final = LocalPresidioConfig.from_env({"audit_fail_closed": "false"})
+    privacy_constraints: Final = extract_privacy_constraints(data, privacy_cfg)
+    resolved_primary, resolved_fallbacks, router_profile, latest_verified = _resolve_stage_b_targets(
+        primary_model=primary_model,
+        fallback_models=fallback_models,
+        data=data,
+        llm_router=llm_router,
+        base_spec=prelim_spec,
+        privacy_constraints=privacy_constraints,
+        user_api_key_dict=user_api_key_dict,
+        gs_map=gs_map,
+    )
 
-    for transient_key in ("provider", "models", "fallback_models"):
+    if all((explicit, not router_profile, not latest_verified, bool(resolved_fallbacks))):
+        await _authorize_candidate_models(
+            models_to_check=(resolved_primary, *resolved_fallbacks),
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+        )
+
+    _validate_resolved_catalog_presence(
+        explicit=explicit,
+        resolved_primary=resolved_primary,
+        resolved_fallbacks=resolved_fallbacks,
+        llm_router=llm_router,
+    )
+
+    final_primary, final_fallbacks = _apply_region_and_private_model_filter(
+        resolved_primary=resolved_primary,
+        resolved_fallbacks=resolved_fallbacks,
+        llm_router=llm_router,
+        caller_workspace_id=caller_ws_id,
+        effective_in_region=effective_in_region,
+        allow_fallbacks=prefs.allow_fallbacks,
+    )
+
+    spec: Final = ParsedCatalogRoutingSpec(
+        routing_request_id=req_id,
+        primary_model=final_primary,
+        fallback_models=final_fallbacks,
+        provider_preferences=prefs,
+        required_parameters=req_params,
+        requires_tools=req_tools,
+        requires_response_schema=req_schema,
+        requires_reasoning=req_reasoning,
+        requires_vision=req_vision,
+        adapted_legacy_fields=tuple(adapted),
+        catalog_version=cat_ver,
+        pricing_version=price_ver,
+        policy_version=policy_ver,
+        explicit_catalog_routing=explicit,
+        original_requested_model=primary_model,
+        resolved_primary_model=final_primary,
+        router_profile=router_profile,
+        effective_in_region=effective_in_region,
+        caller_workspace_id=caller_ws_id,
+        caller_is_admin=caller_is_admin,
+        latest_readmission_verified=latest_verified,
+    )
+
+    if final_primary:
+        data["model"] = final_primary  # rebind-ok: canonical/resolved concrete request model
+    if router_profile or latest_verified:
+        data["_litellm_client_requested_model"] = final_primary  # rebind-ok: return executed concrete model
+    if final_fallbacks:
+        data["fallbacks"] = [{final_primary: list(final_fallbacks)}]  # rebind-ok: maps compliant fallbacks into router
+    elif fallback_models and data.get("fallbacks") is not None:
+        data.pop("fallbacks", None)
+
+    for transient_key in ("provider", "models", "fallback_models", "in_region"):
         data.pop(transient_key, None)
     if is_str_keyed_dict(extra):
-        for transient_key in ("provider", "models", "fallback_models"):
+        for transient_key in ("provider", "models", "fallback_models", "in_region"):
             extra.pop(transient_key, None)
 
     existing_meta: Final = data.get("metadata")
@@ -655,7 +960,13 @@ async def prepare_catalog_routing_request(
             "_catalog_routing_request_id": req_id,
         }
 
-    if explicit:
+    if _should_register_routing_filter(
+        explicit=explicit,
+        effective_in_region=effective_in_region,
+        router_profile=router_profile,
+        latest_verified=latest_verified,
+        llm_router=llm_router,
+    ):
         from .deployment_filter import ensure_catalog_routing_filter_registered
 
         ensure_catalog_routing_filter_registered()

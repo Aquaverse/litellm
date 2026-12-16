@@ -643,6 +643,15 @@ def _logged_input_after_hooks(
         return None
 
 
+def unwrap_no_eligible_deployment(error: BaseException) -> NoEligibleDeploymentError | None:
+    if isinstance(error, NoEligibleDeploymentError):
+        return error
+    for chained in (getattr(error, "__cause__", None), getattr(error, "__context__", None)):
+        if isinstance(chained, NoEligibleDeploymentError):
+            return chained
+    return None
+
+
 def _embedding_logged_messages(raw_input: object) -> Sequence[object] | None:
     if isinstance(raw_input, str):
         return ({"role": "user", "content": raw_input},)
@@ -4758,8 +4767,8 @@ class ProxyBaseLLMRequestProcessing:
                                 await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
                         finally:
                             _close_completed_llm_stream_in_background(llm_call_task)
-                        if isinstance(error, NoEligibleDeploymentError):
-                            raise_http_for_no_eligible_deployment(error)
+                        if (no_eligible := unwrap_no_eligible_deployment(error)) is not None:
+                            raise_http_for_no_eligible_deployment(no_eligible)
                         raise
                 finally:
                     del llm_responses
