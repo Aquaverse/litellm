@@ -618,6 +618,7 @@ class LiteLLMRoutes(enum.Enum):
         "/model/info",
         "/v1/model/info",
         "/model_group/info",
+        "/v1/catalog/models",
     ]
 
     llm_api_routes = (
@@ -651,6 +652,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v2/model/info",
         "/v2/key/info",
         "/model_group/info",
+        "/v1/catalog/models",
         "/health",
         "/health/services",
         "/key/list",
@@ -848,6 +850,7 @@ class LiteLLMRoutes(enum.Enum):
             "/.well-known/litellm-ui-config",
             "/public/model_hub",
             "/public/v1/model_hub",
+            "/public/v1/catalog/models",
             "/public/v1/model_hub/providers",
             "/public/v1/model_hub/modes",
             "/public/v1/model_hub/features",

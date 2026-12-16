@@ -53,6 +53,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.extension_protocols import enforce_extension_protocol_raw_precheck
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.litellm_pre_call_utils import (
     forwarded_request_anthropic_oauth_token,
@@ -188,6 +189,12 @@ async def anthropic_response(
     data: Final = await read_request_body(request=request)
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
+        enforce_extension_protocol_raw_precheck(
+            route_type="anthropic_messages",
+            data=data,
+            general_settings=general_settings,
+            headers=request.headers,
+        )
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,

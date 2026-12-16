@@ -164,6 +164,8 @@ class SupportedGuardrailIntegrations(Enum):
     WINGBACK = "wingback"
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
+    LOCAL_PRESIDIO = "local_presidio"
+    PROMPT_INJECTION_SHIELD = "prompt_injection_shield"
 
 
 class Role(Enum):

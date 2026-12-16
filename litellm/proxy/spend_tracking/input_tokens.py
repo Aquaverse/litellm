@@ -71,6 +71,7 @@ REQUEST_BODY_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 _INPUT_SIZE_FIELDS: Final = (
     "messages",
+    "system",
     "prompt",
     "input",
     "query",
@@ -95,6 +96,10 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
+def _has_top_level_system(request_body: Mapping[str, object]) -> bool:
+    return bool(request_body.get("system"))
+
+
 async def count_input_tokens(
     request_body: dict[str, object],
     raw_body: bytes | None,
@@ -108,7 +113,9 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(request_body.get("input")) or _has_top_level_system(request_body) else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -276,10 +283,18 @@ def _as_object(value: object) -> object:
     return value
 
 
+def _count_optional_system_tokens(request_body: Mapping[str, object], model: str) -> int:
+    raw_system: Final = request_body.get("system")
+    if raw_system is None:
+        return 0
+    return _count_text_tokens(model=model, text=raw_system)
+
+
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
         if "messages" in request_body:
             messages: Final = _as_object(request_body.get("messages"))
+            system_tokens: Final = _count_optional_system_tokens(request_body, model)
             try:
                 counted: Final = litellm.token_counter(
                     model=model,
@@ -288,11 +303,11 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     tool_choice=request_body.get("tool_choice"),
                 )
             except ValueError:
-                return _count_text_tokens(model=model, text=messages)
+                return _count_text_tokens(model=model, text=messages) + system_tokens
             # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
             if messages_contain_input_audio_content_blocks(messages):
-                return max(counted, _count_text_tokens(model=model, text=messages))
-            return counted
+                return max(counted, _count_text_tokens(model=model, text=messages)) + system_tokens
+            return counted + system_tokens
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
