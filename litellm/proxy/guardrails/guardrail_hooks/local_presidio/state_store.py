@@ -20,11 +20,12 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
 from .config import LocalPresidioConfig
 from .lexicons import BASE_EXCLUDED_WORDS
-from .models import GenderDetectorProtocol, RestoreMap, SpanTuple
+from .models import GenderDetectorProtocol, PrivacyPolicyReceipt, RestoreMap, SpanTuple
 from .notices import openclaw_runtime_session
 from .recipient_policy import DeploymentRecipientProfile, RequestPrivacyConstraints
 from .restorer import StreamRestoreState
 from .surrogates import ConversationAnonymizer
+from .tiered_policy import EffectiveRequestPolicy
 
 _SESSION_CACHE_PREFIX: Final = "local_presidio:session:"
 
@@ -45,6 +46,8 @@ class InflightRequestSnapshot:
     blocked_values: frozenset[str]
     allow_tool_restore: bool
     created_at: float
+    effective_policy: EffectiveRequestPolicy | None = None
+    policy_receipt: PrivacyPolicyReceipt | None = None
 
 
 def _nonempty_str(value: object) -> str:

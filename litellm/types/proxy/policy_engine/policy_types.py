@@ -151,6 +151,10 @@ class PolicyGuardrails(LiteLLMBaseModel):
         default=None,
         description="Guardrail names to remove (typically from inherited policy).",
     )
+    non_overridable: tuple[str, ...] | None = Field(
+        default=None,
+        description="Mandatory tenant/organization guardrails that child policies or allowlists cannot remove.",
+    )
 
     model_config = ConfigDict(extra="forbid")
 
@@ -161,6 +165,10 @@ class PolicyGuardrails(LiteLLMBaseModel):
     def get_remove(self) -> list[str]:
         """Returns remove list, defaulting to empty list if not specified."""
         return self.remove if self.remove else []
+
+    def get_non_overridable(self) -> tuple[str, ...]:
+        """Returns non-overridable mandatory guardrail names."""
+        return self.non_overridable if self.non_overridable else ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
