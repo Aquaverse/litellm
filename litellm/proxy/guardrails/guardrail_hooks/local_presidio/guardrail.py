@@ -17,7 +17,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
@@ -232,9 +236,11 @@ def _replace_single_segment(
     seg: TextSegment,
     anonymizer: ConversationAnonymizer,
     policy: EffectiveRequestPolicy | None,
+    *,
+    apply_map_to_other_roles: bool = True,
 ) -> tuple[str, tuple[str, ...]]:
     if not seg.analyze:
-        return seg.text, ()
+        return (anonymizer.replace(seg.text, ()), ()) if apply_map_to_other_roles else (seg.text, ())
     if policy is not None and policy.enabled:
         return apply_segment_with_policy(seg, anonymizer=anonymizer, policy=policy)
     return anonymizer.replace(seg.text, seg.spans), ()
@@ -286,11 +292,22 @@ def _collect_high_risk_residuals(new_text: str, anonymizer: ConversationAnonymiz
 
 
 def _ensure_no_payload_logging_controls(data: dict[str, object]) -> None:  # mutable-ok: sets turn_off_message_logging
-    existing: Final = data.get("standard_callback_dynamic_params")
-    if is_str_keyed_dict(existing):
-        existing["turn_off_message_logging"] = True
-        return
-    data["standard_callback_dynamic_params"] = {"turn_off_message_logging": True}  # rebind-ok: sets logging flag
+    data.pop("standard_callback_dynamic_params", None)
+    data.pop("turn_off_message_logging", None)
+    meta_key: Final = get_metadata_variable_name_from_kwargs(data)
+    if meta_key == "litellm_metadata":
+        user_meta: Final = data.get("metadata")
+        if is_str_keyed_dict(user_meta):
+            user_meta.pop("turn_off_message_logging", None)
+    meta: Final = data.get(meta_key)
+    if is_str_keyed_dict(meta):
+        meta["turn_off_message_logging"] = True
+    else:
+        data[meta_key] = {"turn_off_message_logging": True}  # rebind-ok: initializes metadata dict with logging flag
+    logging_obj: Final = data.get("litellm_logging_obj")
+    dynamic_params: Final = getattr(logging_obj, "standard_callback_dynamic_params", None)
+    if is_str_keyed_dict(dynamic_params):
+        dynamic_params["turn_off_message_logging"] = True
 
 
 def _ensure_no_retention_cache_controls(data: dict[str, object]) -> None:  # mutable-ok: sets cache no-store controls
@@ -618,7 +635,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         for seg in all_segments:
             if seg.setter is None and not (policy is not None and policy.enabled):
                 continue
-            new_text, used_actions = _replace_single_segment(seg, anonymizer, policy)
+            new_text, used_actions = _replace_single_segment(
+                seg,
+                anonymizer,
+                policy,
+                apply_map_to_other_roles=self._config.apply_map_to_other_roles,
+            )
             if used_actions:
                 seg_actions.extend(used_actions)
                 seg_paths.append(seg.field_path or seg.role)
@@ -782,7 +804,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in view.segments))
         anonymizer: Final = await self._build_anonymizer_for_request(
             "" if effective_no_retention else snap.session_key,
-            view.segments,
+            tuple(seg for seg in view.segments if seg.analyze),
             blocked_vals,
             no_retention=effective_no_retention,
             policy=snap.effective_policy,
@@ -790,7 +812,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         for seg in view.segments:
             if seg.setter is None:
                 continue
-            new_text, _ = _replace_single_segment(seg, anonymizer, snap.effective_policy)
+            new_text, _ = _replace_single_segment(
+                seg,
+                anonymizer,
+                snap.effective_policy,
+                apply_map_to_other_roles=self._config.apply_map_to_other_roles,
+            )
             if new_text != seg.text:
                 seg.setter(new_text)
 

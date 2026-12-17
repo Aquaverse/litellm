@@ -152,7 +152,9 @@ class PresidioStateStore:
                 req_meta.get("conversation_id"),
             )
         )
-        runtime_session: Final = stable_session or openclaw_runtime_session(payload.get("messages"))
+        runtime_session: Final = stable_session or openclaw_runtime_session(
+            payload.get("messages") or payload.get("input")
+        )
         session_val: Final = runtime_session or _first_nonempty(
             (payload.get("litellm_trace_id"), metadata.get("trace_id"), req_meta.get("trace_id"))
         )

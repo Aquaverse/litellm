@@ -59,7 +59,7 @@ CHINESE_NAME_PATTERNS: Final[tuple[PatternSpec, ...]] = (
         name="chinese_name_after_xing_ming",
         regex=(
             r"(?:(?<=姓名是)|(?<=姓名为)|(?<=本人叫)|(?<=联系人是)|(?<=用户叫)|(?<=用户是)|"
-            r"(?<=同事是)|(?<=朋友是)|(?<=同事叫)|(?<=朋友叫))"
+            r"(?<=同事是)|(?<=朋友是)|(?<=同事叫)|(?<=朋友叫)|(?<=联系)|(?<=通知))"
             rf"(?:{CHINESE_SURNAMES_PATTERN})[\u4e00-\u9fff]{{1,3}}(?=$|[，。！？；：,.;!?\s])"
         ),
         score=0.95,

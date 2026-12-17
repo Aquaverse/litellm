@@ -29,6 +29,7 @@ DEFAULT_PII_ENTITIES: Final[tuple[str, ...]] = (
 DEFAULT_ANALYZE_ROLES: Final[frozenset[str]] = frozenset({"user", "tool", "function"})
 VALID_POLICIES: Final[frozenset[str]] = frozenset({"redact", "pass", "drop", "block"})
 DEFAULT_OCR_LANGS: Final = "chi_sim+eng"
+DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS: Final = 1800
 _FALLBACK_PROCESS_SALT: Final = os.urandom(32)
 
 
@@ -173,7 +174,10 @@ class LocalPresidioConfig:
     analyzer_config_path: str = ""
     remote_analyzer_url: str = ""
     remote_analyzer_api_key: str = ""
-    remote_analyzer_timeout_seconds: float = 5.0
+    remote_analyzer_timeout_seconds: float = 10.0
+    remote_analyzer_chunk_chars: int = DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS
+    remote_analyzer_max_retries: int = 1
+    remote_analyzer_fallback_to_local: bool = False
     public_persons_path: str = ""
     extra_excluded_words: frozenset[str] = frozenset({"json", "openclaw"})
     extra_zh_address_excluded_words: frozenset[str] = frozenset()
@@ -285,7 +289,7 @@ class LocalPresidioConfig:
         remote_timeout_seconds: Final = (
             max(0.5, float(remote_timeout_arg))
             if isinstance(remote_timeout_arg, (int, float)) and not isinstance(remote_timeout_arg, bool)
-            else _env_float("PII_REMOTE_ANALYZER_TIMEOUT_SECONDS", 5.0, 0.5)
+            else _env_float("PII_REMOTE_ANALYZER_TIMEOUT_SECONDS", 10.0, 0.5)
         )
 
         remote_key_fallback: Final = (os.getenv("PRESIDIO_API_KEY") or "").strip()
@@ -371,6 +375,23 @@ class LocalPresidioConfig:
                 "remote_analyzer_api_key", "PII_REMOTE_ANALYZER_API_KEY", remote_key_fallback
             ),
             remote_analyzer_timeout_seconds=remote_timeout_seconds,
+            remote_analyzer_chunk_chars=pick_int(
+                "remote_analyzer_chunk_chars",
+                "PII_REMOTE_ANALYZER_CHUNK_CHARS",
+                DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
+                256,
+            ),
+            remote_analyzer_max_retries=pick_int(
+                "remote_analyzer_max_retries",
+                "PII_REMOTE_ANALYZER_MAX_RETRIES",
+                1,
+                0,
+            ),
+            remote_analyzer_fallback_to_local=pick_bool(
+                "remote_analyzer_fallback_to_local",
+                "PII_REMOTE_ANALYZER_FALLBACK_TO_LOCAL",
+                False,
+            ),
             public_persons_path=pick_str("public_persons_path", "PII_PUBLIC_PERSONS_PATH", ""),
             extra_excluded_words=_parse_csv_words(os.getenv("PII_EXCLUDED_WORDS", "JSON,OpenClaw"), lower=True),
             extra_zh_address_excluded_words=_parse_csv_words(os.getenv("PII_ZH_ADDRESS_EXCLUDED_WORDS", "")),

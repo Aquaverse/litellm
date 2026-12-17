@@ -24,7 +24,6 @@ from .errors import (
     DualCheckConflictFailure,
     ForgedInternalContextFailure,
     LocalOnlyViolationFailure,
-    LowConfidenceDetectionFailure,
     UnlocatableSpanFailure,
     raise_guardrail_blocked,
 )
@@ -40,6 +39,7 @@ from .recognizers import (
 )
 
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
+_SEGMENT_INSPECT_CONCURRENCY: Final = 4
 
 _FORGED_CONTEXT_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -582,14 +582,13 @@ def _merge_rule_and_semantic_spans(
     min_confidence: float,
 ) -> tuple[SpanTuple, ...]:
     candidates: Final[list[_NormalizedSpan]] = []  # mutable-ok: builds canonical dual-check candidate list
-    resolved_rules: Final = resolve_overlaps(rule_spans)
+    confident_rules: Final = tuple(span for span in rule_spans if span[3] >= min_confidence)
+    resolved_rules: Final = resolve_overlaps(confident_rules)
     for start, end, entity_type, score in resolved_rules:
-        if score < min_confidence:
-            raise_guardrail_blocked(LowConfidenceDetectionFailure(entity_type, score, min_confidence))
         candidates.append(_NormalizedSpan(start, end, entity_type, score, _effective_rule_decision(entity_type)))
     for sem_span in semantic_spans:
         if sem_span.score < min_confidence:
-            raise_guardrail_blocked(LowConfidenceDetectionFailure(sem_span.entity_type, sem_span.score, min_confidence))
+            continue
         loc_start, loc_end = _locate_semantic_span(text, sem_span)
         candidates.append(
             _NormalizedSpan(
@@ -650,6 +649,38 @@ class DualCheckEngine:
         self._detector: Final = detector
         self._classifier: Final = classifier or build_semantic_classifier(config)
 
+    async def _detect_unique_texts(
+        self,
+        segments: Sequence[TextSegment],
+    ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: maps unique segment text to detector output
+        unique_texts: Final = tuple(dict.fromkeys(seg.text for seg in segments if seg.analyze and seg.text.strip()))
+        if not unique_texts:
+            return {}
+        if len(unique_texts) == 1:
+            only_text: Final = unique_texts[0]
+            try:
+                single_res: Final = await asyncio.to_thread(self._detector.detect_pii_spans, only_text)
+            except DetectorExecutionError as err:
+                if err.code == "detector_timeout":
+                    raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))
+                raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
+            return {only_text: single_res}
+
+        sem: Final = asyncio.Semaphore(_SEGMENT_INSPECT_CONCURRENCY)
+
+        async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
+            async with sem:
+                res: Final = await asyncio.to_thread(self._detector.detect_pii_spans, txt)
+                return txt, res
+
+        try:
+            pairs: Final = await asyncio.gather(*(_run_one(txt) for txt in unique_texts))
+        except DetectorExecutionError as err:
+            if err.code == "detector_timeout":
+                raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))
+            raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
+        return dict(pairs)
+
     async def inspect_segments(
         self,
         *,
@@ -662,16 +693,15 @@ class DualCheckEngine:
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
+        detected_by_text: Final = await self._detect_unique_texts(segments)
+        seen_texts: Final[set[str]] = set()  # mutable-ok: marks first vs repeated occurrences in request
 
         for seg in segments:
             if not seg.analyze or not seg.text.strip():
                 continue
-            try:
-                lang, rule_spans, hit = await asyncio.to_thread(self._detector.detect_pii_spans, seg.text)
-            except DetectorExecutionError as err:
-                if err.code == "detector_timeout":
-                    raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))
-                raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
+            lang, rule_spans, initial_hit = detected_by_text[seg.text]
+            hit = True if seg.text in seen_texts else initial_hit
+            seen_texts.add(seg.text)
 
             seg.lang = lang
             cache_hits += 1 if hit else 0

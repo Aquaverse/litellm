@@ -109,7 +109,19 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
     )
     remote_analyzer_timeout_seconds: float | None = Field(
         default=None,
-        description="HTTP request timeout in seconds for remote Presidio ONNX analyzer calls (default 5.0).",
+        description="HTTP request timeout in seconds for remote Presidio ONNX analyzer calls (default 10.0).",
+    )
+    remote_analyzer_chunk_chars: int | None = Field(
+        default=None,
+        description="Maximum characters sent per remote Presidio ONNX analyze chunk (default 1800).",
+    )
+    remote_analyzer_max_retries: int | None = Field(
+        default=None,
+        description="Number of transient timeout or 5xx retries per remote Presidio ONNX chunk (default 1).",
+    )
+    remote_analyzer_fallback_to_local: bool | None = Field(
+        default=None,
+        description="Fall back to the local Presidio or regex analyzer when remote ONNX analysis fails (default false).",
     )
     public_persons_path: str | None = Field(
         default=None,
