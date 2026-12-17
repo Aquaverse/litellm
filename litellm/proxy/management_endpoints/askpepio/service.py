@@ -58,6 +58,7 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     TeamPutResponse,
     TeamRecord,
     TeamUpsertInput,
+    UsageAlignment,
     UsageBucketLiteral,
     UsageCoverageLiteral,
     UsageCursorPayload,
@@ -66,6 +67,7 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     UsageRow,
     UsageStoreQuery,
     UsageStoreResult,
+    UsageTotals,
     UserRecord,
     UserUpsertInput,
     VerificationTokenCreateInput,
@@ -1273,6 +1275,10 @@ class AskPepioService:
         end_at: datetime,
         bucket: UsageBucketLiteral,
         group_by: UsageGroupByLiteral,
+        alignment: UsageAlignment = "utc",
+        snapshot_at: datetime | None = None,
+        member_id: str | None = None,
+        instance_id: str | None = None,
         limit: int = DEFAULT_USAGE_LIMIT,
         cursor: str | None = None,
     ) -> UsageResponse:
@@ -1310,10 +1316,24 @@ class AskPepioService:
                 "to": end_utc.isoformat(),
                 "bucket": bucket,
                 "group_by": group_by,
+                "alignment": alignment,
+                "member": member_id,
+                "instance": instance_id,
             }
         )
         after: Final = _decode_usage_cursor(cursor, query_digest) if cursor is not None else None
-        as_of: Final = after.as_of if after is not None else self._now_utc()
+        now: Final = self._now_utc()
+        if snapshot_at is not None and snapshot_at.tzinfo is None:
+            raise AskPepioAuthError(status_code=400, error="invalid_request", description="as_of requires a timezone")
+        cutoff: Final = _as_utc(snapshot_at) if snapshot_at is not None else None
+        as_of: Final = after.as_of if after is not None else cutoff or now
+        changed_cutoff: Final = cutoff is not None and as_of != cutoff
+        if as_of.tzinfo is None or as_of > now or changed_cutoff:
+            raise AskPepioAuthError(
+                status_code=400,
+                error="invalid_cursor" if after else "invalid_request",
+                description="Usage cutoff must be in the past and match the cursor",
+            )
         result: Final = await self._store.query_organization_usage(
             UsageStoreQuery(
                 organization_id=org_id,
@@ -1322,6 +1342,9 @@ class AskPepioService:
                 as_of=as_of,
                 bucket=bucket,
                 group_by=group_by,
+                alignment=alignment,
+                member_id=member_id,
+                instance_id=instance_id,
                 limit=limit,
                 after=after,
             )
@@ -1342,6 +1365,13 @@ class AskPepioService:
         return UsageResponse(
             as_of=as_of,
             coverage=coverage,
+            has_unattributed=result.has_unattributed_rows,
+            totals=UsageTotals(
+                calls=result.report_calls,
+                total_tokens=result.report_tokens,
+                input_tokens=result.report_input,
+                output_tokens=result.report_output,
+            ),
             rows=shaped_rows,
             next_cursor=next_cursor,
         )
@@ -1474,32 +1504,10 @@ def _is_eligible_for_unblock(token: VerificationTokenRecord, requested_unblock: 
 
 
 def _shape_usage_row(row: UsageRow, *, group_by: UsageGroupByLiteral, org_id: str) -> UsageRow:
-    if group_by == "organization":
-        return UsageRow(
-            bucket_start=row.bucket_start,
-            bucket_end=row.bucket_end,
-            organization_id=org_id,
-            member_id=None,
-            instance_id=None,
-            total_tokens=row.total_tokens,
-            calls=row.calls,
-        )
-    if group_by == "member":
-        return UsageRow(
-            bucket_start=row.bucket_start,
-            bucket_end=row.bucket_end,
-            organization_id=None,
-            member_id=row.member_id,
-            instance_id=None,
-            total_tokens=row.total_tokens,
-            calls=row.calls,
-        )
-    return UsageRow(
-        bucket_start=row.bucket_start,
-        bucket_end=row.bucket_end,
-        organization_id=None,
-        member_id=row.member_id,
-        instance_id=row.instance_id,
-        total_tokens=row.total_tokens,
-        calls=row.calls,
+    return row.model_copy(
+        update={
+            "organization_id": org_id if group_by == "organization" else None,
+            "member_id": None if group_by == "organization" else row.member_id,
+            "instance_id": row.instance_id if group_by == "instance" else None,
+        }
     )

@@ -2013,6 +2013,14 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
             first: Final = await client.get(path, params=params, headers=headers)
             assert first.status_code == 200, first.text
             continuation: Final = {**params, "cursor": first.json()["next_cursor"]}
+            aligned: Final = await client.get(
+                path, params={**params, "as_of": first.json()["as_of"], "group_by": "organization"}, headers=headers
+            )
+            assert aligned.status_code == 200 and aligned.json()["as_of"] == first.json()["as_of"]
+            changed: Final = await client.get(
+                path, params={**continuation, "as_of": start.isoformat()}, headers=headers
+            )
+            assert changed.status_code == 400 and changed.json()["error"] == "invalid_cursor"
             mismatch: Final = await client.get(path, params={**continuation, "group_by": "instance"}, headers=headers)
             assert mismatch.status_code == 400
             assert mismatch.json()["error"] == "invalid_cursor"

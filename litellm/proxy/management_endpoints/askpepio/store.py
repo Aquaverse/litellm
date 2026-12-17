@@ -370,6 +370,10 @@ class AskPepioStore(Protocol):
     async def query_organization_usage(self, query: UsageStoreQuery) -> UsageStoreResult: ...
 
 
+class GatewayDB(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
 class _AskPepioDb(Protocol):
     def tx(self) -> AbstractAsyncContextManager[_AskPepioDb]: ...
 
@@ -580,6 +584,17 @@ class PrismaAskPepioStore:
     def _writer_db(self) -> _AskPepioDb:
         writer: Final = getattr(self._prisma_client, "writer_db", None)
         return self._prisma_client.db if writer is None else writer
+
+    @asynccontextmanager
+    async def gateway_transaction(self, org_id: str) -> AsyncGenerator[GatewayDB]:
+        async with self._writer_db.tx() as tx:
+            await tx.query_raw(
+                'SELECT organization_id FROM "LiteLLM_OrganizationTable" WHERE organization_id=$1 FOR UPDATE', org_id
+            )
+            yield tx
+
+    def gateway_reader(self) -> GatewayDB:
+        return self._writer_db
 
     @asynccontextmanager
     async def member_key_transaction(self, user_id: str) -> AsyncGenerator[AskPepioStore]:
@@ -1232,6 +1247,8 @@ class PrismaAskPepioStore:
             has_more=has_more,
             has_unattributed_rows=_BOOL_ADAPTER.validate_python(page_raw[0]["has_unattributed"]) if page_raw else False,
             report_calls=_INT_ADAPTER.validate_python(page_raw[0]["report_calls"]) if page_raw else 0,
+            report_input=_optional_count(page_raw[0].get("report_input")) if page_raw else 0,
+            report_output=_optional_count(page_raw[0].get("report_output")) if page_raw else 0,
             report_tokens=_INT_ADAPTER.validate_python(page_raw[0]["report_tokens"]) if page_raw else 0,
         )
 
@@ -1484,7 +1501,16 @@ def _build_member_team_budget_payload(
     return dict(base + created_pair + reset_pair)
 
 
-def _bucket_expressions(bucket: str) -> tuple[str, str]:
+def _optional_count(value: object) -> int | None:
+    return None if value is None else _INT_ADAPTER.validate_python(value)
+
+
+def _bucket_expressions(bucket: str, rolling: bool) -> tuple[str, str]:
+    if rolling and bucket != "window":
+        seconds: Final = 7200 if bucket == "2h" else 86400
+        start: Final = f"""($2::timestamptz + (ceil(extract(epoch FROM
+        ((a."startTime" AT TIME ZONE 'UTC') - $2::timestamptz)) / {seconds}) - 1) * interval '{seconds} seconds')"""
+        return start, f"LEAST($3::timestamptz, {start} + interval '{seconds} seconds')"
     if bucket == "2h":
         start_expr: Final = (
             "(to_timestamp(floor(extract(epoch from (a.\"startTime\" AT TIME ZONE 'UTC')) / 7200) * 7200))"
@@ -1499,7 +1525,9 @@ def _bucket_expressions(bucket: str) -> tuple[str, str]:
 
 
 def _build_usage_sql(query: UsageStoreQuery) -> tuple[str, tuple[object, ...]]:
-    bucket_start_expr, bucket_end_expr = _bucket_expressions(query.bucket)
+    rolling: Final = query.alignment == "rolling"
+    lower, upper = (">", "<=") if rolling else (">=", "<")
+    bucket_start_expr, bucket_end_expr = _bucket_expressions(query.bucket, rolling)
     member_expr: Final = "NULL::text" if query.group_by == "organization" else "a.member_id"
     instance_expr: Final = "a.instance_id" if query.group_by == "instance" else "NULL::text"
     after: Final = query.after
@@ -1510,38 +1538,58 @@ def _build_usage_sql(query: UsageStoreQuery) -> tuple[str, tuple[object, ...]]:
         WHERE (COALESCE(bucket_start, '-infinity'::timestamptz),
                member_id IS NULL, COALESCE(member_id, ''),
                instance_id IS NULL, COALESCE(instance_id, ''))
-            > (COALESCE($6::timestamptz, '-infinity'::timestamptz),
-               $7::text IS NULL, COALESCE($7::text, ''),
-               $8::text IS NULL, COALESCE($8::text, ''))
+            > (COALESCE($8::timestamptz, '-infinity'::timestamptz),
+               $9::text IS NULL, COALESCE($9::text, ''),
+               $10::text IS NULL, COALESCE($10::text, ''))
     """
+    )
+    step: Final = "2 hours" if query.bucket == "2h" else "24 hours"
+    padding: Final = (
+        f"""
+        UNION ALL
+        SELECT tick, LEAST(tick + interval '{step}', $3::timestamptz), NULL::text,NULL::text,
+            0::bigint,0::bigint,0::bigint,0::bigint,false
+        FROM generate_series($2::timestamptz, $3::timestamptz, interval '{step}') tick
+        WHERE tick<$3::timestamptz AND NOT EXISTS(SELECT 1 FROM measured WHERE bucket_start=tick)
+        """
+        if rolling and query.bucket != "window" and query.group_by == "organization"
+        else ""
     )
     sql: Final = f"""
         WITH deduped AS (
             SELECT DISTINCT ON (sl.request_id)
-                sl."startTime", sl.total_tokens, sl.api_key, NULLIF(sl."user", '') AS spend_user_id
+                sl."startTime", sl.total_tokens, sl.prompt_tokens, sl.completion_tokens, sl.api_key, NULLIF(sl."user", '') AS spend_user_id
             FROM "LiteLLM_SpendLogs" sl
             WHERE sl.organization_id = $1
-              AND sl."startTime" >= ($2::timestamptz AT TIME ZONE 'UTC')
-              AND sl."startTime" < ($3::timestamptz AT TIME ZONE 'UTC')
+              AND sl."startTime" {lower} ($2::timestamptz AT TIME ZONE 'UTC')
+              AND sl."startTime" {upper} ($3::timestamptz AT TIME ZONE 'UTC')
               AND sl."startTime" <= ($4::timestamptz AT TIME ZONE 'UTC')
               AND sl.created_at <= ($4::timestamptz AT TIME ZONE 'UTC')
             ORDER BY sl.request_id, sl."startTime" ASC
         ), attributed AS (
-            SELECT d."startTime", d.total_tokens,
+            SELECT d."startTime", d.total_tokens, d.prompt_tokens, d.completion_tokens,
+                   d.total_tokens > 0 AND d.prompt_tokens = 0 AND d.completion_tokens = 0 AS unknown_split,
                    COALESCE(ikb.member_id, d.spend_user_id) AS member_id, ikb.instance_id
             FROM deduped d
             LEFT JOIN "AskPepio_InstanceKeyBinding" ikb
               ON ikb.key_id = d.api_key AND ikb.org_id = $1
              AND ikb.created_at <= ($4::timestamptz AT TIME ZONE 'UTC')
-        ), grouped AS (
+        ), measured AS (
             SELECT {bucket_start_expr} AS bucket_start, {bucket_end_expr} AS bucket_end,
                    {member_expr} AS member_id, {instance_expr} AS instance_id,
                    COALESCE(SUM(a.total_tokens), 0)::bigint AS total_tokens, COUNT(*) AS calls,
+                   CASE WHEN NOT bool_or(unknown_split) THEN sum(prompt_tokens) END AS input_tokens,
+                   CASE WHEN NOT bool_or(unknown_split) THEN sum(completion_tokens) END AS output_tokens,
                    BOOL_OR(a.member_id IS NULL OR a.instance_id IS NULL) AS missing_identity
             FROM attributed a
+            WHERE ($6::text IS NULL OR a.member_id=$6) AND ($7::text IS NULL OR a.instance_id=$7)
             GROUP BY 1, 2, 3, 4
+        ), grouped AS (
+            SELECT * FROM measured {padding}
         ), report AS (
             SELECT grouped.*, BOOL_OR(missing_identity) OVER () AS has_unattributed,
+                   CASE WHEN NOT bool_or(input_tokens IS NULL) OVER () THEN (sum(input_tokens) OVER ())::bigint END AS report_input,
+                   CASE WHEN NOT bool_or(output_tokens IS NULL) OVER () THEN (sum(output_tokens) OVER ())::bigint END AS report_output,
                    (SUM(calls) OVER ())::bigint AS report_calls,
                    (SUM(total_tokens) OVER ())::bigint AS report_tokens
             FROM grouped
@@ -1557,6 +1605,8 @@ def _build_usage_sql(query: UsageStoreQuery) -> tuple[str, tuple[object, ...]]:
         _as_utc(query.end_at),
         _as_utc(query.as_of),
         query.limit + 1,
+        query.member_id,
+        query.instance_id,
     )
     return sql, params if after is None else (*params, after.bucket_start, after.member_id, after.instance_id)
 
@@ -1568,6 +1618,8 @@ def _parse_usage_row(row: Mapping[str, object], query: UsageStoreQuery) -> Usage
         organization_id=query.organization_id if query.group_by == "organization" else None,
         member_id=_OPT_STR_ADAPTER.validate_python(row.get("member_id")),
         instance_id=_OPT_STR_ADAPTER.validate_python(row.get("instance_id")),
+        input_tokens=_optional_count(row.get("input_tokens")),
+        output_tokens=_optional_count(row.get("output_tokens")),
         total_tokens=_INT_ADAPTER.validate_python(row.get("total_tokens", 0)),
         calls=_INT_ADAPTER.validate_python(row.get("calls", 0)),
     )

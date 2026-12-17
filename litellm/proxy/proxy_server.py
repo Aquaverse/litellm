@@ -12938,7 +12938,14 @@ async def _key_model_listing(
         unlisted_alias_targets(translated_entries, caller_aliases),
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
-    listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import allowed_models
+
+    enterprise: Final = await allowed_models(user_api_key_dict)
+    listed_entries: Final = tuple(
+        entry
+        for entry in translated_entries
+        if entry[0] not in verdict.hidden and (enterprise is None or entry[0] in enterprise)
+    )
     entries: Final = tuple(
         entry
         for entry in alias_listing_entries(
@@ -12948,7 +12955,7 @@ async def _key_model_listing(
                 listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
             ),
         )
-        if entry[0] not in verdict.hid
+        if entry[0] not in verdict.hid and (enterprise is None or entry[0] in enterprise)
     )
     return _KeyModelListing(
         rows=tuple(

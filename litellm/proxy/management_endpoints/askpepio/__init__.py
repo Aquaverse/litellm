@@ -13,3 +13,7 @@ __all__ = [
     "get_askpepio_service",
     "router",
 ]
+
+from .gateway_api import router as gateway_router
+
+router.include_router(gateway_router)

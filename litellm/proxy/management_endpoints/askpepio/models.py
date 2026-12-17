@@ -19,10 +19,28 @@ ADMIN_SUBJECT_TOKEN_TYP: Final = "ap-admin+jwt"
 REVOKE_CLIENT_ASSERTION_TYP: Final = "ap-revoke+jwt"
 
 PLATFORM_SCOPES: Final = frozenset({"org.create", "org.update", "team.manage", "org_admin.assign"})
-ORG_ADMIN_SCOPES: Final = frozenset({"usage.read", "member.manage", "instance.manage"})
+GATEWAY_SCOPES: Final = frozenset(
+    {
+        "gateway.privacy.read",
+        "gateway.privacy.write",
+        "gateway.privacy.test",
+        "gateway.audit.read",
+        "gateway.models.read",
+        "gateway.models.write",
+        "cost.read",
+        "cost.export",
+        "budget.read",
+        "budget.write",
+    }
+)
+ORG_ADMIN_SCOPES: Final = frozenset({"usage.read", "member.manage", "instance.manage"}) | GATEWAY_SCOPES
 CONSOLE_ALLOWED_SCOPES: Final = PLATFORM_SCOPES | ORG_ADMIN_SCOPES
-PROVISION_ALLOWED_SCOPES: Final = frozenset({"member.provision", "key.provision", "key.inspect", "key.status"})
-INSTANCE_SCOPED_PROVISION_SCOPES: Final = frozenset({"key.provision", "key.inspect", "key.status"})
+PROVISION_ALLOWED_SCOPES: Final = frozenset(
+    {"member.provision", "key.provision", "key.inspect", "key.status", "gateway.context", "gateway.preferences"}
+)
+INSTANCE_SCOPED_PROVISION_SCOPES: Final = frozenset(
+    {"key.provision", "key.inspect", "key.status", "gateway.context", "gateway.preferences"}
+)
 FORBIDDEN_SCOPES: Final = frozenset({"platform_admin.manage", "proxy_admin", "master", "root"})
 
 AdminRole: TypeAlias = Literal["platform_admin", "org_admin"]
@@ -31,6 +49,7 @@ OrganizationStatus: TypeAlias = Literal["active", "disabled"]
 InstanceKeyLifecycleStatus: TypeAlias = Literal["active", "paused", "revoked"]
 OrgAdminAction: TypeAlias = Literal["assign", "revoke"]
 OperationStatus: TypeAlias = Literal["pending", "succeeded", "failed"]
+UsageAlignment: TypeAlias = Literal["utc", "rolling"]
 UsageBucketLiteral: TypeAlias = Literal["2h", "24h", "window"]
 UsageGroupByLiteral: TypeAlias = Literal["member", "instance", "organization"]
 UsageCoverageLiteral: TypeAlias = Literal["complete", "partial"]
@@ -76,7 +95,7 @@ class UsageCursorPayload(BaseModel):
     bucket_start: AwareDatetime | None
     member_id: str | None
     instance_id: str | None
-    report_calls: int = Field(gt=0)
+    report_calls: int = Field(ge=0)
     report_tokens: int
 
 
@@ -844,6 +863,9 @@ class UsageStoreQuery(BaseModel):
     bucket: UsageBucketLiteral
     group_by: UsageGroupByLiteral
     limit: int = Field(default=100, ge=1, le=500)
+    alignment: UsageAlignment = "utc"
+    member_id: str | None = None
+    instance_id: str | None = None
     after: UsageCursorPayload | None = None
 
     @model_validator(mode="after")
@@ -865,6 +887,8 @@ class UsageRow(BaseModel):
     organization_id: str | None = None
     member_id: str | None = None
     instance_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
     total_tokens: int
     calls: int
 
@@ -879,6 +903,16 @@ class UsageStoreResult(BaseModel):
     has_unattributed_rows: bool
     report_calls: int
     report_tokens: int
+    report_input: int | None = None
+    report_output: int | None = None
+
+
+class UsageTotals(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    calls: int
+    total_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
 
 
 class UsageResponse(BaseModel):
@@ -887,6 +921,8 @@ class UsageResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     as_of: datetime
+    has_unattributed: bool = False
+    totals: UsageTotals | None = None
     coverage: UsageCoverageLiteral
     rows: tuple[UsageRow, ...]
     next_cursor: str | None = None

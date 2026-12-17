@@ -59,6 +59,11 @@ _TABLES: Final = (
     "AskPepio_InstanceKeyBinding",
     "AskPepio_Operation",
     "AskPepio_MgmtSession",
+    "AskPepio_AdminGrant",
+    "AskPepio_GatewayRevision",
+    "AskPepio_GatewayContext",
+    "AskPepio_GatewayCall",
+    "LiteLLM_OrganizationMembership",
 )
 _START: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _CUTOFF: Final = _START + timedelta(days=3)
@@ -220,3 +225,388 @@ async def test_late_spend_does_not_change_a_page_or_its_totals(
     assert (last.report_calls, last.report_tokens, last.has_more) == (3, 200, False)
     fresh: Final = await store.query_organization_usage(query.model_copy(update={"as_of": late + timedelta(seconds=1)}))
     assert (fresh.report_calls, fresh.report_tokens) == (6, 270)
+
+
+async def test_rolling_report_with_boundaries_filters_and_unknown_split(db: Prisma) -> None:
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    start: Final = _START + timedelta(minutes=27)
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "pc",
+            "key_id": "old",
+            "binding_version": 1,
+            "is_current": False,
+            "created_at": _START,
+        }
+    )
+    for minute, key in ((0, "old"), (120, "old"), (121, "old"), (240, "old"), (240, "other")):
+        at = start + timedelta(minutes=minute)
+        await db.litellm_spendlogs.create(
+            data={
+                "request_id": uuid4().hex,
+                "organization_id": "org",
+                "api_key": key,
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5,
+                "call_type": "completion",
+                "startTime": at,
+                "endTime": at,
+                "created_at": at,
+            }
+        )
+    query: Final = UsageStoreQuery(
+        organization_id="org",
+        start_at=start,
+        end_at=start + timedelta(hours=4),
+        as_of=_CUTOFF,
+        bucket="2h",
+        alignment="rolling",
+        member_id="alice",
+        instance_id="pc",
+        group_by="organization",
+    )
+    page: Final = await store.query_organization_usage(query)
+    assert (page.report_input, page.report_output, page.report_tokens, page.report_calls) == (6, 9, 15, 3)
+    assert [(r.bucket_start, r.bucket_end, r.calls) for r in page.rows] == [
+        (start, start + timedelta(hours=2), 1),
+        (start + timedelta(hours=2), start + timedelta(hours=4), 2),
+    ]
+    empty: Final = await store.query_organization_usage(query.model_copy(update={"member_id": "bob"}))
+    assert [r.calls for r in empty.rows] == [0, 0]
+    assert empty.report_calls == empty.report_tokens == 0
+
+
+async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import (
+        Context,
+        Manifest,
+        balances,
+        close_run,
+        entries,
+        manifests,
+        publish,
+        register,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
+        Budget,
+        Budgets,
+        Catalog,
+        ModelRule,
+        Privacy,
+        Revision,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_reports import export, task
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, Managed, Message, admit
+
+    monkeypatch.setenv(
+        "ASKPEPIO_CNY_RATES",
+        json.dumps(
+            {
+                "demo": {
+                    "version": "v1",
+                    "provider": "demo",
+                    "input_price": 40,
+                    "output_price": 60,
+                    "input_limit": 100,
+                    "output_limit": 100,
+                }
+            }
+        ),
+    )
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    await db.litellm_verificationtoken.create(
+        data={"token": "bound", "user_id": "alice", "organization_id": "org", "models": ["demo"]}
+    )
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "pc",
+            "key_id": "bound",
+            "binding_version": 1,
+            "created_at": _START,
+        }
+    )
+    conn: Final = store.gateway_reader()
+    for resource, body in (
+        ("privacy", Privacy(scope="all")),
+        ("models", Catalog(default="demo", models=(ModelRule(model="demo", name="test"),))),
+        (
+            "budgets",
+            Budgets(rules=(Budget(scope="organization", period="monthly", amount_micros=10000, mode="block"),)),
+        ),
+    ):
+        rev = Revision(operation_id=resource, expected_version=0)
+        saved = await publish(conn, "org", resource, "operator", rev, body)
+        assert await publish(conn, "org", resource, "operator", rev, body) == saved
+        with pytest.raises(HTTPException, match="revision_conflict"):
+            await publish(
+                conn, "org", resource, "operator", Revision(operation_id=uuid4().hex, expected_version=0), body
+            )
+    context: Final = Context(member_id="alice", instance_id="pc", agent_id="writer", request_id="one", run_id="job")
+    one: Final = await register(conn, "org", context)
+    two: Final = await register(conn, "org", context.model_copy(update={"request_id": "two"}))
+    with pytest.raises(HTTPException, match="context_conflict"):
+        await register(conn, "org", context.model_copy(update={"run_id": "other"}))
+    chat: Final = Chat(model="demo", messages=(Message(role="user", content="mail@example.org"),))
+    results: Final = await asyncio.gather(
+        *(admit(store, "org", "bound", chat, c) for c in (one, two)), return_exceptions=True
+    )
+    assert len([r for r in results if isinstance(r, HTTPException) and r.detail == "budget_exceeded"]) == 1, results
+    success: Final = next(r for r in results if isinstance(r, Managed))
+    assert "mail@example.org" not in success.messages[0].content
+    assert await success.display(success.messages[0].content) == "mail@example.org"
+    assert "mail@example.org" not in repr(success)
+    await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
+    assert await success.display(success.messages[0].content) == success.messages[0].content
+    assert (await balances(conn, "org"))[0].reserved == 10000
+    for state, prompt, completion in (("failure", 10, 0), ("success", 20, 30)):
+        await db.litellm_spendlogs.create(
+            data={
+                "request_id": uuid4().hex,
+                "litellm_call_id": success.call_id,
+                "organization_id": "org",
+                "api_key": "bound",
+                "total_tokens": prompt + completion,
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "status": state,
+                "model": "demo",
+                "call_type": "completion",
+                "startTime": _START,
+                "endTime": _START,
+            }
+        )
+    rows: Final = await entries(conn, "org", runs=("job",))
+    assert rows == await entries(conn, "org", runs=("job",))
+    assert not await entries(conn, "elsewhere", runs=("job",))
+    assert "mail@example.org" not in str(rows)
+    assert "cost" not in task("job", rows, False)
+    assert task("job", rows, True)["usage_status"] == "partial"
+    manifest: Final = Manifest(member_id="alice", instance_id="pc", agent_id="writer", request_ids=("one", "two"))
+    await close_run(conn, "org", "job", manifest, Revision(expected_version=0, operation_id="close"))
+    closed: Final = await manifests(conn, "org", ("job",))
+    assert closed == {"job": manifest}
+    assert task("empty", (), True, manifest=manifest.model_copy(update={"request_ids": ()}))["total_tokens"] == 0
+    assert task("unknown", (), True)["total_tokens"] is None
+    summary: Final = task("job", rows, True, manifest=closed["job"])
+    assert summary["usage_status"] == "complete"
+    assert summary["total_tokens"] == 60 and summary["attempt_count"] == 2 and summary["denied_count"] == 1
+    assert summary["cost"] == {
+        "currency": "CNY",
+        "settled_micros": 2600,
+        "pending_estimate_micros": 0,
+        "pending_count": 0,
+        "charged_request_count": 1,
+        "billable_tokens": 50,
+        "status": "settled",
+    }
+    assert "0.002600" in export(rows)
+    balance: Final = (await balances(conn, "org"))[0]
+    assert (balance.spent, balance.reserved, balance.available) == (2600, 0, 7400)
+
+
+async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from litellm.proxy.management_endpoints.askpepio import get_askpepio_auth_service, router
+    from litellm.proxy.management_endpoints.askpepio.gateway_api import runtime_store
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    config: Final = load_askpepio_config({})
+    scopes: Final = ("usage.read", "gateway.privacy.write", "gateway.privacy.test")
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    await store.ensure_org_admin_grant(
+        issuer="issuer", subject="admin", litellm_user_id="admin/operator", scopes=scopes
+    )
+    await store.upsert_organization_membership(user_id="admin/operator", organization_id="org", user_role="org_admin")
+    bearer: Final = secrets.token_urlsafe(32)
+    await store.create_mgmt_session(
+        MgmtSessionCreate(
+            token_hash=sha256_hex(bearer),
+            jti="jti",
+            client_id=config.console_client_id,
+            issuer="issuer",
+            subject="admin",
+            litellm_user_id="admin/operator",
+            sid="session",
+            org_id="org",
+            scopes=scopes,
+            expires_at=_CUTOFF,
+        )
+    )
+    verifier: Final = AskPepioJwtVerifier(config=config, replay_store=RedisReplayStore(None))
+    auth: Final = AskPepioAuthService(config=config, verifier=verifier, store=store, clock=_START.timestamp)
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[runtime_store] = lambda: store
+    app.dependency_overrides[get_askpepio_auth_service] = lambda: auth
+    base: Final = "/management/v1/askpepio/organizations/org"
+    url: Final = base + "/gateway/privacy"
+    payload: Final = {
+        "operation_id": "edit",
+        "expected_version": 0,
+        "privacy": {"scope": "attachments", "keywords": [{"rule_id": "k", "term": "星辰计划", "mandatory": True}]},
+    }
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers={"Authorization": f"Bearer {bearer}"}
+    ) as http:
+        monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
+        assert (await http.put(url, json=payload)).status_code == 503
+        monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+        assert (await http.put(url.replace("/org/", "/other/"), json=payload)).status_code == 403
+        saved = await http.put(url, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert (await http.put(url, json=payload)).json() == saved.json()
+        assert (await http.put(url, json={**payload, "operation_id": "late"})).status_code == 409
+        sample = await http.post(
+            url + "/test", json={"body": "星 辰　计划 public@test.org", "attachment": "file@test.org"}
+        )
+        assert sample.status_code == 200
+        assert "public@test.org" in sample.text and "file@test.org" not in sample.text and "星" not in sample.text
+        blocked = await http.post(url + "/test", json={"body": "API_KEY=" + "synthetic"})
+        assert blocked.json()["blocked"] and "synthetic" not in blocked.text
+        report = await http.get(base + "/task-runs/missing/usage")
+        assert report.status_code == 200 and "cost" not in report.json() and report.json()["total_tokens"] is None
+        assert (await http.get(base + "/budgets")).status_code == 403
+        assert (await http.get(url)).status_code == 403
+        assert await db.query_raw('SELECT count(*) AS n FROM "AskPepio_GatewayCall"') == [{"n": 0}]
+
+
+async def test_multimodel_run_reconciles_receipts_with_original_prices(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The design's three-call run pays once per request, even after a price change."""
+    import json
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import (
+        Context,
+        Manifest,
+        close_run,
+        entries,
+        publish,
+        register,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
+        Catalog,
+        ModelRule,
+        Privacy,
+        Revision,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_reports import task
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, Message, admit
+
+    monkeypatch.setenv(
+        "ASKPEPIO_CNY_RATES",
+        json.dumps(
+            {
+                name: {
+                    "version": "v1",
+                    "provider": "demo",
+                    "input_price": p,
+                    "output_price": c,
+                    "input_limit": 4096,
+                    "output_limit": 1024,
+                }
+                for name, p, c in (("full", 20, 80), ("mini", 4, 16))
+            }
+        ),
+    )
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    conn: Final = store.gateway_reader()
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    await store.upsert_organization_membership(user_id="alice", organization_id="org", user_role="internal_user")
+    await store.upsert_organization_membership(user_id="bob", organization_id="org", user_role="internal_user")
+    await db.litellm_verificationtoken.create(
+        data={"token": "bound", "user_id": "alice", "organization_id": "org", "models": ["full", "mini", "private"]}
+    )
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "pc",
+            "key_id": "bound",
+            "binding_version": 1,
+            "created_at": _START,
+        }
+    )
+    catalog: Final = Catalog(
+        default="mini",
+        models=(
+            ModelRule(model="full", name="Full", members=("alice",)),
+            ModelRule(model="mini", name="Mini"),
+            ModelRule(model="private", name="Private", members=("bob",)),
+        ),
+    )
+    await publish(conn, "org", "models", "admin", Revision(expected_version=0, operation_id="models"), catalog)
+    await publish(
+        conn, "org", "privacy", "admin", Revision(expected_version=0, operation_id="privacy"), Privacy(scope="all")
+    )
+    messages: Final = (Message(role="user", content="synthetic"),)
+    with pytest.raises(HTTPException, match="outside_model_scope"):
+        await admit(store, "org", "bound", Chat(model="private", messages=messages), None)
+    for name, model, prompt, completion in (
+        ("a", "full", 3248, 612),
+        ("b", "mini", 2000, 500),
+        ("c", "mini", 1000, 200),
+    ):
+        ctx = Context(member_id="alice", instance_id="pc", agent_id="writer", request_id=name, run_id="example")
+        cid = await register(conn, "org", ctx)
+        chat = Chat(model=model, messages=messages)
+        accepted = await admit(store, "org", "bound", chat, cid)
+        with pytest.raises(HTTPException, match="request_already_admitted"):
+            await admit(store, "org", "bound", chat, cid)
+        await db.litellm_spendlogs.create(
+            data={
+                "request_id": uuid4().hex,
+                "litellm_call_id": accepted.call_id,
+                "organization_id": "org",
+                "api_key": "bound",
+                "total_tokens": prompt + completion,
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "status": "success",
+                "model": model,
+                "call_type": "completion",
+                "startTime": _START,
+                "endTime": _START,
+            }
+        )
+    monkeypatch.delenv("ASKPEPIO_CNY_RATES")
+    manifest: Final = Manifest(member_id="alice", instance_id="pc", agent_id="writer", request_ids=("a", "b", "c"))
+    await close_run(conn, "org", "example", manifest, Revision(expected_version=0, operation_id="close"))
+    rows: Final = await entries(conn, "org", runs=("example",))
+    report: Final = task("example", rows, True, limit=1, manifest=manifest)
+    assert report["usage_status"] == "complete" and report["total_tokens"] == 7560
+    assert {row.request_id: row.amount for row in rows} == {"a": 113920, "b": 16000, "c": 7200}
+    assert report["cost"] == {
+        "currency": "CNY",
+        "settled_micros": 137120,
+        "pending_estimate_micros": 0,
+        "pending_count": 0,
+        "charged_request_count": 3,
+        "billable_tokens": 7560,
+        "status": "settled",
+    }
+    assert "snapshot" not in str(task("example", rows, False, manifest=manifest))

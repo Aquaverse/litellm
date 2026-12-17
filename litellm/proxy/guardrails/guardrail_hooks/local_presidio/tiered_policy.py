@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import IntEnum
@@ -11,6 +11,7 @@ from typing import Final
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
+from litellm.proxy.guardrails.keyword_match import SearchText
 
 from .config import LocalPresidioConfig
 from .errors import PolicyRelaxationFailure, TaskFidelityPausedFailure, raise_guardrail_blocked
@@ -827,17 +828,41 @@ def detect_custom_category_spans(
 ) -> tuple[SpanTuple, ...]:
     if not policy.enabled:
         return ()
-    found: Final[list[SpanTuple]] = []  # mutable-ok: collects keyword spans for custom categories
-    for tier in (policy.tenant, policy.app, policy.request):
-        if tier is None:
-            continue
-        for rule in tier.custom_categories:
-            for kw in rule.keywords:
-                if not kw:
-                    continue
-                for m in re.finditer(re.escape(kw), text, re.IGNORECASE):
-                    found.append((m.start(), m.end(), rule.category, 0.95))
-    return tuple(found)
+
+    def spans() -> Iterator[SpanTuple]:
+        search: Final = SearchText.from_text(text)
+        for tier in (policy.tenant, policy.app, policy.request):
+            if tier is not None:
+                for rule in tier.custom_categories:
+                    for kw in rule.keywords:
+                        for start, end in search.matches(kw):
+                            yield start, end, rule.category, 0.95
+
+    return tuple(spans())
+
+
+def _policy_spans(seg: TextSegment, policy: EffectiveRequestPolicy) -> tuple[tuple[int, int, str, PolicyAction], ...]:
+    merged: Final[list[tuple[int, int, str, PolicyAction]]] = []  # mutable-ok: coalesce intersecting source intervals
+    for start, end, category, _ in sorted(seg.spans, key=lambda span: (span[0], -span[1])):
+        action = resolve_effective_action(policy, category=category, field_path=seg.field_path, text_context=seg.text)
+        if action == PolicyAction.PAUSE:
+            raise_guardrail_blocked(
+                TaskFidelityPausedFailure(
+                    f"Policy paused transmission of '{category}'",
+                    field_path=seg.field_path,
+                    policy_version=policy.policy_version,
+                )
+            )
+        if merged and merged[-1][1] > start:
+            left, right, prior, old = merged[-1]
+            strictest = max(old, action)
+            if end > right and prior != category and strictest != PolicyAction.ALLOW_RAW:
+                merged[-1] = (left, end, prior, PolicyAction.DELETE)
+            else:
+                merged[-1] = (left, max(right, end), category if action > old else prior, strictest)
+        else:
+            merged.append((start, end, category, action))
+    return tuple(merged)
 
 
 def _partial_mask_value(raw: str) -> str:
@@ -886,29 +911,15 @@ def apply_segment_with_policy(
     anonymizer: ConversationAnonymizer,
     policy: EffectiveRequestPolicy,
 ) -> tuple[str, tuple[str, ...]]:
-    ordered: Final = sorted(seg.spans, key=lambda sp: (sp[0], sp[1]))
+    ordered: Final = _policy_spans(seg, policy)
     cursor = 0  # rebind-ok: scans original text left-to-right
     pieces: Final[list[str]] = []  # mutable-ok: assembles transformed segment text
     actions_used: Final[list[str]] = []  # mutable-ok: records non-raw policy actions
-    for start, end, entity_type, _score in ordered:
+    for start, end, entity_type, action in ordered:
         if start < cursor or start >= end:
             continue
         pieces.append(seg.text[cursor:start])
         raw_val = seg.text[start:end]
-        action = resolve_effective_action(
-            policy,
-            category=entity_type,
-            field_path=seg.field_path,
-            text_context=seg.text,
-        )
-        if action == PolicyAction.PAUSE:
-            raise_guardrail_blocked(
-                TaskFidelityPausedFailure(
-                    f"Policy paused transmission of '{entity_type}'",
-                    field_path=seg.field_path,
-                    policy_version=policy.policy_version,
-                )
-            )
         if action == PolicyAction.ALLOW_RAW:
             pieces.append(raw_val)
             actions_used.append(f"allow_raw:{entity_type}")

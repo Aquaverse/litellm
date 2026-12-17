@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import io
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -739,3 +738,29 @@ async def test_pdf_and_multimodal_fail_closed_hazards() -> None:
         await leak_guardrail.async_pre_call_hook(user_api_key_dict=user, data=leak_req)
     assert leak_exc.value.status_code == 400
     assert leak_exc.value.detail["code"] == "pdf_residual_detected"
+
+
+@pytest.mark.asyncio
+async def test_spaced_longer_block_cannot_be_hidden_by_shorter_match_or_ner() -> None:
+    guardrail: Final = _make_wave1_guardrail(ner_phrases={"星 辰": "PERSON"})
+    with pytest.raises(HTTPException, match="paused"):
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={
+                "model": "test",
+                "messages": [{"role": "user", "content": "星 辰　计\u200b划预算"}],
+                "metadata": {
+                    "tenant_privacy_policy": {
+                        "version": "demo",
+                        "custom_categories": [
+                            {"category": "PROJECT", "level": "L3", "keywords": ["星辰计划"]},
+                            {"category": "BUDGET", "level": "L3", "keywords": ["星辰计划预算"]},
+                        ],
+                        "rules": [
+                            {"category": "PROJECT", "action": "pseudonymize"},
+                            {"category": "BUDGET", "action": "pause"},
+                        ],
+                    }
+                },
+            },
+        )

@@ -38,6 +38,7 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     TeamPutRequest,
     TeamPutResponse,
     TokenExchangeResponse,
+    UsageAlignment,
     UsageBucketLiteral,
     UsageGroupByLiteral,
     UsageResponse,
@@ -452,6 +453,10 @@ async def get_usage(
     from_at: Annotated[datetime, Query(alias="from")],
     to_at: Annotated[datetime, Query(alias="to")],
     service: Annotated[AskPepioService, Depends(get_askpepio_service)],
+    alignment: Annotated[UsageAlignment, Query()] = "utc",
+    as_of: Annotated[datetime | None, Query()] = None,
+    member_id: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    instance_id: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
     bucket: Annotated[UsageBucketLiteral, Query()] = "24h",
     group_by: Annotated[UsageGroupByLiteral, Query()] = "instance",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
@@ -460,6 +465,7 @@ async def get_usage(
 ) -> UsageResponse | JSONResponse:
     """Aggregate deduplicated organization usage attributed to members and device instances.
 
+    Pass the returned as_of timestamp to related queries to exclude later arrivals.
     Reuse next_cursor with the same organization, time range, bucket and grouping.
     If the report totals change during pagination, discard earlier pages and restart
     without a cursor after a 409 usage_snapshot_changed response.
@@ -470,6 +476,10 @@ async def get_usage(
             org_id=org_id,
             start_at=from_at,
             end_at=to_at,
+            alignment=alignment,
+            snapshot_at=as_of,
+            member_id=member_id,
+            instance_id=instance_id,
             bucket=bucket,
             group_by=group_by,
             limit=limit,

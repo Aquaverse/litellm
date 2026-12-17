@@ -1,0 +1,277 @@
+"""Admission and display-only restoration for opt-in managed text chat."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from collections.abc import AsyncGenerator, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Final, Literal, Self
+from uuid import uuid4
+
+from fastapi import HTTPException, Request
+from pydantic import Field, TypeAdapter, ValidationError, model_validator
+
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.utils import ModelResponse
+
+from .gateway_api import runtime_store
+from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
+from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source, protect
+from .store import PrismaAskPepioStore
+
+
+def enabled(auth: UserAPIKeyAuth) -> bool:
+    if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        return False
+    metadata: Final = as_str_mapping(getattr(auth, "metadata", None))
+    return bool(metadata and metadata.get("askpepio_instance_id"))
+
+
+def check_route(auth: UserAPIKeyAuth, route: str, method: str) -> None:
+    if enabled(auth) and (method, route.rstrip("/")) not in (
+        ("GET", "/v1/models"),
+        ("GET", "/models"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/chat/completions"),
+    ):
+        raise HTTPException(403, "unsupported_managed_route")
+
+
+async def allowed_models(auth: UserAPIKeyAuth) -> frozenset[str] | None:
+    if not enabled(auth):
+        return None
+    db: Final = runtime_store().gateway_reader()
+    org: Final = auth.org_id or ""
+    identity, _ = await resolve(db, org, auth.api_key or auth.token or "", None)
+    settings: Final = await revision(db, org, "models")
+    if not settings.version:
+        return frozenset()
+    return frozenset(m.model for m in Catalog.model_validate(settings.payload).models if m.allows(identity.member_id))
+
+
+class Message(Contract):
+    role: Literal["user", "assistant", "system", "developer"]
+    content: str = Field(max_length=150000)
+
+
+class Chat(Contract):
+    messages: tuple[Message, ...] = Field(min_length=1, max_length=512)
+    model: str = Field(min_length=1, max_length=256)
+    stream: bool = False
+    temperature: float | None = None
+    top_p: float | None = None
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_completion_tokens: int | None = Field(default=None, gt=0)
+    n: Literal[1] = 1
+    stream_options: Mapping[Literal["include_usage"], bool] | None = None
+
+    @model_validator(mode="after")
+    def validate_size(self) -> Self:
+        if sum(len(m.content) for m in self.messages) > 200000:
+            raise ValueError("Text limit exceeded")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class Managed:
+    call_id: str
+    model: str
+    messages: tuple[Message, ...] = field(repr=False)
+    restore: Mapping[str, str] = field(repr=False)
+    store: PrismaAskPepioStore = field(repr=False)
+    key: str = field(repr=False)
+    preference_key: str | None
+    output_limit: int | None = None
+
+    def sanitized(self) -> Mapping[str, object]:
+        return {
+            "messages": [m.model_dump() for m in self.messages],
+            "disable_fallbacks": True,
+            **({"max_tokens": self.output_limit} if self.output_limit else {}),
+            "metadata": {"turn_off_message_logging": True},
+        }
+
+    async def display(self, text: str) -> str:
+        if "[" not in text or not self.restore:
+            return text
+        if not await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key):
+            return text
+        return re.sub(r"\[[A-Z]+_[0-9a-f]{20}_\d+\]", lambda m: self.restore.get(m[0], m[0]), text)
+
+    async def restored(self, response: ModelResponse) -> ModelResponse:
+        copy: Final = response.model_copy(deep=True)
+        for choice in copy.choices:
+            if isinstance(choice.message.content, str):
+                choice.message.content = await self.display(choice.message.content)
+        return copy
+
+    async def stream(self, source: AsyncGenerator[str | bytes, None]) -> AsyncGenerator[str | bytes, None]:
+        pending = ""  # rebind-ok: possible split placeholder, one choice only
+        try:
+            async for chunk in source:
+                line = chunk.decode() if isinstance(chunk, bytes) else chunk
+                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                    yield chunk
+                    continue
+                event = TypeAdapter(dict[str, object]).validate_json(line[5:])
+                choices = event.get("choices")
+                if not choices:
+                    yield chunk
+                    continue
+                parts = TypeAdapter(tuple[Mapping[str, object], ...]).validate_python(choices)
+                delta = TypeAdapter(Mapping[str, object]).validate_python(parts[0].get("delta") or {})
+                content = delta.get("content")
+                if not isinstance(content, str) and not pending:
+                    yield chunk
+                    continue
+                value = pending + (content if isinstance(content, str) else "")
+                i = value.rfind("[")
+                cut = (
+                    i
+                    if i >= 0
+                    and not parts[0].get("finish_reason")
+                    and any(code.startswith(value[i:]) and code != value[i:] for code in self.restore)
+                    else len(value)
+                )
+                pending = value[cut:]
+                updated = {**parts[0], "delta": {**delta, "content": await self.display(value[:cut])}}
+                yield "data: " + json.dumps({**event, "choices": [updated]}) + "\n\n"
+        finally:
+            await source.aclose()
+
+
+def current(request: Request) -> Managed | None:
+    item: Final = getattr(request.state, "enterprise_admission", None)
+    return item if isinstance(item, Managed) else None
+
+
+async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
+    if not enabled(auth):
+        return None
+    if current(request):
+        raise HTTPException(403, "managed_routing_retry")
+    try:
+        chat: Final = Chat.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise HTTPException(422, "managed_text_chat_required") from exc
+    result: Final = await admit(
+        runtime_store(),
+        auth.org_id or "",
+        auth.api_key or auth.token or "",
+        chat,
+        request.headers.get("x-askpepio-context"),
+    )
+    request.state.enterprise_admission = result  # rebind-ok: retain request-local restore map
+    return result
+
+
+async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None) -> Managed:
+    call_id: Final = str(uuid4())
+    async with store.gateway_transaction(org) as db:
+        owner, context = await resolve(db, org, key, context_id)
+        model_config: Final = await revision(db, org, "models")
+        policy: Final = await revision(db, org, "privacy")
+        if not model_config.version or not policy.version:
+            raise HTTPException(403, "gateway_not_configured")
+        catalog: Final = Catalog.model_validate(model_config.payload)
+        model: Final = next((m for m in catalog.models if m.model == chat.model), None)
+        privacy: Final = Privacy.model_validate(policy.payload)
+        pref_key: Final = context.preference_key() if context else None
+        saved: Final = await revision(db, org, pref_key) if pref_key else Settings()
+        prefs: Final = Preferences.model_validate(saved.payload)
+        digest: Final = hashlib.sha256(
+            json.dumps(
+                [m.model_dump() for m in chat.messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        if context and context.messages_sha256 and context.messages_sha256 != digest:
+            raise HTTPException(403, "source_mismatch")
+        if context and any(i < 0 or i >= len(chat.messages) for i in context.attachments):
+            raise HTTPException(422, "invalid_attachment_index")
+        sources: Final[tuple[Source, ...]] = tuple(
+            ("attachment" if i in context.attachments else "body")
+            if context and context.messages_sha256
+            else ("attachment" if privacy.scope == "attachments" or prefs.attachment_opt_in else "body")
+            for i in range(len(chat.messages))
+        )
+        start: Final = time.monotonic()
+        protected: Final = protect(
+            tuple((src, m.content) for src, m in zip(sources, chat.messages, strict=True)), privacy, prefs
+        )
+        elapsed: Final = round((time.monotonic() - start) * 1000)
+        options: Final[tuple[Source, ...]] = ("body", "attachment")
+        effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
+        outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
+        rate: Final = rates().get(chat.model)
+        bound: Final = chat.max_completion_tokens or chat.max_tokens
+        if chat.max_tokens and chat.max_completion_tokens:
+            raise HTTPException(422, "conflicting_output_limits")
+        if rate and bound and bound > rate.output_limit:
+            raise HTTPException(422, "output_limit")
+        # Bound the rewritten UTF-8 payload, including a framing allowance.
+        # Provider-specific token ceilings must also be enforced on the approved route.
+        input_bound: Final = 8 + sum(len(text.encode()) + 12 for text in protected.texts)
+        reserve: Final = rate.price(rate.input_limit, bound or rate.output_limit) if rate else None
+        reason: Final = (
+            "model_disabled"
+            if not model or not model.enabled
+            else "outside_model_scope"
+            if not model.allows(owner.member_id)
+            else "privacy_blocked"
+            if protected.blocked
+            else "input_limit"
+            if rate and input_bound > rate.input_limit
+            else await denial(db, org, owner.member_id, chat.model, model.daily_limit, reserve)
+        )
+        entry: Final = Entry(
+            call_id=call_id,
+            org_id=org,
+            member_id=owner.member_id,
+            instance_id=owner.instance_id,
+            agent_id=context.agent_id if context else None,
+            run_id=context.run_id if context else None,
+            request_id=context.request_id if context else call_id,
+            model=chat.model,
+            created_at=datetime.now(timezone.utc),
+            status="blocked" if reason == "privacy_blocked" else "denied" if reason else "pending",
+            reserved=0 if reason else reserve or 0,
+            amount=None,
+            usage=None,
+            snapshot=Snapshot(
+                rate=rate, model_name=model.name if model else chat.model, catalog_version=model_config.version
+            ),
+            audit={
+                "scope": privacy.scope,
+                "version": policy.version,
+                "preference_version": saved.version,
+                "check_ms": elapsed,
+                "effective": effective,
+                "source_verified": bool(context and context.messages_sha256),
+                "reason": reason,
+                "outcome": "blocked" if protected.blocked else outcome,
+                "sources": sorted({hit.source for hit in protected.hits}),
+                "hits": [hit.model_dump() for hit in protected.hits[:200]],
+                "count": sum(h.count for h in protected.hits),
+            },
+        )
+        await record(db, entry)
+    if reason:
+        if reason == "input_limit":
+            raise HTTPException(422, reason)
+        raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason)
+    return Managed(
+        call_id,
+        chat.model,
+        tuple(Message(role=m.role, content=text) for m, text in zip(chat.messages, protected.texts, strict=True)),
+        protected.restore,
+        store,
+        key,
+        pref_key,
+        rate.output_limit if rate and not bound else None,
+    )

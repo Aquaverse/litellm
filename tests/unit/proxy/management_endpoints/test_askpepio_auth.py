@@ -1361,6 +1361,21 @@ class TestAskPepioTokenExchangeAndRevocation:
             org_id=ORG_ID,
         )
         assert caller.org_id == ORG_ID
+        with pytest.raises(AskPepioAuthError) as denied:
+            await _exchange_for("cost.read")
+        assert denied.value.status_code == 403
+        auth_harness.store.admin_grants[(TRUSTED_ISSUER, ADMIN_ID)] = _make_grant(
+            role="org_admin", scopes=("cost.read",), status="active"
+        )
+        billing: Final = await _exchange_for("cost.read")
+        auth_harness.store.admin_grants[(TRUSTED_ISSUER, ADMIN_ID)] = _make_grant(
+            role="org_admin", scopes=(), status="active"
+        )
+        with pytest.raises(AskPepioAuthError) as revoked:
+            await auth_harness.service.authenticate_bearer(
+                f"Bearer {billing}", required_scopes=("cost.read",), org_id=ORG_ID
+            )
+        assert revoked.value.status_code == 403
 
     @pytest.mark.parametrize(
         ("status", "provision_enabled"),
