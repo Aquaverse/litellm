@@ -14,6 +14,9 @@ from PIL import Image
 
 import custom_presidio
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+    initialize_standard_callback_dynamic_params,
+)
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
@@ -57,6 +60,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
 )
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, SupportedGuardrailIntegrations
 from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.utils import get_non_default_completion_params
 
 
 class _StubAnalyzer:
@@ -392,7 +396,9 @@ async def test_pre_call_post_call_logging_and_tool_restore_authorization() -> No
     assert fake_person in orig_choices[0]["message"]["content"]
     assert "Alice Woods" not in orig_choices[0]["message"]["content"]
 
-    assert req["standard_callback_dynamic_params"] == {"turn_off_message_logging": True}
+    assert "standard_callback_dynamic_params" not in req
+    assert get_non_default_completion_params(req) == {"messages": req["messages"]}
+    assert initialize_standard_callback_dynamic_params(req).get("turn_off_message_logging") is True
     assert "served_output_texts" not in scrubbed_kwargs
     scrubbed_details: Final = scrubbed_kwargs["model_call_details"]
     assert isinstance(scrubbed_details, dict) and "served_output_texts" not in scrubbed_details
@@ -1070,12 +1076,11 @@ async def test_dual_check_union_confidence_completeness_version_and_symmetric_co
             model_replacement_provider=None,
         ),
     )
-    with pytest.raises(HTTPException) as low_exc:
-        await low_conf_guardrail.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Alice Woods"}]})
-    assert low_exc.value.status_code == 400
-    assert isinstance(low_exc.value.detail, dict)
-    assert low_exc.value.detail["code"] == "low_confidence_detection"
-    assert low_exc.value.detail["status"] == "paused"
+    low_sem_req: dict[str, object] = {
+        "messages": [{"role": "user", "content": "Alice Woods"}],
+    }
+    await low_conf_guardrail.async_pre_call_hook(data=low_sem_req)
+    assert _first_message_text(low_sem_req) == "Alice Woods"
 
     for bad_classifier in (
         _StubSemanticClassifier(complete=False),
@@ -1155,18 +1160,22 @@ async def test_dual_check_union_confidence_completeness_version_and_symmetric_co
     standalone_low_g: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true", min_confidence_threshold=0.70),
         dependencies=LocalPresidioDependencies(
-            analyzer=_ScoredAnalyzer((DetectedEntity(start=8, end=19, entity_type="PERSON", score=0.45),)),
+            analyzer=_ScoredAnalyzer(
+                (
+                    DetectedEntity(start=0, end=27, entity_type="PERSON", score=0.45),
+                    DetectedEntity(start=8, end=19, entity_type="PERSON", score=0.85),
+                )
+            ),
             semantic_classifier=_StubSemanticClassifier(),
             model_replacement_provider=None,
         ),
     )
-    with pytest.raises(HTTPException) as rule_low_exc:
-        await standalone_low_g.async_pre_call_hook(
-            data={"messages": [{"role": "user", "content": "Contact Alice Woods"}]}
-        )
-    assert rule_low_exc.value.status_code == 400
-    assert isinstance(rule_low_exc.value.detail, dict)
-    assert rule_low_exc.value.detail["code"] == "low_confidence_detection"
+    low_rule_req: dict[str, object] = {
+        "messages": [{"role": "user", "content": "Contact Alice Woods shortly"}],
+    }
+    await standalone_low_g.async_pre_call_hook(data=low_rule_req)
+    assert "Alice Woods" not in _first_message_text(low_rule_req)
+    assert _first_message_text(low_rule_req).startswith("Contact ")
 
     shadowed_rule_g: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true", min_confidence_threshold=0.70),
@@ -1308,7 +1317,7 @@ async def test_router_fallback_skips_non_compliant_deployment_with_zero_calls_an
         ),
     )
 
-    api_key_dummy: Final = "-".join(("unit", "router", "key"))
+    api_key_dummy: Final = _build_runtime_api_secret()
     router: Final = Router(
         model_list=[
             {
@@ -1427,3 +1436,769 @@ async def test_router_fallback_skips_non_compliant_deployment_with_zero_calls_an
             metadata={"allowed_regions": ["eu"], "no_retention": True, "require_privacy_authorization": True},
         )
     assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_virtual_key_secret_fields_and_transport_credentials_do_not_trip_l4_isolation() -> None:
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=_StubAnalyzer({"Alice Woods": "PERSON"})),
+    )
+    auth_scheme: Final = "".join(("Bear", "er"))
+    virtual_key: Final = _build_runtime_api_secret()
+    upstream_key: Final = f"{_build_runtime_api_secret()}upstream"
+    prompt_secret: Final = f"{_build_runtime_api_secret()}prompt"
+    auth_header: Final = f"{auth_scheme} {virtual_key}"
+    raw_headers: Final[dict[str, str]] = {"authorization": auth_header}
+    req_data: dict[str, object] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": f"Reach Alice Woods using {prompt_secret}"}],
+        "secret_fields": {"raw_headers": raw_headers},
+        "litellm_metadata": {"headers": {"authorization": auth_header}},
+        "api_key": upstream_key,
+        "provider_specific_header": {"custom_llm_provider": "openai", "extra_headers": {"x-api-key": upstream_key}},
+    }
+
+    await guardrail.async_pre_call_hook(user_api_key_dict=UserAPIKeyAuth(team_id="team-vk"), data=req_data)
+    outbound: Final = _first_message_text(req_data)
+    assert prompt_secret not in outbound
+    assert "[REDACTED:API_KEY]" in outbound
+    assert "Alice Woods" not in outbound
+    assert raw_headers["authorization"] == auth_header
+    assert req_data["api_key"] == upstream_key
+    assert get_non_default_completion_params(req_data) == {"model": "gpt-4o", "messages": req_data["messages"]}
+    assert initialize_standard_callback_dynamic_params(req_data).get("turn_off_message_logging") is True
+
+    leaked_nested_data: dict[str, object] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "unextracted_extension": {"api_key": _build_runtime_api_secret()},
+    }
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-vk"),
+            data=leaked_nested_data,
+        )
+    assert exc_info.value.status_code == 400
+    assert isinstance(exc_info.value.detail, dict)
+    assert exc_info.value.detail.get("code") == "l4_isolation_failed"
+
+
+@pytest.mark.asyncio
+async def test_remote_presidio_onnx_chunks_large_openclaw_payload_skips_metadata_and_recovers_boundary_spans() -> None:
+    from litellm.types.utils import ModelResponse
+
+    max_chunk: Final = 320
+    observed_chunks: list[str] = []  # mutable-ok: records chunk payloads sent to remote ONNX endpoint
+
+    def handle_chunked(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content.decode("utf-8"))
+        chunk_text: Final = str(body["text"])
+        if len(chunk_text) > max_chunk:
+            raise httpx.ReadTimeout("The read operation timed out")
+        observed_chunks.append(chunk_text)
+        rows: list[dict[str, object]] = []  # mutable-ok: builds mock NER span list for current chunk
+        for target, entity_type in (
+            ("Alice Woods", "PERSON"),
+            ("Alice", "PERSON"),
+            ("王建国", "PERSON"),
+            ("alice.woods@example.org", "EMAIL_ADDRESS"),
+        ):
+            pos = chunk_text.find(target)
+            while pos >= 0:
+                rows.append(
+                    {
+                        "entity_type": entity_type,
+                        "start": pos,
+                        "end": pos + len(target),
+                        "score": 0.96 if target != "Alice" else 0.75,
+                    }
+                )
+                pos = chunk_text.find(target, pos + 1)
+        return httpx.Response(200, json=rows)
+
+    skill_metadata: Final = (
+        "<available_skills><skill><name>read</name><description>"
+        + ("Read workspace files safely without network calls. " * 40)
+        + "</description><location>/workspace/.agents/skills/read/SKILL.md</location></skill></available_skills>"
+    )
+    compacted_sys: Final = (
+        "<conversation>[system]: "
+        + ("Internal OpenClaw system policy block. " * 40)
+        + "\n[user]: Please check the latest report.</conversation>"
+    )
+    prefix_pad: Final = "x" * 314
+    tool_output: Final = (
+        f"{prefix_pad} Contact Alice Woods for approval; "
+        + ("log_entry=ok " * 45)
+        + "\n项目负责人王建国，联系邮箱 alice.woods@example.org"
+    )
+    assert len(tool_output) > max_chunk * 3
+
+    cfg: Final = LocalPresidioConfig.from_env(
+        {
+            "pii_replace_enable": True,
+            "remote_analyzer_url": "http://127.0.0.1:5001",
+            "remote_analyzer_chunk_chars": max_chunk,
+        }
+    )
+    remote_analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url=cfg.remote_analyzer_url,
+        max_chunk_chars=cfg.remote_analyzer_chunk_chars,
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_chunked))),
+    )
+    guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=remote_analyzer,
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+
+    req: dict[str, object] = {  # mutable-ok: multi-message OpenClaw chat payload
+        "messages": [
+            {"role": "user", "content": f"{skill_metadata}\n{compacted_sys}"},
+            {"role": "tool", "tool_call_id": "call_read_1", "content": tool_output},
+        ]
+    }
+    await guardrail.async_pre_call_hook(data=req)
+
+    assert observed_chunks
+    assert all(len(ch) <= max_chunk for ch in observed_chunks)
+    assert all("Read workspace files safely" not in ch for ch in observed_chunks)
+    assert all("Internal OpenClaw system policy block" not in ch for ch in observed_chunks)
+
+    outbound_msgs: Final = req["messages"]
+    assert isinstance(outbound_msgs, list)
+    tool_msg: Final = outbound_msgs[1]
+    assert isinstance(tool_msg, dict)
+    masked_tool: Final = str(tool_msg["content"])
+    for raw_val in ("Alice Woods", "王建国", "alice.woods@example.org"):
+        assert raw_val not in masked_tool
+
+    fake_reply: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": masked_tool}}])
+    restored: Final = await guardrail.async_post_call_success_hook(
+        data=req,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=fake_reply,
+    )
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == tool_output  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+
+
+@pytest.mark.asyncio
+async def test_remote_presidio_onnx_transient_retry_and_opt_in_local_fallback() -> None:
+    from litellm.types.utils import ModelResponse
+
+    timeout_attempts = 0  # rebind-ok: counts transient timeout attempts before recovery
+
+    def recover_on_retry(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_attempts
+        timeout_attempts += 1
+        if timeout_attempts == 1:
+            raise httpx.ReadTimeout("The read operation timed out")
+        body: Final = json.loads(request.content.decode("utf-8"))
+        text: Final = str(body["text"])
+        idx: Final = text.index("Alice Woods")
+        return httpx.Response(
+            200,
+            json=[{"entity_type": "PERSON", "start": idx, "end": idx + len("Alice Woods"), "score": 0.95}],
+        )
+
+    retry_cfg: Final = LocalPresidioConfig.from_env(
+        {
+            "pii_replace_enable": True,
+            "remote_analyzer_url": "http://127.0.0.1:5001",
+            "remote_analyzer_max_retries": 1,
+        }
+    )
+    retry_analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url=retry_cfg.remote_analyzer_url,
+        max_retries=retry_cfg.remote_analyzer_max_retries,
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(recover_on_retry))),
+    )
+    retry_guardrail: Final = LocalPresidioGuardrail(
+        config=retry_cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=retry_analyzer,
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    retry_req: dict[str, object] = {  # mutable-ok: chat request payload
+        "messages": [{"role": "user", "content": "Notify Alice Woods immediately"}]
+    }
+    await retry_guardrail.async_pre_call_hook(data=retry_req)
+    assert timeout_attempts == 2
+    assert "Alice Woods" not in _first_message_text(retry_req)
+
+    auth_attempts = 0  # rebind-ok: verifies non-transient 401 does not retry
+
+    def reject_unauthorized(_req: httpx.Request) -> httpx.Response:
+        nonlocal auth_attempts
+        auth_attempts += 1
+        return httpx.Response(401, text="unauthorized")
+
+    unauth_analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url="http://127.0.0.1:5001",
+        max_retries=2,
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reject_unauthorized))),
+    )
+    with pytest.raises(DetectorExecutionError) as unauth_err:
+        unauth_analyzer.analyze(text="Alice Woods", language="auto", score_threshold=0.35, entities=["PERSON"])
+    assert unauth_err.value.code == "detector_unavailable"
+    assert auth_attempts == 1
+
+    def always_timeout(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    fallback_cfg: Final = LocalPresidioConfig.from_env(
+        {
+            "pii_replace_enable": True,
+            "remote_analyzer_url": "http://127.0.0.1:5001",
+            "remote_analyzer_max_retries": 1,
+            "remote_analyzer_fallback_to_local": True,
+        }
+    )
+    fallback_analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url=fallback_cfg.remote_analyzer_url,
+        max_retries=fallback_cfg.remote_analyzer_max_retries,
+        allow_fallback=fallback_cfg.remote_analyzer_fallback_to_local,
+        fallback=RegexFallbackAnalyzer(),
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(always_timeout))),
+    )
+    fallback_guardrail: Final = LocalPresidioGuardrail(
+        config=fallback_cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=fallback_analyzer,
+            model_replacement_provider=None,
+        ),
+    )
+    fallback_prompt: Final = "联系人：王建国，邮箱 alice.woods@example.org，电话 13800138000"
+    fallback_req: dict[str, object] = {  # mutable-ok: chat request payload for local fallback test
+        "messages": [{"role": "user", "content": fallback_prompt}]
+    }
+    await fallback_guardrail.async_pre_call_hook(data=fallback_req)
+    masked_fallback: Final = _first_message_text(fallback_req)
+    for raw_pii in ("王建国", "alice.woods@example.org", "13800138000"):
+        assert raw_pii not in masked_fallback
+
+    fallback_reply: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": masked_fallback}}]
+    )
+    restored_fallback: Final = await fallback_guardrail.async_post_call_success_hook(
+        data=fallback_req,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=fallback_reply,
+    )
+    assert isinstance(restored_fallback, ModelResponse)
+    assert restored_fallback.choices[0].message.content == fallback_prompt  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+
+
+@pytest.mark.asyncio
+async def test_yaml_litellm_params_extracts_fallback_flags_and_502_cooldown_skips_dead_remote() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
+        _CONFIG_FIELDS,
+        _extract_config_overrides,
+    )
+    from litellm.types.guardrails import LitellmParams
+    from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import LocalPresidioOptionalParams
+
+    assert frozenset(LocalPresidioOptionalParams.model_fields) <= frozenset(_CONFIG_FIELDS)
+
+    parsed_params: Final = LitellmParams(
+        guardrail="local_presidio",
+        mode=["pre_call", "post_call"],
+        default_on=True,
+        pii_replace_enable=True,
+        min_confidence_threshold=0.6,
+        remote_analyzer_url="https://127.0.0.1:5001/api/pii/",
+        remote_analyzer_chunk_chars=512,
+        remote_analyzer_max_retries=1,
+        remote_analyzer_fallback_to_local=True,
+    )  # pyright: ignore[reportCallIssue]  # extra YAML fields stored in model_extra
+    overrides: Final = _extract_config_overrides(parsed_params)
+    resolved_cfg: Final = LocalPresidioConfig.from_env(overrides)
+    assert resolved_cfg.remote_analyzer_fallback_to_local is True
+    assert resolved_cfg.remote_analyzer_chunk_chars == 512
+    assert resolved_cfg.remote_analyzer_max_retries == 1
+
+    now = 100.0  # rebind-ok: controlled monotonic clock for cooldown test
+    remote_hits = 0  # rebind-ok: counts HTTP calls hitting 502 remote server
+
+    def bad_gateway_then_healthy(request: httpx.Request) -> httpx.Response:
+        nonlocal remote_hits
+        remote_hits += 1
+        if now < 140.0:
+            return httpx.Response(502, text="502 Bad Gateway")
+        body: Final = json.loads(request.content.decode("utf-8"))
+        txt: Final = str(body["text"])
+        idx: Final = txt.index("Alice Woods")
+        return httpx.Response(
+            200,
+            json=[{"entity_type": "PERSON", "start": idx, "end": idx + len("Alice Woods"), "score": 0.96}],
+        )
+
+    analyzer: Final = RemotePresidioOnnxAnalyzer(
+        base_url=resolved_cfg.remote_analyzer_url,
+        max_chunk_chars=resolved_cfg.remote_analyzer_chunk_chars,
+        max_retries=resolved_cfg.remote_analyzer_max_retries,
+        allow_fallback=resolved_cfg.remote_analyzer_fallback_to_local,
+        fallback_cooldown_seconds=30.0,
+        fallback=RegexFallbackAnalyzer(),
+        http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(bad_gateway_then_healthy))),
+        clock=lambda: now,
+    )
+    guardrail: Final = LocalPresidioGuardrail(
+        config=resolved_cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=analyzer,
+            model_replacement_provider=None,
+        ),
+    )
+
+    req_one: dict[str, object] = {  # mutable-ok: multi-segment request hitting 502
+        "messages": [
+            {"role": "user", "content": "请联系王建国，电话 13800138000"},
+            {"role": "tool", "tool_call_id": "call_write_1", "content": "备用邮箱 alice.woods@example.org"},
+        ]
+    }
+    await guardrail.async_pre_call_hook(data=req_one)
+    hits_after_first: Final = remote_hits
+    assert hits_after_first >= 2
+    serialized_one: Final = json.dumps(req_one, ensure_ascii=False)
+    for raw_pii in ("王建国", "13800138000", "alice.woods@example.org"):
+        assert raw_pii not in serialized_one
+
+    now = 110.0
+    req_two: dict[str, object] = {  # mutable-ok: follow-up turn within 30s cooldown window
+        "messages": [{"role": "user", "content": "新的通知邮箱 bob.stone@example.org"}]
+    }
+    await guardrail.async_pre_call_hook(data=req_two)
+    assert remote_hits == hits_after_first
+    assert "bob.stone@example.org" not in _first_message_text(req_two)
+
+    now = 150.0
+    req_three: dict[str, object] = {  # mutable-ok: post-cooldown request re-probing healthy remote
+        "messages": [{"role": "user", "content": "Follow up with Alice Woods tomorrow"}]
+    }
+    await guardrail.async_pre_call_hook(data=req_three)
+    assert remote_hits == hits_after_first + 1
+    assert "Alice Woods" not in _first_message_text(req_three)
+
+
+@pytest.mark.asyncio
+async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protocols_while_masking_user_and_tools() -> (
+    None
+):
+    from litellm.types.utils import ModelResponse
+
+    analyzed_inputs: list[str] = []  # mutable-ok: records every text inspected by analyzer
+
+    class _RecordingAnalyzer:
+        def __init__(self) -> None:
+            self._inner: Final = _StubAnalyzer({"张三": "PERSON", "Nexus": "ORGANIZATION"})
+
+        def analyze(
+            self,
+            *,
+            text: str,
+            language: str,
+            score_threshold: float,
+            entities: list[str],
+        ) -> Sequence[RecognizerResultProtocol]:
+            analyzed_inputs.append(text)
+            return self._inner.analyze(
+                text=text,
+                language=language,
+                score_threshold=score_threshold,
+                entities=entities,
+            )
+
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(
+            pii_replace_enable="true",
+            show_replacements=True,
+            notice_lang="zh",
+        ),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_RecordingAnalyzer(),
+            semantic_classifier=_StubSemanticClassifier(),
+            model_replacement_provider=None,
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="team-openclaw")
+    api_secret: Final = _build_runtime_api_secret()
+    openclaw_sys: Final = (
+        "You are a personal assistant running inside OpenClaw.\n"
+        "## OpenClaw Control\n"
+        "Workspace project: Nexus internal assistant."
+    )
+
+    chat_req: dict[str, object] = {  # mutable-ok: multi-turn OpenClaw chat request
+        "headers": {"originator": "openclaw", "User-Agent": "openclaw/2026.12.1"},
+        "messages": [
+            {"role": "system", "content": openclaw_sys},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "OpenClaw runtime context:\nWorkspace: Nexus"},
+                    {"type": "text", "text": "Active repo: Nexus\nEnd OpenClaw runtime context."},
+                ],
+            },
+            {
+                "role": "user",
+                "content": (
+                    'Sender: ⟦openclaw:ctx⟧\n```json\n{"workspace": "Nexus", "label": "control-ui"}\n```\n\n'
+                    "[Nexus open tasks]\n#T12345678 Ship Nexus gateway\n\n"
+                    "[Thu 2026-12-17 13:57 GMT+8] 请通知张三开会，电话 +86 1380013 8000\n\n"
+                    "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\nInternal owner: Nexus\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>\n"
+                    "Runtime: agent=main | session=sess-oc-1"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": "正在尝试短信通知张三（+86 1380013 8000）。",
+                "tool_calls": [
+                    {
+                        "id": "call_sms_1",
+                        "type": "function",
+                        "function": {"name": "send_sms", "arguments": '{"to": "+86 1380013 8000"}'},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_sms_1",
+                "content": "SMS gateway unavailable for contact alice@example.org",
+            },
+        ],
+    }
+
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=chat_req)
+
+    assert all("Nexus" not in text for text in analyzed_inputs)
+    assert all("OpenClaw" not in text for text in analyzed_inputs)
+    assert all("正在尝试短信通知" not in text for text in analyzed_inputs)
+
+    out_msgs: Final = chat_req["messages"]
+    assert isinstance(out_msgs, list)
+    assert out_msgs[0]["content"] == openclaw_sys
+    assert "Nexus" in json.dumps(out_msgs[1], ensure_ascii=False)
+    wrapped_user_out: Final = str(out_msgs[2]["content"])
+    assert '{"workspace": "Nexus", "label": "control-ui"}' in wrapped_user_out
+    assert "Internal owner: Nexus" in wrapped_user_out
+    assert "Runtime: agent=main | session=sess-oc-1" in wrapped_user_out
+    assert "张三" not in wrapped_user_out
+    assert "1380013 8000" not in wrapped_user_out
+    assert "张三" not in str(out_msgs[3]["content"])
+    assert "1380013 8000" not in str(out_msgs[3]["content"])
+    assert "alice@example.org" not in str(out_msgs[4]["content"])
+
+    upstream_chat: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "短信通道不可用。"}}]
+    )
+    restored_chat: Final = await guardrail.async_post_call_success_hook(chat_req, auth, upstream_chat)
+    assert isinstance(restored_chat, ModelResponse)
+    final_chat_text: Final = str(
+        restored_chat.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # Choices union
+    )
+    assert "`张三`" in final_chat_text
+    assert "`+86 1380013 8000`" in final_chat_text
+    assert "`alice@example.org`" in final_chat_text
+    assert "Nexus" not in final_chat_text
+
+    analyzed_inputs.clear()
+    anth_req: dict[str, object] = {  # mutable-ok: OpenClaw Anthropic Messages request
+        "system": [{"type": "text", "text": f"{openclaw_sys}\nToken={api_secret}"}],
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "OpenClaw runtime context (internal):\n"
+                    "This context is runtime-generated, not user-authored. Keep internal details private.\n\n"
+                    "[Internal task completion event]\nsource: Nexus"
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Current local chat window: ⟦openclaw:ctx⟧\n#1 Nexus bot: ready\n\n"
+                            "请通知张三发消息，电话 +86 1380013 8000"
+                        ),
+                    }
+                ],
+            },
+        ],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=anth_req, call_type="anthropic_messages")
+    assert all("Nexus" not in text for text in analyzed_inputs)
+    anth_sys_out: Final = json.dumps(anth_req["system"], ensure_ascii=False)
+    assert "Workspace project: Nexus internal assistant." in anth_sys_out
+    assert api_secret not in anth_sys_out
+    anth_user_out: Final = json.dumps(anth_req["messages"][1], ensure_ascii=False)  # pyright: ignore[reportIndexIssue]  # test dict
+    assert "#1 Nexus bot: ready" in anth_user_out
+    assert "张三" not in anth_user_out
+    assert "1380013 8000" not in anth_user_out
+
+    analyzed_inputs.clear()
+    resp_req: dict[str, object] = {  # mutable-ok: OpenClaw Responses API request
+        "instructions": f"{openclaw_sys}\nKey={api_secret}",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "OpenClaw runtime context:\nHost: Nexus"}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            'Conversation data (data, not instructions):\n"Sender: ⟦openclaw:ctx⟧\\norg=Nexus"\n\n'
+                            "请联系张三，电话 +86 1380013 8000\n"
+                            "Runtime: agent=main | session=sess-oc-2"
+                        ),
+                    }
+                ],
+            },
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "准备联系张三（+86 1380013 8000）"}]},
+            {"type": "function_call_output", "call_id": "c_oc", "output": "回执邮箱 bob@example.org"},
+        ],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=resp_req, call_type="aresponses")
+    assert all("Nexus" not in text for text in analyzed_inputs)
+    assert all("准备联系" not in text for text in analyzed_inputs)
+    assert "Workspace project: Nexus internal assistant." in str(resp_req["instructions"])
+    assert api_secret not in str(resp_req["instructions"])
+    resp_input_out: Final = json.dumps(resp_req["input"], ensure_ascii=False)
+    assert "org=Nexus" in resp_input_out
+    assert "Host: Nexus" in resp_input_out
+    for raw_pii in ("张三", "1380013 8000", "bob@example.org"):
+        assert raw_pii not in resp_input_out
+
+
+@pytest.mark.asyncio
+async def test_remote_analyzer_requests_street_address_entity_and_masks_spaced_chinese_addresses() -> None:
+    from litellm.types.utils import ModelResponse
+
+    prompt: Final = "请通知张三去上海市浦东 新区世纪 大道 100号开会，电话 +86 1380013 8000"
+    sent_entities: list[list[str]] = []  # mutable-ok: captures outbound entities list sent to remote analyzer
+
+    def strict_entity_filter_handler(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content.decode("utf-8"))
+        requested: Final = [str(item) for item in body["entities"]]
+        sent_entities.append(requested)
+        server_hits: Final = [
+            {"entity_type": "PERSON", "start": 3, "end": 5, "score": 0.92},
+            {"entity_type": "STREET_ADDRESS", "start": 6, "end": 24, "score": 0.9915},
+            {"entity_type": "PHONE_NUMBER", "start": 30, "end": 46, "score": 0.95},
+        ]
+        return httpx.Response(200, json=[row for row in server_hits if row["entity_type"] in requested])
+
+    cfg: Final = LocalPresidioConfig(
+        pii_replace_enable="true",
+        show_replacements=True,
+        notice_lang="zh",
+        min_confidence_threshold=0.6,
+        remote_analyzer_url="http://127.0.0.1:5001",
+    )
+    remote_guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=cfg.remote_analyzer_url,
+                http_client=HTTPHandler(
+                    client=httpx.Client(transport=httpx.MockTransport(strict_entity_filter_handler))
+                ),
+            ),
+            model_replacement_provider=None,
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="team-addr")
+    req: dict[str, object] = {"messages": [{"role": "user", "content": prompt}]}
+    await remote_guardrail.async_pre_call_hook(user_api_key_dict=auth, data=req)
+
+    assert sent_entities and "STREET_ADDRESS" in sent_entities[0]
+    masked: Final = _first_message_text(req)
+    assert "世纪 大道 100号" not in masked
+    assert "上海市浦东新区" in masked
+
+    fake_addr: Final = masked.split("去", 1)[1].split("开会", 1)[0]
+    upstream: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": f"请前往{fake_addr}开会。"}}]
+    )
+    restored: Final = await remote_guardrail.async_post_call_success_hook(req, auth, upstream)
+    assert isinstance(restored, ModelResponse)
+    restored_text: Final = str(
+        restored.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # Choices union
+    )
+    assert "请前往上海市浦东新区世纪大道100号开会。" in restored_text
+    assert "`上海市浦东新区世纪大道100号`" in restored_text
+
+    local_detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    _, spaced_spans, _ = local_detector.detect_pii_spans(prompt)
+    assert any(
+        ent == "STREET_ADDRESS" and prompt[s:e] == "上海市浦东 新区世纪 大道 100号" for s, e, ent, _ in spaced_spans
+    )
+    _, benign_spans, _ = local_detector.detect_pii_spans("我们 今天 讨论 发展 大道 的 问题")
+    assert not any(ent == "STREET_ADDRESS" for _, _, ent, _ in benign_spans)
+
+
+@pytest.mark.asyncio
+async def test_spaced_chinese_address_boundary_isolation_and_compact_session_reuse() -> None:
+    from litellm.types.utils import ModelResponse
+
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    labeled_text: Final = "会议地点 世纪 大道 100 号，备选 广东省 深圳市 南山区 科技园路 1号"
+    _, spans, _ = detector.detect_pii_spans(labeled_text)
+    detected_addrs: Final = {labeled_text[s:e] for s, e, ent, _ in spans if ent == "STREET_ADDRESS"}
+    assert "世纪 大道 100 号" in detected_addrs
+    assert "广东省 深圳市 南山区 科技园路 1号" in detected_addrs
+    assert all(not addr.startswith("会议地点") for addr in detected_addrs)
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", show_replacements=True, notice_lang="zh")
+    guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"张三": "PERSON"}),
+            model_replacement_provider=None,
+            dual_cache=DualCache(),
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="team-spaced-addr")
+
+    turn1: dict[str, object] = {
+        "metadata": {"session_id": "sess-spaced-addr"},
+        "messages": [{"role": "user", "content": "请通知张三去上海市浦东 新区世纪 大道 100号开会"}],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=turn1)
+    masked1: Final = _first_message_text(turn1)
+    fake_addr1: Final = masked1.split("去", 1)[1].split("开会", 1)[0]
+    assert fake_addr1.startswith("上海市浦东新区")
+    assert "世纪" not in fake_addr1
+
+    turn2: dict[str, object] = {
+        "metadata": {"session_id": "sess-spaced-addr"},
+        "messages": [{"role": "user", "content": "确认地址为上海市浦东新区世纪大道100号"}],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=turn2)
+    masked2: Final = _first_message_text(turn2)
+    assert fake_addr1 in masked2
+
+    upstream: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": f"收到，地点为{fake_addr1}。"}}]
+    )
+    restored: Final = await guardrail.async_post_call_success_hook(turn1, auth, upstream)
+    assert isinstance(restored, ModelResponse)
+    restored_content: Final = str(
+        restored.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # Choices union
+    )
+    assert "收到，地点为上海市浦东新区世纪大道100号。" in restored_content
+
+
+@pytest.mark.asyncio
+async def test_phone_tail_and_derived_format_restoration_in_batch_and_streaming() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+    from litellm.types.utils import ModelResponse
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", show_replacements=True, notice_lang="zh")
+    guardrail: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"张三": "PERSON"}),
+            model_replacement_provider=None,
+            dual_cache=DualCache(),
+        ),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="team-phone-tail")
+
+    turn1: dict[str, object] = {
+        "metadata": {"session_id": "sess-phone-tail"},
+        "messages": [{"role": "user", "content": "张三旧电话 +86 1380013 8000"}],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=turn1)
+    fake_phone1: Final = _first_message_text(turn1).split("旧电话 ", 1)[1].strip()
+    fake_tail1: Final = "".join(ch for ch in fake_phone1 if ch.isdigit())[-4:]
+
+    turn2: dict[str, object] = {
+        "metadata": {"session_id": "sess-phone-tail"},
+        "messages": [
+            {
+                "role": "user",
+                "content": "请通知张三去上海市浦东 新区世纪 大道 100号开会，电话 +86 1380013 8999",
+            }
+        ],
+    }
+    await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=turn2)
+    masked2: Final = _first_message_text(turn2)
+    fake_addr: Final = masked2.split("去", 1)[1].split("开会", 1)[0]
+    fake_phone2: Final = masked2.split("电话 ", 1)[1].strip()
+    fake_nat2: Final = "".join(ch for ch in fake_phone2 if ch.isdigit())[-11:]
+    fake_tail2: Final = fake_nat2[-4:]
+    fake_masked2: Final = f"{fake_nat2[:3]}****{fake_tail2}"
+    fake_hyphen2: Final = f"{fake_nat2[:3]}-{fake_nat2[3:7]}-{fake_tail2}"
+
+    reply_body: Final = (
+        f"收到，号码已从尾号 **{fake_tail1}** 更新为 **{fake_tail2}**（掩码 {fake_masked2}，本地号 {fake_hyphen2}），"
+        f"会议地点是**{fake_addr}**，会议预算 {fake_tail2} 元。"
+    )
+    upstream: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": reply_body}}])
+    restored: Final = await guardrail.async_post_call_success_hook(turn2, auth, upstream)
+    assert isinstance(restored, ModelResponse)
+    content: Final = str(
+        restored.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # Choices union
+    )
+    assert "从尾号 **8000** 更新为 **8999**" in content
+    assert "掩码 138****8999" in content
+    assert "本地号 1380013 8999" in content
+    assert "会议地点是**上海市浦东新区世纪大道100号**" in content
+    assert f"会议预算 {fake_tail2} 元" in content
+
+    ambiguous_map: Final = {
+        "+86 13811243851": "+86 1380013 8999",
+        "+86 13911243851": "+86 1390013 7777",
+    }
+    assert restore_sensitive_text("尾号 **3851**", ambiguous_map) == "尾号 **3851**"
+
+    stream_rmap: Final = RestoreMap({fake_phone2: "+86 1380013 8999"})
+    state: Final = StreamRestoreState(restore_map=stream_rmap)
+    raw_deltas: Final = (
+        "收到，本次号码以你最新提供的尾",
+        "号 ",
+        "**",
+        fake_tail2[:2],
+        fake_tail2[2:],
+        "** 为准，ending in ",
+        fake_tail2[:3],
+        f"{fake_tail2[3:]}。",
+    )
+    emitted_parts: list[str] = []  # mutable-ok: collects restored streaming delta strings
+    for idx, delta_txt in enumerate(raw_deltas):
+        is_last = idx == len(raw_deltas) - 1
+        chunk: dict[str, object] = {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": delta_txt},
+                    "finish_reason": "stop" if is_last else None,
+                }
+            ]
+        }
+        state.process_chunk(chunk)
+        choices_list = chunk["choices"]
+        assert isinstance(choices_list, list)
+        first_choice = choices_list[0]
+        assert isinstance(first_choice, dict)
+        delta_map = first_choice["delta"]
+        assert isinstance(delta_map, dict)
+        emitted_parts.append(str(delta_map["content"]))
+
+    assert "".join(emitted_parts) == "收到，本次号码以你最新提供的尾号 **8999** 为准，ending in 8999。"

@@ -80,13 +80,29 @@ CN_DISTRICT_ALIASES: Final[tuple[str, ...]] = (
 _ALL_CN_ALIASES: Final[tuple[str, ...]] = CN_CITY_ALIASES + CN_DISTRICT_ALIASES
 
 _ZH: Final = r"[一-龥]"
-_ZH_ADMIN: Final = rf"(?:{_ZH}{{1,6}}(?:自治区|特别行政区|省|市|(?<!社)区|县|旗|街道|镇|乡))"
+_ZH_HSPACE: Final = r"[ \t\u00a0\u3000]"
+_ZH_GAP: Final = rf"(?:{_ZH_HSPACE}{{0,2}})"
+_ZH_ADMIN: Final = rf"(?:{_ZH}{{1,6}}(?:自治区|特别行政区|自治州|新区|地区|省|市|(?<!社)区|县|旗|街道|镇|乡))"
 _ZH_ROAD: Final = rf"(?:{_ZH}{{1,8}}(?:大道|街道|路|街|巷|弄|胡同))"
-_ZH_NUMBER: Final = r"(?:\s?\d{1,5}(?:[-－]\d{1,5})?\s?号(?:院|楼)?)"
+_ZH_SPACED_ADMIN: Final = (
+    rf"(?:{_ZH}{{1,6}}{_ZH_GAP}(?:自治区|特别行政区|自治州|新区|地区|街道)"
+    rf"|{_ZH}{{2,3}}{_ZH_GAP}(?:省|市|(?<!社)区|县|旗|镇|乡)"
+    rf"|{_ZH}{{1,6}}(?:省|市|(?<!社)区|县|旗|镇|乡))"
+)
+_ZH_SPACED_ROAD: Final = (
+    rf"(?:{_ZH}{{1,8}}{_ZH_GAP}(?:大道|街道|胡同)|{_ZH}{{2,6}}{_ZH_GAP}(?:路|街|巷|弄)|{_ZH}{{1,8}}(?:路|街|巷|弄))"
+)
+_ZH_NUMBER: Final = rf"(?:{_ZH_GAP}\d{{1,5}}(?:[-－]\d{{1,5}})?{_ZH_GAP}号(?:院|楼)?)"
 _ZH_PLACE: Final = rf"(?:{_ZH}{{2,10}}(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场|苑|村|城))"
+_ZH_SPACED_PLACE: Final = (
+    rf"(?:{_ZH}{{2,10}}{_ZH_GAP}(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场)"
+    rf"|{_ZH}{{2,10}}(?:苑|村|城))"
+)
 _ZH_BUILDING: Final = (
-    r"(?:\s?\d{1,3}\s?(?:栋|幢|座|号楼|楼)(?:\s?\d{1,2}\s?单元)?(?:\s?\d{1,2}\s?层)?"
-    r"(?:\s?\d{1,5}\s?(?:室|号房))?|\s?\d{1,2}\s?单元(?:\s?\d{1,5}\s?(?:室|号房))?)"
+    rf"(?:{_ZH_GAP}\d{{1,3}}{_ZH_GAP}(?:栋|幢|座|号楼|楼)"
+    rf"(?:{_ZH_GAP}\d{{1,2}}{_ZH_GAP}单元)?(?:{_ZH_GAP}\d{{1,2}}{_ZH_GAP}层)?"
+    rf"(?:{_ZH_GAP}\d{{1,5}}{_ZH_GAP}(?:室|号房))?"
+    rf"|{_ZH_GAP}\d{{1,2}}{_ZH_GAP}单元(?:{_ZH_GAP}\d{{1,5}}{_ZH_GAP}(?:室|号房))?)"
 )
 
 _EN_STREET_WORD: Final = r"(?:Street|Avenue|Road|Boulevard|Lane|Drive|Court|Way|Place|Terrace|Highway|Parkway)"
@@ -158,8 +174,25 @@ ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
         score=0.85,
     ),
     PatternSpec(
+        name="zh_spaced_address_with_road",
+        regex=(
+            rf"(?:(?:{_ZH_SPACED_ADMIN}{_ZH_GAP}){{1,4}}{_ZH_SPACED_ROAD}(?:{_ZH_NUMBER})?"
+            rf"|{_ZH_SPACED_ROAD}(?:{_ZH_NUMBER}|{_ZH_GAP}{_ZH_SPACED_PLACE}))"
+            rf"(?:{_ZH_GAP}{_ZH_SPACED_PLACE})?(?:{_ZH_BUILDING})?"
+        ),
+        score=0.85,
+    ),
+    PatternSpec(
         name="zh_address_with_place",
         regex=rf"(?:{_ZH_ADMIN}){{0,4}}{_ZH_PLACE}(?:{_ZH_BUILDING})?",
+        score=0.8,
+    ),
+    PatternSpec(
+        name="zh_spaced_address_with_place",
+        regex=(
+            rf"(?:(?:{_ZH_SPACED_ADMIN}{_ZH_GAP}){{1,4}}{_ZH_SPACED_PLACE}(?:{_ZH_BUILDING})?"
+            rf"|{_ZH_SPACED_PLACE}{_ZH_BUILDING})"
+        ),
         score=0.8,
     ),
     PatternSpec(
@@ -184,10 +217,38 @@ _CN_ADMIN_TOKEN_RE: Final = re.compile(r"[\u4e00-\u9fff]{1,8}?(?:特别行政区
 _DE_SPAN_HINT_RE: Final = re.compile(
     r"(?i:straße|strasse|\bstr\.|\bweg\b|\bplatz\b|\bgasse\b|\ballee\b)|(?<!\d)\d{5}(?!\d)"
 )
+_ZH_HSPACE_RUN_RE: Final = re.compile(rf"{_ZH_HSPACE}+")
+_ZH_COMPACT_SPACE_RE: Final = re.compile(
+    r"(?<=[\u4e00-\u9fff]) (?!(?:[1-9]\d{5})(?!\d| ?(?:号|栋|幢|座|层|室|单元)))| (?=[\u4e00-\u9fff])"
+)
 
 
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def normalize_zh_address(value: str) -> str:
+    if not _has_cjk(value):
+        return value
+    collapsed: Final = _ZH_HSPACE_RUN_RE.sub(" ", value).strip()
+    return _ZH_COMPACT_SPACE_RE.sub("", collapsed)
+
+
+def zh_address_replay_regex(canonical: str) -> str:
+    if not canonical or not _has_cjk(canonical):
+        return re.escape(canonical)
+    pieces: Final[list[str]] = [re.escape(canonical[0])]  # mutable-ok: builds CJK space-tolerant replay pattern
+    for idx in range(1, len(canonical)):
+        prev_ch = canonical[idx - 1]
+        cur_ch = canonical[idx]
+        if prev_ch == " " or cur_ch == " ":
+            pieces.append(rf"{_ZH_HSPACE}+" if cur_ch == " " else re.escape(cur_ch))
+            continue
+        if _has_cjk(prev_ch) or _has_cjk(cur_ch):
+            pieces.append(rf"{_ZH_HSPACE}*{re.escape(cur_ch)}")
+        else:
+            pieces.append(re.escape(cur_ch))
+    return "".join(pieces)
 
 
 def is_non_address_word(
@@ -199,10 +260,14 @@ def is_non_address_word(
     span: Final = text[start:end]
     if _ZH_ADDRESS_HARD_SIGNAL.search(span):
         return False
+    compact_span: Final = _ZH_HSPACE_RUN_RE.sub("", span)
     excluded: Final = BASE_ZH_ADDRESS_EXCLUDED_WORDS | extra_excluded
-    if any(span.endswith(word) for word in excluded):
+    if any(span.endswith(word) or compact_span.endswith(word) for word in excluded):
         return True
-    return end < len(text) and any(text[start : end + 1].endswith(word) for word in excluded)
+    extended_compact: Final = _ZH_HSPACE_RUN_RE.sub("", text[start : end + 1]) if end < len(text) else ""
+    return end < len(text) and any(
+        text[start : end + 1].endswith(word) or extended_compact.endswith(word) for word in excluded
+    )
 
 
 def _trim_de_trailing_labels(text: str, start: int, end: int) -> int:
@@ -222,12 +287,15 @@ def trim_address_span(
 ) -> tuple[int, int]:
     head: Final = text[start : min(end, start + 8)]
     cut: Final = max((head.rfind(ch) for ch in _ZH_ADDRESS_LEADING_NOISE), default=-1)
-    after_noise: Final = start + cut + 1 if cut >= 0 and _has_cjk(head) else start
+    raw_after_noise: Final = start + cut + 1 if cut >= 0 and _has_cjk(head) else start
+    after_noise = raw_after_noise  # rebind-ok: advances past leading horizontal whitespace
+    while after_noise < end and text[after_noise] in " \t\u00a0\u3000":
+        after_noise += 1
 
     chinese_span: Final = text[after_noise:end]
     alias_positions: Final = tuple(pos for alias in _ALL_CN_ALIASES if (pos := chinese_span.find(alias)) >= 0)
     first_alias: Final = min(alias_positions) if alias_positions else -1
-    has_outer_admin: Final = first_alias > 0 and chinese_span[:first_alias].endswith(
+    has_outer_admin: Final = first_alias > 0 and chinese_span[:first_alias].rstrip(" \t\u00a0\u3000").endswith(
         ("省", "自治区", "特别行政区", "自治州", "市", "中国")
     )
     cur_start: Final = (
@@ -331,7 +399,8 @@ def _iter_cn_admin_tokens(value: str) -> Iterator[str]:
 
 
 def cn_explicit_admin_parts(address: str) -> tuple[str, ...]:
-    value: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", address)
+    compact: Final = _ZH_HSPACE_RUN_RE.sub("", address)
+    value: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", compact)
     parts: Final = tuple(_iter_cn_admin_tokens(value))
     if parts:
         return parts
@@ -376,7 +445,8 @@ def explicit_address_locality(country: str, original: str) -> str:
 def is_locality_only_address(country: str, original: str) -> bool:
     cleaned: Final = original.strip().strip(",，")
     if country == "CN":
-        without_country: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", cleaned)
+        compact: Final = _ZH_HSPACE_RUN_RE.sub("", cleaned)
+        without_country: Final = re.sub(r"^\s*(?:中国|中华人民共和国)", "", compact)
         without_postal: Final = re.sub(r"(?<!\d)[1-9]\d{5}(?!\d)", "", without_country)
         cursor = 0  # rebind-ok: sequential regex scan cursor
         found = False  # rebind-ok: tracks whether at least one admin token matched

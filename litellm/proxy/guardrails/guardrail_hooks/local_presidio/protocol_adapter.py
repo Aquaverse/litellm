@@ -8,6 +8,7 @@ from typing import Final
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, StandardCallbackDynamicParams
 
 from .config import LocalPresidioConfig
 from .errors import (
@@ -16,7 +17,12 @@ from .errors import (
     raise_guardrail_blocked,
 )
 from .models import TextSegment
-from .notices import collect_text_segments
+from .notices import (
+    collect_text_segments,
+    is_openclaw_request,
+    is_synthetic_user_message,
+    slice_openclaw_user_text,
+)
 from .recognizers import detect_language, find_execution_secrets
 from .surrogates import ConversationAnonymizer
 
@@ -56,17 +62,49 @@ _SUPPORTED_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
 _SECRET_SCAN_SKIP_KEYS: Final[frozenset[str]] = frozenset(
     {
         "metadata",
+        "litellm_metadata",
+        "requester_metadata",
+        "secret_fields",
         "litellm_trace_id",
+        "litellm_call_id",
+        "litellm_logging_obj",
         "proxy_server_request",
         "user_api_key_dict",
         "encrypted_content",
         "signature",
+        "_raw_catalog_routing_inputs",
+        TRUSTED_CALLBACK_VARS_FIELD,
+    }
+)
+
+_TOP_LEVEL_TRANSPORT_CREDENTIAL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "api_key",
+        "headers",
+        "extra_headers",
+        "raw_headers",
+        "provider_specific_header",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "azure_ad_token",
+        "vertex_credentials",
+        "litellm_params",
+        "deployment",
+        "model_info",
+        *StandardCallbackDynamicParams.__annotations__,
     }
 )
 
 
 def _is_redacted_thinking_data(container: Mapping[str, object], key: str) -> bool:
     return key == "data" and container.get("type") == "redacted_thinking"
+
+
+def _should_skip_secret_scan_key(container: Mapping[str, object], key: str, depth: int) -> bool:
+    if key in _SECRET_SCAN_SKIP_KEYS or _is_redacted_thinking_data(container, key):
+        return True
+    return depth == 0 and key in _TOP_LEVEL_TRANSPORT_CREDENTIAL_KEYS
 
 
 def _make_dict_field_setter(
@@ -167,8 +205,28 @@ def _append_segment_if_nonempty(
     role: str,
     analyze: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
+    slice_openclaw_user: bool = False,
+    force_openclaw: bool = False,
 ) -> None:
     if not text:
+        return
+    if slice_openclaw_user:
+        for idx_slice, (slice_txt, slice_setter) in enumerate(
+            slice_openclaw_user_text(text, setter, force_openclaw=force_openclaw)
+        ):
+            if not slice_txt:
+                continue
+            suffix = f".slice[{idx_slice}]" if idx_slice > 0 else ""
+            out.append(
+                TextSegment(
+                    role=role,
+                    text=slice_txt,
+                    setter=slice_setter,
+                    analyze=analyze,
+                    lang=detect_language(slice_txt),
+                    field_path=f"{field_path}{suffix}",
+                )
+            )
         return
     out.append(
         TextSegment(
@@ -192,6 +250,8 @@ def _walk_dict_segments(
     depth: int,
     visited: set[int],  # mutable-ok: cycle guard
     skip_structural_keys: bool = True,
+    slice_openclaw_user: bool = False,
+    force_openclaw: bool = False,
 ) -> None:
     for key, item in container.items():
         if _is_redacted_thinking_data(container, key):
@@ -207,6 +267,8 @@ def _walk_dict_segments(
                 role=role,
                 analyze=analyze,
                 out=out,
+                slice_openclaw_user=slice_openclaw_user,
+                force_openclaw=force_openclaw,
             )
             continue
         _walk_json_segments(
@@ -219,6 +281,8 @@ def _walk_dict_segments(
             depth=depth + 1,
             seen=visited,
             skip_structural_keys=skip_structural_keys,
+            slice_openclaw_user=slice_openclaw_user,
+            force_openclaw=force_openclaw,
         )
 
 
@@ -233,6 +297,8 @@ def _walk_seq_segments(
     depth: int,
     visited: set[int],  # mutable-ok: cycle guard
     skip_structural_keys: bool = True,
+    slice_openclaw_user: bool = False,
+    force_openclaw: bool = False,
 ) -> None:
     for idx, item in enumerate(items):
         child_path = f"{field_path}[{idx}]"
@@ -244,6 +310,8 @@ def _walk_seq_segments(
                 role=role,
                 analyze=analyze,
                 out=out,
+                slice_openclaw_user=slice_openclaw_user,
+                force_openclaw=force_openclaw,
             )
             continue
         _walk_json_segments(
@@ -256,6 +324,8 @@ def _walk_seq_segments(
             depth=depth + 1,
             seen=visited,
             skip_structural_keys=skip_structural_keys,
+            slice_openclaw_user=slice_openclaw_user,
+            force_openclaw=force_openclaw,
         )
 
 
@@ -270,6 +340,8 @@ def _walk_json_segments(
     depth: int = 0,
     seen: set[int] | None = None,  # mutable-ok: cycle guard
     skip_structural_keys: bool = True,
+    slice_openclaw_user: bool = False,
+    force_openclaw: bool = False,
 ) -> None:
     if depth > MAX_JSON_DEPTH:
         raise_guardrail_blocked(
@@ -284,6 +356,8 @@ def _walk_json_segments(
             role=role,
             analyze=analyze,
             out=out,
+            slice_openclaw_user=slice_openclaw_user,
+            force_openclaw=force_openclaw,
         )
         return
     if is_str_keyed_dict(value):
@@ -300,6 +374,8 @@ def _walk_json_segments(
             depth=depth,
             visited=visited,
             skip_structural_keys=skip_structural_keys,
+            slice_openclaw_user=slice_openclaw_user,
+            force_openclaw=force_openclaw,
         )
         return
     items: Final = as_object_list(value)
@@ -318,7 +394,79 @@ def _walk_json_segments(
             depth=depth,
             visited=visited,
             skip_structural_keys=skip_structural_keys,
+            slice_openclaw_user=slice_openclaw_user,
+            force_openclaw=force_openclaw,
         )
+
+
+def _resolve_responses_item_role_and_analyze(
+    item: Mapping[str, object],
+    config: LocalPresidioConfig,
+    *,
+    include_all_roles: bool,
+) -> tuple[str, bool]:
+    item_type: Final = str(item.get("type") or "")
+    role: Final = str(item.get("role") or "").lower()
+    if item_type in {"function_call", "custom_tool_call"}:
+        return "assistant", include_all_roles or ("tool" in config.analyze_roles) or (
+            "assistant" in config.analyze_roles
+        )
+    if item_type == "function_call_output":
+        return "tool", include_all_roles or ("tool" in config.analyze_roles)
+    if item_type == "reasoning":
+        return "assistant", include_all_roles or ("assistant" in config.analyze_roles)
+    eff_role: Final = role or "user"
+    return eff_role, include_all_roles or (eff_role in config.analyze_roles)
+
+
+def _extract_responses_input_item(
+    raw_input: object,
+    idx: int,
+    item: object,
+    config: LocalPresidioConfig,
+    *,
+    include_all_roles: bool,
+    openclaw_request: bool,
+    user_analyze: bool,
+    out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
+) -> None:
+    item_path: Final = f"input[{idx}]"
+    if isinstance(item, str):
+        if user_analyze or config.apply_map_to_other_roles:
+            _append_segment_if_nonempty(
+                item,
+                setter=_make_list_str_setter(raw_input, idx),
+                field_path=item_path,
+                role="user",
+                analyze=user_analyze,
+                out=out,
+                slice_openclaw_user=(not include_all_roles),
+                force_openclaw=openclaw_request,
+            )
+        return
+    if not is_str_keyed_dict(item):
+        return
+    eff_role, eff_analyze = _resolve_responses_item_role_and_analyze(
+        item,
+        config,
+        include_all_roles=include_all_roles,
+    )
+    if not include_all_roles and eff_role in {"system", "developer"}:
+        return
+    if not include_all_roles and eff_role == "user" and is_synthetic_user_message(item):
+        return
+    if not (eff_analyze or config.apply_map_to_other_roles):
+        return
+    _walk_json_segments(
+        item,
+        setter=None,
+        field_path=item_path,
+        role=eff_role,
+        analyze=eff_analyze,
+        out=out,
+        slice_openclaw_user=(not include_all_roles and eff_role == "user"),
+        force_openclaw=openclaw_request,
+    )
 
 
 def _extract_responses_payload(
@@ -326,9 +474,16 @@ def _extract_responses_payload(
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool,
+    openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
-    if "instructions" in data and data["instructions"] is not None:
+    skip_openclaw_instructions: Final = (
+        openclaw_request
+        and not include_all_roles
+        and "system" not in config.analyze_roles
+        and "instructions" not in config.analyze_roles
+    )
+    if "instructions" in data and data["instructions"] is not None and not skip_openclaw_instructions:
         raw_instr: Final = data["instructions"]
         setter: Final = _make_dict_field_setter(data, "instructions") if isinstance(raw_instr, str) else None
         _walk_json_segments(
@@ -352,57 +507,34 @@ def _extract_responses_payload(
             out=out,
         )
 
+    user_analyze: Final = include_all_roles or ("user" in config.analyze_roles)
     raw_input: Final = data.get("input")
     if isinstance(raw_input, str):
-        _append_segment_if_nonempty(
-            raw_input,
-            setter=_make_dict_field_setter(data, "input"),
-            field_path="input",
-            role="user",
-            analyze=True,
-            out=out,
-        )
+        if user_analyze or config.apply_map_to_other_roles:
+            _append_segment_if_nonempty(
+                raw_input,
+                setter=_make_dict_field_setter(data, "input"),
+                field_path="input",
+                role="user",
+                analyze=user_analyze,
+                out=out,
+                slice_openclaw_user=(not include_all_roles),
+                force_openclaw=openclaw_request,
+            )
         return
 
     items: Final = as_object_list(raw_input)
     if items is None:
         return
     for idx, item in enumerate(items):
-        item_path = f"input[{idx}]"
-        if isinstance(item, str):
-            _append_segment_if_nonempty(
-                item,
-                setter=_make_list_str_setter(raw_input, idx),
-                field_path=item_path,
-                role="user",
-                analyze=True,
-                out=out,
-            )
-            continue
-        if not is_str_keyed_dict(item):
-            continue
-        item_type = str(item.get("type") or "")
-        role = str(item.get("role") or "").lower()
-        if item_type in {"function_call", "custom_tool_call"}:
-            eff_role = "assistant"
-            eff_analyze = include_all_roles or ("tool" in config.analyze_roles) or ("assistant" in config.analyze_roles)
-        elif item_type == "function_call_output":
-            eff_role = "tool"
-            eff_analyze = include_all_roles or ("tool" in config.analyze_roles)
-        elif item_type == "reasoning":
-            eff_role = "assistant"
-            eff_analyze = include_all_roles or ("assistant" in config.analyze_roles)
-        else:
-            eff_role = role or "user"
-            eff_analyze = include_all_roles or (eff_role in config.analyze_roles)
-        if not include_all_roles and eff_role in {"system", "developer"}:
-            continue
-        _walk_json_segments(
+        _extract_responses_input_item(
+            raw_input,
+            idx,
             item,
-            setter=None,
-            field_path=item_path,
-            role=eff_role,
-            analyze=eff_analyze or config.apply_map_to_other_roles,
+            config,
+            include_all_roles=include_all_roles,
+            openclaw_request=openclaw_request,
+            user_analyze=user_analyze,
             out=out,
         )
 
@@ -539,14 +671,78 @@ def _extract_anthropic_tool_result_block(
             )
 
 
+def _extract_anthropic_content_block(
+    block: dict[str, object],  # mutable-ok: binds writable setters onto Anthropic content block fields
+    *,
+    blk_path: str,
+    role: str,
+    config: LocalPresidioConfig,
+    include_all_roles: bool,
+    openclaw_request: bool,
+    out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
+) -> None:
+    btype: Final = str(block.get("type") or "")
+    analyze_blk: Final = include_all_roles or (role in config.analyze_roles) or ("tool" in config.analyze_roles)
+    if btype == "tool_use":
+        raw_tool_input: Final = block.get("input")
+        if raw_tool_input is not None:
+            inp_setter: Final = _make_dict_field_setter(block, "input") if isinstance(raw_tool_input, str) else None
+            _walk_json_segments(
+                raw_tool_input,
+                setter=inp_setter,
+                field_path=f"{blk_path}.input",
+                role=role,
+                analyze=analyze_blk,
+                out=out,
+                skip_structural_keys=False,
+            )
+    elif btype == "tool_result":
+        _extract_anthropic_tool_result_block(
+            block,
+            field_path=f"{blk_path}.content",
+            analyze=analyze_blk,
+            out=out,
+        )
+    elif btype == "document":
+        _extract_anthropic_document_block(
+            block,
+            field_path=blk_path,
+            role=role,
+            analyze=analyze_blk,
+            out=out,
+        )
+    elif btype == "thinking":
+        analyze_thinking: Final = include_all_roles or (role in config.analyze_roles)
+        if analyze_thinking or (not openclaw_request and config.apply_map_to_other_roles):
+            _walk_json_segments(
+                block,
+                setter=None,
+                field_path=blk_path,
+                role=role,
+                analyze=analyze_thinking,
+                out=out,
+            )
+    elif btype == "input_json":
+        _walk_json_segments(
+            block,
+            setter=None,
+            field_path=blk_path,
+            role=role,
+            analyze=analyze_blk,
+            out=out,
+        )
+
+
 def _extract_anthropic_extensions(
     data: dict[str, object],  # mutable-ok: setters mutate outbound payload fields
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool,
+    openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
-    if "system" in data and data["system"] is not None:
+    skip_openclaw_system: Final = openclaw_request and not include_all_roles and "system" not in config.analyze_roles
+    if "system" in data and data["system"] is not None and not skip_openclaw_system:
         raw_sys: Final = data["system"]
         s_setter: Final = _make_dict_field_setter(data, "system") if isinstance(raw_sys, str) else None
         _walk_json_segments(
@@ -564,50 +760,20 @@ def _extract_anthropic_extensions(
         if not is_str_keyed_dict(msg):
             continue
         role = str(msg.get("role") or "user").lower()
+        if not include_all_roles and role == "user" and is_synthetic_user_message(msg):
+            continue
         blocks = as_object_list(msg.get("content"))
         if blocks is None:
             continue
         for blk_idx, block in enumerate(blocks):
-            if not is_str_keyed_dict(block):
-                continue
-            btype = str(block.get("type") or "")
-            blk_path = f"messages[{msg_idx}].content[{blk_idx}]"
-            analyze_blk = include_all_roles or (role in config.analyze_roles) or ("tool" in config.analyze_roles)
-            if btype == "tool_use":
-                raw_tool_input = block.get("input")
-                if raw_tool_input is not None:
-                    inp_setter = _make_dict_field_setter(block, "input") if isinstance(raw_tool_input, str) else None
-                    _walk_json_segments(
-                        raw_tool_input,
-                        setter=inp_setter,
-                        field_path=f"{blk_path}.input",
-                        role=role,
-                        analyze=analyze_blk,
-                        out=out,
-                        skip_structural_keys=False,
-                    )
-            elif btype == "tool_result":
-                _extract_anthropic_tool_result_block(
+            if is_str_keyed_dict(block):
+                _extract_anthropic_content_block(
                     block,
-                    field_path=f"{blk_path}.content",
-                    analyze=include_all_roles or ("tool" in config.analyze_roles) or (role in config.analyze_roles),
-                    out=out,
-                )
-            elif btype == "document":
-                _extract_anthropic_document_block(
-                    block,
-                    field_path=blk_path,
+                    blk_path=f"messages[{msg_idx}].content[{blk_idx}]",
                     role=role,
-                    analyze=analyze_blk,
-                    out=out,
-                )
-            elif btype in {"thinking", "input_json"}:
-                _walk_json_segments(
-                    block,
-                    setter=None,
-                    field_path=blk_path,
-                    role=role,
-                    analyze=analyze_blk,
+                    config=config,
+                    include_all_roles=include_all_roles,
+                    openclaw_request=openclaw_request,
                     out=out,
                 )
 
@@ -688,6 +854,7 @@ def _extract_batch_requests(
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool,
+    openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int,
 ) -> None:
@@ -702,6 +869,7 @@ def _extract_batch_requests(
             call_type=None,
             include_all_roles=include_all_roles,
             batch_depth=depth + 1,
+            parent_openclaw=openclaw_request,
         )
         for seg in sub_segs:
             seg.field_path = f"requests[{idx}].{seg.field_path}" if seg.field_path else f"requests[{idx}]"
@@ -714,6 +882,7 @@ def _extract_batch_jsonl_field(
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool,
+    openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int,
 ) -> None:
@@ -742,6 +911,7 @@ def _extract_batch_jsonl_field(
             call_type=None,
             include_all_roles=include_all_roles,
             batch_depth=depth + 1,
+            parent_openclaw=openclaw_request,
         )
         for seg in sub_segs:
             if seg.setter is not None:
@@ -755,6 +925,7 @@ def _extract_batches(
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool,
+    openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
     depth: int = 0,
 ) -> None:
@@ -762,9 +933,24 @@ def _extract_batches(
         raise_guardrail_blocked(UnsupportedProtocolPayloadFailure("Batch payload nesting too deep"))
     reqs: Final = as_object_list(data.get("requests"))
     if reqs is not None:
-        _extract_batch_requests(reqs, config, include_all_roles=include_all_roles, out=out, depth=depth)
+        _extract_batch_requests(
+            reqs,
+            config,
+            include_all_roles=include_all_roles,
+            openclaw_request=openclaw_request,
+            out=out,
+            depth=depth,
+        )
     for jsonl_field in ("input_file_jsonl", "jsonl"):
-        _extract_batch_jsonl_field(data, jsonl_field, config, include_all_roles=include_all_roles, out=out, depth=depth)
+        _extract_batch_jsonl_field(
+            data,
+            jsonl_field,
+            config,
+            include_all_roles=include_all_roles,
+            openclaw_request=openclaw_request,
+            out=out,
+            depth=depth,
+        )
 
 
 def _collect_for_mapping(
@@ -774,6 +960,7 @@ def _collect_for_mapping(
     call_type: str | None,
     include_all_roles: bool,
     batch_depth: int = 0,
+    parent_openclaw: bool = False,
 ) -> tuple[TextSegment, ...]:
     protocol: Final = detect_protocol(data, call_type=call_type)
     if protocol == "unsupported":
@@ -783,23 +970,48 @@ def _collect_for_mapping(
             UnsupportedProtocolPayloadFailure("Request payload contains no supported protocol surface")
         )
 
+    openclaw_req: Final = not include_all_roles and (parent_openclaw or is_openclaw_request(data))
     segments: Final[list[TextSegment]] = []  # mutable-ok: accumulates protocol segments
     if protocol in {"chat", "anthropic_messages"}:
         raw_messages: Final = as_object_list(data.get("messages"))
         if raw_messages is not None:
-            chat_segs: Final = collect_text_segments(raw_messages, config, include_all_roles=include_all_roles)
+            chat_segs: Final = collect_text_segments(
+                raw_messages,
+                config,
+                include_all_roles=include_all_roles,
+                openclaw_request=openclaw_req,
+            )
             for idx, seg in enumerate(chat_segs):
                 if not seg.field_path:
                     seg.field_path = f"messages[{seg.msg_index}].seg[{idx}]"
                 segments.append(seg)
         if protocol == "anthropic_messages":
-            _extract_anthropic_extensions(data, config, include_all_roles=include_all_roles, out=segments)
+            _extract_anthropic_extensions(
+                data,
+                config,
+                include_all_roles=include_all_roles,
+                openclaw_request=openclaw_req,
+                out=segments,
+            )
     elif protocol == "responses":
-        _extract_responses_payload(data, config, include_all_roles=include_all_roles, out=segments)
+        _extract_responses_payload(
+            data,
+            config,
+            include_all_roles=include_all_roles,
+            openclaw_request=openclaw_req,
+            out=segments,
+        )
     elif protocol in {"embeddings", "completions"}:
         _extract_embeddings_or_completions(data, protocol, segments)
     elif protocol == "batches":
-        _extract_batches(data, config, include_all_roles=include_all_roles, out=segments, depth=batch_depth)
+        _extract_batches(
+            data,
+            config,
+            include_all_roles=include_all_roles,
+            openclaw_request=openclaw_req,
+            out=segments,
+            depth=batch_depth,
+        )
 
     if "extra_body" in data and data["extra_body"] is not None:
         raw_extra: Final = data["extra_body"]
@@ -853,7 +1065,7 @@ def scan_raw_leaves_for_secrets(value: object, depth: int = 0) -> tuple[str, ...
     if mapping is not None:
         hits: Final[list[str]] = []  # mutable-ok: collects leaked secret texts
         for key, item in mapping.items():
-            if key in _SECRET_SCAN_SKIP_KEYS or _is_redacted_thinking_data(mapping, key):
+            if _should_skip_secret_scan_key(mapping, key, depth):
                 continue
             hits.extend(scan_raw_leaves_for_secrets(item, depth + 1))
         return tuple(hits)
