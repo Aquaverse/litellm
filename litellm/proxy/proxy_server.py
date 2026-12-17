@@ -853,6 +853,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
 )
+from litellm.proxy.management_endpoints.askpepio import router as askpepio_router
+from litellm.proxy.management_endpoints.askpepio.config import load_askpepio_config
 from litellm.proxy.management_endpoints.auto_router_endpoints import (
     router as auto_router_management_router,
 )
@@ -2334,6 +2336,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
                     await setup_proxy_callbacks(app, startup_callbacks)
+                    _ = load_askpepio_config()
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
                     yield state
@@ -24061,6 +24064,7 @@ include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT
 include_router(app, workspace_governance_router, RouteCategory.MANAGEMENT)
 include_router(app, enterprise_iam_auth_router, RouteCategory.AUTH)
 include_router(app, enterprise_iam_router, RouteCategory.MANAGEMENT)
+include_router(app, askpepio_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
 include_router(app, cost_attribution_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)

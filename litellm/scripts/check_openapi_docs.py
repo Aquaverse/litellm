@@ -20,6 +20,7 @@ from typing import Final, NamedTuple
 GATED_METHODS: Final = frozenset({"post"})
 SCHEMA_MEDIA_TYPES: Final = (
     "application/json",
+    "application/x-www-form-urlencoded",
     "application/sdp",
     "multipart/form-data",
     "application/proto",
@@ -46,6 +47,12 @@ def _content_schema(container: object) -> object:
     )
 
 
+def _has_documented_no_content(responses: Mapping[str, object]) -> bool:
+    no_content: Final = _as_mapping(responses.get("204"))
+    description: Final = no_content.get("description")
+    return isinstance(description, str) and bool(description.strip())
+
+
 def _operation_codes(operation: Mapping[str, object]) -> Iterator[str]:
     if not _content_schema(operation.get("requestBody")):
         yield "OA001"
@@ -53,7 +60,9 @@ def _operation_codes(operation: Mapping[str, object]) -> Iterator[str]:
     if not isinstance(description, str) or not description.strip():
         yield "OA002"
     responses: Final = _as_mapping(operation.get("responses"))
-    if not any(_content_schema(responses.get(status)) for status in ("200", "201")):
+    if not any(_content_schema(responses.get(status)) for status in ("200", "201")) and not _has_documented_no_content(
+        responses
+    ):
         yield "OA003"
 
 

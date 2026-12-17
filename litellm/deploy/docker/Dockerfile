@@ -309,9 +309,13 @@ COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
 FROM runtime-venv AS runtime-venv-fips
 
 FROM runtime-venv-${FLAVOR} AS runtime-app
+ARG LITELLM_GIT_SHA=""
+ENV LITELLM_GIT_SHA=${LITELLM_GIT_SHA}
+LABEL org.opencontainers.image.revision=${LITELLM_GIT_SHA}
 COPY --chown=65532:0 --from=builder /app/litellm/deploy/docker/docker-entrypoint.sh /app/docker-entrypoint.sh
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/litellm/schema.prisma
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/schema.prisma
+COPY --chown=65532:0 --from=builder /app/custom_presidio.py /app/local_presidio_config.yam[l] /app/
 COPY --chown=65532:0 --from=builder /app/litellm/runtime/gateway /app/gateway
 COPY --chown=65532:0 --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
 COPY --from=builder /opt/prisma /opt/prisma
@@ -325,7 +329,8 @@ RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _rust" && \
     python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
-    python -c "import gateway.launch, litellm.runtime.backend.main"
+    python -c "import gateway.launch, litellm.runtime.backend.main" && \
+    python -c "import os, yaml, custom_presidio; from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import parse_local_presidio_config; p = '/app/local_presidio_config.yaml'; cfg = yaml.safe_load(open(p)) if os.path.exists(p) else {'guardrails': [{'litellm_params': {'guardrail': 'local_presidio'}}]}; assert 'guardrails' in cfg; parse_local_presidio_config(cfg['guardrails'][0]['litellm_params'])"
 
 USER 65532:65532
 

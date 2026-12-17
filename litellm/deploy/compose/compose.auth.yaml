@@ -1,0 +1,9 @@
+services:
+  litellm:
+    build:
+      args:
+        LITELLM_GIT_SHA: ${LITELLM_GIT_SHA:-dev}
+    env_file:
+      - ./askpepio-auth.env
+    volumes:
+      - /etc/askpepio/public:/run/askpepio/public:ro
