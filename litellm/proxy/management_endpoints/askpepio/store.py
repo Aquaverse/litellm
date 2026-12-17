@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -74,8 +76,8 @@ _MODEL_MAX_BUDGET_ADAPTER: Final[TypeAdapter[Mapping[str, ModelMaxBudgetValue]]]
     Mapping[str, ModelMaxBudgetValue]
 )
 _STR_INT_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
-_BUDGET_LIMITS_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
-    tuple[Mapping[str, object], ...]
+_BUDGET_LIMITS_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...] | None]] = TypeAdapter(
+    tuple[Mapping[str, object], ...] | None
 )
 _INT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(int)
 _OPT_STR_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
@@ -361,12 +363,16 @@ class AskPepioStore(Protocol):
         self, *, binding_id: str, data: InstanceKeyBindingUpdateInput
     ) -> InstanceKeyBindingRecord: ...
 
+    def member_key_transaction(self, user_id: str) -> AbstractAsyncContextManager[AskPepioStore]: ...
+
     async def sync_member_shared_quota(self, data: MemberQuotaSyncInput) -> UserRecord: ...
 
     async def query_organization_usage(self, query: UsageStoreQuery) -> UsageStoreResult: ...
 
 
 class _AskPepioDb(Protocol):
+    def tx(self) -> AbstractAsyncContextManager[_AskPepioDb]: ...
+
     @property
     def askpepio_admingrant(self) -> TableActions[prisma_models.AskPepio_AdminGrant]: ...
 
@@ -406,6 +412,11 @@ class _AskPepioDb(Protocol):
 class _PrismaClientLike(Protocol):
     @property
     def db(self) -> _AskPepioDb: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _TransactionClient:
+    db: _AskPepioDb
 
 
 def _decode_mapping(value: object) -> Mapping[str, object]:
@@ -458,7 +469,7 @@ def _json_safe(value: object) -> object:
     return value
 
 
-def _encode_json(value: Mapping[str, object] | Sequence[object]) -> str:
+def _encode_json(value: Mapping[str, object] | Sequence[object] | None) -> str:
     return json.dumps(_json_safe(value))
 
 
@@ -569,6 +580,12 @@ class PrismaAskPepioStore:
     def _writer_db(self) -> _AskPepioDb:
         writer: Final = getattr(self._prisma_client, "writer_db", None)
         return self._prisma_client.db if writer is None else writer
+
+    @asynccontextmanager
+    async def member_key_transaction(self, user_id: str) -> AsyncGenerator[AskPepioStore]:
+        async with self._writer_db.tx() as tx:
+            await tx.query_raw('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR UPDATE', user_id)
+            yield PrismaAskPepioStore(_TransactionClient(db=tx))
 
     async def get_admin_grant_by_issuer_subject(self, *, issuer: str, subject: str) -> AdminGrantRecord | None:
         row: Final = await self._writer_db.askpepio_admingrant.find_unique(
@@ -1210,49 +1227,13 @@ class PrismaAskPepioStore:
         raw_rows: Final = await self._reader_db.query_raw(sql, *params)
         has_more: Final = len(raw_rows) > query.limit
         page_raw: Final = raw_rows[: query.limit]
-        has_unattributed: Final = (
-            _BOOL_ADAPTER.validate_python(page_raw[0].get("has_unattributed", False))
-            if page_raw
-            else await self._check_unattributed_usage(query)
-        )
-        rows: Final = tuple(_parse_usage_row(row, query) for row in page_raw)
         return UsageStoreResult(
-            rows=rows,
+            rows=tuple(_parse_usage_row(row, query) for row in page_raw),
             has_more=has_more,
-            has_unattributed_rows=has_unattributed,
+            has_unattributed_rows=_BOOL_ADAPTER.validate_python(page_raw[0]["has_unattributed"]) if page_raw else False,
+            report_calls=_INT_ADAPTER.validate_python(page_raw[0]["report_calls"]) if page_raw else 0,
+            report_tokens=_INT_ADAPTER.validate_python(page_raw[0]["report_tokens"]) if page_raw else 0,
         )
-
-    async def _check_unattributed_usage(self, query: UsageStoreQuery) -> bool:
-        if query.offset == 0:
-            return False
-        sql: Final = (
-            "WITH deduped AS ("
-            " SELECT DISTINCT ON (sl.request_id) sl.request_id, sl.api_key, NULLIF(sl.\"user\", '') AS spend_user_id"
-            ' FROM "LiteLLM_SpendLogs" sl'
-            " WHERE sl.organization_id = $1"
-            " AND sl.\"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')"
-            " AND sl.\"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')"
-            " AND sl.\"startTime\" <= ($4::timestamptz AT TIME ZONE 'UTC')"
-            ' ORDER BY sl.request_id, sl."startTime" ASC'
-            ") "
-            "SELECT EXISTS ("
-            " SELECT 1 FROM deduped d"
-            ' LEFT JOIN "AskPepio_InstanceKeyBinding" ikb'
-            "  ON ikb.key_id = d.api_key AND ikb.org_id = $1"
-            " WHERE COALESCE(ikb.member_id, d.spend_user_id) IS NULL"
-            " OR ikb.instance_id IS NULL"
-            ") AS has_unattributed"
-        )
-        rows: Final = await self._reader_db.query_raw(
-            sql,
-            query.organization_id,
-            _as_utc(query.start_at),
-            _as_utc(query.end_at),
-            _as_utc(query.as_of),
-        )
-        if not rows:
-            return False
-        return _BOOL_ADAPTER.validate_python(rows[0].get("has_unattributed", False))
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1471,7 +1452,7 @@ def _build_user_quota_update_payload(
         ("rpm_limit", data.rpm_limit),
         ("max_parallel_requests", data.max_parallel_requests),
         ("model_max_budget", _encode_json(data.model_max_budget)),
-        ("budget_limits", None if data.budget_limits is None else _encode_json(data.budget_limits)),
+        ("budget_limits", _encode_json(data.budget_limits)),
         ("allowed_cache_controls", list(data.allowed_cache_controls)),
         ("metadata", _encode_json(merged_meta)),
     )
@@ -1497,7 +1478,7 @@ def _build_member_team_budget_payload(
         ("rpm_limit", data.rpm_limit),
         ("max_parallel_requests", data.max_parallel_requests),
         ("model_max_budget", _encode_json(data.model_max_budget)),
-        ("budget_limits", None if data.budget_limits is None else _encode_json(data.budget_limits)),
+        ("budget_limits", _encode_json(data.budget_limits)),
         ("updated_by", data.actor),
     )
     return dict(base + created_pair + reset_pair)
@@ -1517,77 +1498,67 @@ def _bucket_expressions(bucket: str) -> tuple[str, str]:
     return "NULL::timestamptz", "NULL::timestamptz"
 
 
-def _group_expressions(group_by: str) -> tuple[str, str, str]:
-    if group_by == "organization":
-        return "NULL::text", "NULL::text", ""
-    if group_by == "member":
-        return "a.member_id", "NULL::text", ", a.member_id"
-    return "a.member_id", "a.instance_id", ", a.member_id, a.instance_id"
-
-
 def _build_usage_sql(query: UsageStoreQuery) -> tuple[str, tuple[object, ...]]:
     bucket_start_expr, bucket_end_expr = _bucket_expressions(query.bucket)
-    member_expr, instance_expr, group_extra = _group_expressions(query.group_by)
-    window_group_by: Final = (
-        "a.member_id"
-        if query.group_by == "member"
-        else ("a.member_id, a.instance_id" if query.group_by == "instance" else "")
+    member_expr: Final = "NULL::text" if query.group_by == "organization" else "a.member_id"
+    instance_expr: Final = "a.instance_id" if query.group_by == "instance" else "NULL::text"
+    after: Final = query.after
+    seek: Final = (
+        ""
+        if after is None
+        else """
+        WHERE (COALESCE(bucket_start, '-infinity'::timestamptz),
+               member_id IS NULL, COALESCE(member_id, ''),
+               instance_id IS NULL, COALESCE(instance_id, ''))
+            > (COALESCE($6::timestamptz, '-infinity'::timestamptz),
+               $7::text IS NULL, COALESCE($7::text, ''),
+               $8::text IS NULL, COALESCE($8::text, ''))
+    """
     )
-    group_by_clause: Final = "1, 2" + group_extra if query.bucket != "window" else window_group_by
-    group_sql: Final = f" GROUP BY {group_by_clause}" if group_by_clause else " HAVING COUNT(*) > 0"
-    sql: Final = (
-        "WITH deduped AS ("
-        " SELECT DISTINCT ON (sl.request_id)"
-        "  sl.request_id,"
-        '  sl."startTime",'
-        "  sl.total_tokens,"
-        "  sl.api_key,"
-        "  NULLIF(sl.\"user\", '') AS spend_user_id"
-        ' FROM "LiteLLM_SpendLogs" sl'
-        " WHERE sl.organization_id = $1"
-        "  AND sl.\"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')"
-        "  AND sl.\"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')"
-        "  AND sl.\"startTime\" <= ($4::timestamptz AT TIME ZONE 'UTC')"
-        ' ORDER BY sl.request_id, sl."startTime" ASC'
-        "), attributed AS ("
-        " SELECT"
-        "  d.request_id,"
-        '  d."startTime",'
-        "  d.total_tokens,"
-        "  COALESCE(ikb.member_id, d.spend_user_id) AS member_id,"
-        "  ikb.instance_id AS instance_id"
-        " FROM deduped d"
-        ' LEFT JOIN "AskPepio_InstanceKeyBinding" ikb'
-        "  ON ikb.key_id = d.api_key AND ikb.org_id = $1"
-        "), unattributed AS ("
-        " SELECT EXISTS ("
-        "  SELECT 1 FROM attributed"
-        "  WHERE member_id IS NULL OR instance_id IS NULL"
-        " ) AS has_unattributed"
-        ") "
-        "SELECT"
-        f" {bucket_start_expr} AS bucket_start,"
-        f" {bucket_end_expr} AS bucket_end,"
-        f" {member_expr} AS member_id,"
-        f" {instance_expr} AS instance_id,"
-        " COALESCE(SUM(a.total_tokens), 0)::bigint AS total_tokens,"
-        " COUNT(*)::bigint AS calls,"
-        " COALESCE(BOOL_OR(u.has_unattributed), false) AS has_unattributed"
-        " FROM attributed a"
-        " CROSS JOIN unattributed u"
-        f"{group_sql}"
-        " ORDER BY bucket_start ASC NULLS FIRST, member_id ASC NULLS LAST, instance_id ASC NULLS LAST"
-        " LIMIT $5 OFFSET $6"
-    )
+    sql: Final = f"""
+        WITH deduped AS (
+            SELECT DISTINCT ON (sl.request_id)
+                sl."startTime", sl.total_tokens, sl.api_key, NULLIF(sl."user", '') AS spend_user_id
+            FROM "LiteLLM_SpendLogs" sl
+            WHERE sl.organization_id = $1
+              AND sl."startTime" >= ($2::timestamptz AT TIME ZONE 'UTC')
+              AND sl."startTime" < ($3::timestamptz AT TIME ZONE 'UTC')
+              AND sl."startTime" <= ($4::timestamptz AT TIME ZONE 'UTC')
+              AND sl.created_at <= ($4::timestamptz AT TIME ZONE 'UTC')
+            ORDER BY sl.request_id, sl."startTime" ASC
+        ), attributed AS (
+            SELECT d."startTime", d.total_tokens,
+                   COALESCE(ikb.member_id, d.spend_user_id) AS member_id, ikb.instance_id
+            FROM deduped d
+            LEFT JOIN "AskPepio_InstanceKeyBinding" ikb
+              ON ikb.key_id = d.api_key AND ikb.org_id = $1
+             AND ikb.created_at <= ($4::timestamptz AT TIME ZONE 'UTC')
+        ), grouped AS (
+            SELECT {bucket_start_expr} AS bucket_start, {bucket_end_expr} AS bucket_end,
+                   {member_expr} AS member_id, {instance_expr} AS instance_id,
+                   COALESCE(SUM(a.total_tokens), 0)::bigint AS total_tokens, COUNT(*) AS calls,
+                   BOOL_OR(a.member_id IS NULL OR a.instance_id IS NULL) AS missing_identity
+            FROM attributed a
+            GROUP BY 1, 2, 3, 4
+        ), report AS (
+            SELECT grouped.*, BOOL_OR(missing_identity) OVER () AS has_unattributed,
+                   (SUM(calls) OVER ())::bigint AS report_calls,
+                   (SUM(total_tokens) OVER ())::bigint AS report_tokens
+            FROM grouped
+        )
+        SELECT * FROM report
+        {seek}
+        ORDER BY bucket_start ASC NULLS FIRST, member_id ASC NULLS LAST, instance_id ASC NULLS LAST
+        LIMIT $5
+    """
     params: Final[tuple[object, ...]] = (
         query.organization_id,
         _as_utc(query.start_at),
         _as_utc(query.end_at),
         _as_utc(query.as_of),
         query.limit + 1,
-        query.offset,
     )
-    return sql, params
+    return sql, params if after is None else (*params, after.bucket_start, after.member_id, after.instance_id)
 
 
 def _parse_usage_row(row: Mapping[str, object], query: UsageStoreQuery) -> UsageRow:

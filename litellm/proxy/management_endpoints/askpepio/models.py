@@ -6,8 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
-from typing_extensions import ReadOnly, TypedDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 GRANT_TYPE_TOKEN_EXCHANGE: Final = "urn:ietf:params:oauth:grant-type:token-exchange"
 GRANT_TYPE_CLIENT_CREDENTIALS: Final = "client_credentials"
@@ -67,11 +66,18 @@ class ModelMaxBudgetEntry(BaseModel):
 ModelMaxBudgetValue: TypeAlias = ModelMaxBudgetEntry | float
 
 
-class UsageCursorPayload(TypedDict):
-    """Decoded keyset/offset cursor payload for organization usage pagination."""
+class UsageCursorPayload(BaseModel):
+    """Position and report identity for a continuation request."""
 
-    as_of: ReadOnly[str]
-    offset: ReadOnly[int]
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    as_of: AwareDatetime
+    query_digest: str
+    bucket_start: AwareDatetime | None
+    member_id: str | None
+    instance_id: str | None
+    report_calls: int = Field(gt=0)
+    report_tokens: int
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +844,7 @@ class UsageStoreQuery(BaseModel):
     bucket: UsageBucketLiteral
     group_by: UsageGroupByLiteral
     limit: int = Field(default=100, ge=1, le=500)
-    offset: int = Field(default=0, ge=0)
+    after: UsageCursorPayload | None = None
 
     @model_validator(mode="after")
     def _validate_window(self) -> UsageStoreQuery:
@@ -871,6 +877,8 @@ class UsageStoreResult(BaseModel):
     rows: tuple[UsageRow, ...]
     has_more: bool
     has_unattributed_rows: bool
+    report_calls: int
+    report_tokens: int
 
 
 class UsageResponse(BaseModel):

@@ -4,10 +4,10 @@ import hashlib
 import secrets
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import MappingProxyType
 from typing import Final, Literal
 
 import check_openapi_docs
@@ -21,7 +21,6 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ModelAccessDeniedProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import _can_object_call_model
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.control_plane.proxy.allowlist import (
     Allowed,
     Denied,
@@ -82,6 +81,7 @@ from litellm.proxy.management_endpoints.askpepio.store import (
     AskPepioConflictError,
     LiteLLMKeyCacheEvictor,
 )
+from litellm.redis.stores.auth_cache import AuthObject
 
 TRUSTED_ISSUER: Final = "https://accounts.example.test"
 CONSOLE_KID: Final = "console-v1"
@@ -554,6 +554,9 @@ class IntegrationStore:
         self.instance_bindings[binding_id] = updated
         return updated
 
+    def member_key_transaction(self, user_id: str) -> nullcontext[IntegrationStore]:
+        return nullcontext(self)
+
     async def sync_member_shared_quota(self, data: MemberQuotaSyncInput) -> UserRecord:
         existing: Final = self.users[data.user_id]
         updated_user: Final = existing.model_copy(
@@ -708,7 +711,13 @@ class IntegrationStore:
             )
             for (mid, iid), vals in ordered_items
         )
-        return UsageStoreResult(rows=rows, has_more=False, has_unattributed_rows=has_unattributed)
+        return UsageStoreResult(
+            rows=rows,
+            has_more=False,
+            has_unattributed_rows=has_unattributed,
+            report_calls=sum(row.calls for row in rows),
+            report_tokens=sum(row.total_tokens for row in rows),
+        )
 
 
 @dataclass

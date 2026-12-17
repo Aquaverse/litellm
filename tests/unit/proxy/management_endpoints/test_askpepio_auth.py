@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import secrets
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal
@@ -14,6 +14,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
+from litellm.caching.redis_cache import _swallowed_redis_failures
 from litellm.proxy.management_endpoints.askpepio.auth_service import (
     AskPepioAuthService,
     OperationCoordinator,
@@ -55,7 +56,6 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     TeamMembershipRecord,
     TeamRecord,
     TeamUpsertInput,
-    UsageRow,
     UsageStoreQuery,
     UsageStoreResult,
     UserRecord,
@@ -64,7 +64,6 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     VerificationTokenRecord,
     VerificationTokenUpdateInput,
 )
-from litellm.caching.redis_cache import _swallowed_redis_failures
 from litellm.proxy.management_endpoints.askpepio.store import (
     RedisReplayStore,
     ReplayStoreUnavailableError,
@@ -456,11 +455,14 @@ class InMemoryAskPepioStore:
     ) -> InstanceKeyBindingRecord:
         raise NotImplementedError
 
+    def member_key_transaction(self, user_id: str) -> nullcontext[InMemoryAskPepioStore]:
+        return nullcontext(self)
+
     async def sync_member_shared_quota(self, data: MemberQuotaSyncInput) -> UserRecord:
         raise NotImplementedError
 
     async def query_organization_usage(self, query: UsageStoreQuery) -> UsageStoreResult:
-        return UsageStoreResult(rows=(), has_more=False, has_unattributed_rows=False)
+        return UsageStoreResult(rows=(), has_more=False, has_unattributed_rows=False, report_calls=0, report_tokens=0)
 
 
 def _generate_rsa_material(key_size: int = 3072) -> KeyMaterial:

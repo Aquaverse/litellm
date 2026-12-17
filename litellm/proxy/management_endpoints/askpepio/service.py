@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
@@ -66,6 +65,7 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     UsageResponse,
     UsageRow,
     UsageStoreQuery,
+    UsageStoreResult,
     UserRecord,
     UserUpsertInput,
     VerificationTokenCreateInput,
@@ -80,8 +80,6 @@ from litellm.proxy.management_endpoints.askpepio.store import (
 
 ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel)
 
-_CURSOR_ADAPTER: Final[TypeAdapter[UsageCursorPayload]] = TypeAdapter(UsageCursorPayload)
-_ISO_DATETIME_ADAPTER: Final[TypeAdapter[datetime]] = TypeAdapter(datetime)
 _ORG_STATUS_ADAPTER: Final[TypeAdapter[OrganizationStatus]] = TypeAdapter(OrganizationStatus)
 _INT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(int)
 
@@ -122,23 +120,30 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _encode_usage_cursor(*, as_of: datetime, offset: int) -> str:
-    payload: Final = json.dumps({"as_of": _as_utc(as_of).isoformat(), "offset": offset}, separators=(",", ":"))
-    return base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
+def _encode_usage_cursor(result: UsageStoreResult, as_of: datetime, query_digest: str) -> str:
+    last: Final = result.rows[-1]
+    payload: Final = UsageCursorPayload(
+        as_of=as_of,
+        query_digest=query_digest,
+        bucket_start=last.bucket_start,
+        member_id=last.member_id,
+        instance_id=last.instance_id,
+        report_calls=result.report_calls,
+        report_tokens=result.report_tokens,
+    )
+    return base64.urlsafe_b64encode(payload.model_dump_json().encode()).rstrip(b"=").decode("ascii")
 
 
-def _decode_usage_cursor(cursor: str) -> tuple[datetime, int]:
+def _decode_usage_cursor(cursor: str, query_digest: str) -> UsageCursorPayload:
     try:
         padded: Final = cursor + ("=" * (-len(cursor) % 4))
-        raw: Final = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-        parsed: Final = _CURSOR_ADAPTER.validate_json(raw)
-        as_of: Final = _as_utc(_ISO_DATETIME_ADAPTER.validate_python(parsed["as_of"]))
-        offset: Final = parsed["offset"]
+        raw: Final = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        parsed: Final = UsageCursorPayload.model_validate_json(raw)
     except (ValueError, UnicodeError, ValidationError) as exc:
         raise AskPepioAuthError(status_code=400, error="invalid_cursor", description="Malformed usage cursor") from exc
-    if offset < 0:
-        raise AskPepioAuthError(status_code=400, error="invalid_cursor", description="Negative usage cursor offset")
-    return as_of, offset
+    if parsed.query_digest != query_digest:
+        raise AskPepioAuthError(status_code=400, error="invalid_cursor", description="Usage query changed")
+    return parsed
 
 
 def _make_key_alias(org_id: str, member_id: str, instance_id: str, binding_version: int) -> str:
@@ -667,12 +672,21 @@ class AskPepioService:
                     error="invalid_key_digest",
                     description="Key must start with 'sk-' and match sha256(key) == key_id",
                 )
-            org: Final = await self._store.get_organization(organization_id=org_id, include_budget=True)
+            async with self._store.member_key_transaction(member_id) as store:
+                result, revoked = await _provision(store)
+            if revoked:
+                await self._cache_evictor.evict_keys(revoked)
+            if revoked is not None:
+                await self._cache_evictor.evict_member_quota(user_id=member_id, team_id=body.team_id)
+            return result
+
+        async def _provision(store: AskPepioStore) -> tuple[InstanceKeyResponse, tuple[str, ...] | None]:
+            org: Final = await store.get_organization(organization_id=org_id, include_budget=True)
             if org is None:
                 raise AskPepioAuthError(
                     status_code=404, error="organization_not_found", description="Organization not found"
                 )
-            member: Final = await self._store.get_user(user_id=member_id)
+            member: Final = await store.get_user(user_id=member_id)
             if member is None:
                 raise AskPepioAuthError(status_code=404, error="member_not_found", description="Member not found")
             if member.organization_id != org_id:
@@ -690,12 +704,12 @@ class AskPepioService:
                     error="member_disabled",
                     description="Disabled member cannot provision or rotate instance keys",
                 )
-            team: Final = await self._resolve_optional_team(org_id=org_id, team_id=body.team_id)
+            team: Final = await self._resolve_optional_team(store=store, org_id=org_id, team_id=body.team_id)
 
-            existing_binding: Final = await self._store.get_instance_binding_by_key_id(key_id=body.key_id)
-            existing_key: Final = await self._store.get_verification_token_by_hash(token=body.key_id)
+            existing_binding: Final = await store.get_instance_binding_by_key_id(key_id=body.key_id)
+            existing_key: Final = await store.get_verification_token_by_hash(token=body.key_id)
             if existing_binding is not None:
-                return _handle_existing_instance_binding(
+                existing_response: Final = _handle_existing_instance_binding(
                     existing_binding=existing_binding,
                     existing_key=existing_key,
                     org_id=org_id,
@@ -703,6 +717,7 @@ class AskPepioService:
                     instance_id=instance_id,
                     catalog=self._catalog,
                 )
+                return existing_response, None
             if existing_key is not None:
                 raise AskPepioAuthError(
                     status_code=409,
@@ -710,7 +725,7 @@ class AskPepioService:
                     description="Existing or legacy key_id cannot be bound via instance provisioning",
                 )
 
-            prior_bindings: Final = await self._store.list_instance_bindings(
+            prior_bindings: Final = await store.list_instance_bindings(
                 org_id=org_id,
                 member_id=member_id,
                 instance_id=instance_id,
@@ -720,14 +735,14 @@ class AskPepioService:
             projected: Final = await project_open_sol_key(
                 template_ref=body.template_ref,
                 config=self._config,
-                store=self._store,
+                store=store,
                 catalog=self._catalog,
                 org=org,
                 user=member,
                 team=team,
             )
 
-            await self._store.sync_member_shared_quota(
+            await store.sync_member_shared_quota(
                 MemberQuotaSyncInput(
                     user_id=member_id,
                     team_id=body.team_id,
@@ -742,37 +757,15 @@ class AskPepioService:
                     actor=caller.litellm_user_id,
                 )
             )
-            await self._cache_evictor.evict_member_quota(user_id=member_id, team_id=body.team_id)
 
-            for prior_binding in prior_bindings:
-                if prior_binding.is_current:
-                    await self._store.update_instance_binding(
-                        binding_id=prior_binding.binding_id,
-                        data=InstanceKeyBindingUpdateInput(
-                            is_current=False,
-                            status="revoked",
-                            block_reason=prior_binding.block_reason or "rotated",
-                        ),
-                    )
-
-            prior_tokens: Final = await self._store.find_instance_tokens(
-                organization_id=org_id,
-                user_id=member_id,
+            prior_ids: Final = await _revoke_rotated_keys(
+                store,
+                org_id=org_id,
+                member_id=member_id,
                 instance_id=instance_id,
+                prior_bindings=prior_bindings,
+                actor=caller.litellm_user_id,
             )
-            prior_active: Final = tuple(tok for tok in prior_tokens if tok.blocked is not True)
-            if prior_active:
-                meta_updates: Final = {
-                    tok.token: {**tok.metadata, "askpepio_rotated": True, "askpepio_key_status": "revoked"}
-                    for tok in prior_active
-                }
-                prior_ids: Final = tuple(tok.token for tok in prior_active)
-                await self._store.soft_block_tokens(
-                    tokens=prior_ids,
-                    metadata_updates_by_token=meta_updates,
-                    updated_by=caller.litellm_user_id,
-                )
-                await self._cache_evictor.evict_keys(prior_ids)
 
             metadata: Final[dict[str, object]] = {  # mutable-ok: local construction before frozen DTO
                 "askpepio_instance_id": instance_id,
@@ -788,7 +781,7 @@ class AskPepioService:
                 metadata["model_tpm_limit"] = projected.model_tpm_limit
 
             try:
-                await self._store.create_verification_token(
+                await store.create_verification_token(
                     VerificationTokenCreateInput(
                         token=body.key_id,
                         key_alias=_make_key_alias(org_id, member_id, instance_id, next_version),
@@ -809,7 +802,7 @@ class AskPepioService:
                         created_by=caller.litellm_user_id,
                     )
                 )
-                await self._store.create_instance_binding(
+                await store.create_instance_binding(
                     InstanceKeyBindingCreateInput(
                         org_id=org_id,
                         member_id=member_id,
@@ -824,7 +817,7 @@ class AskPepioService:
             except AskPepioConflictError as exc:
                 raise AskPepioAuthError(status_code=409, error="key_id_conflict", description=str(exc)) from exc
 
-            return InstanceKeyResponse(
+            response: Final = InstanceKeyResponse(
                 organization_id=org_id,
                 user_id=member_id,
                 instance_id=instance_id,
@@ -836,6 +829,7 @@ class AskPepioService:
                 models=projected.models,
                 model_configurations=projected.model_configurations,
             )
+            return response, prior_ids
 
         return await self._run_idempotent_write(
             caller=caller,
@@ -1309,7 +1303,17 @@ class AskPepioService:
                 description=f"limit must be between 1 and {MAX_USAGE_LIMIT}",
             )
 
-        as_of, offset = _decode_usage_cursor(cursor) if cursor is not None else (self._now_utc(), 0)
+        query_digest: Final = compute_request_digest(
+            {
+                "org_id": org_id,
+                "from": start_utc.isoformat(),
+                "to": end_utc.isoformat(),
+                "bucket": bucket,
+                "group_by": group_by,
+            }
+        )
+        after: Final = _decode_usage_cursor(cursor, query_digest) if cursor is not None else None
+        as_of: Final = after.as_of if after is not None else self._now_utc()
         result: Final = await self._store.query_organization_usage(
             UsageStoreQuery(
                 organization_id=org_id,
@@ -1319,10 +1323,18 @@ class AskPepioService:
                 bucket=bucket,
                 group_by=group_by,
                 limit=limit,
-                offset=offset,
+                after=after,
             )
         )
-        next_cursor: Final = _encode_usage_cursor(as_of=as_of, offset=offset + limit) if result.has_more else None
+        if after is not None and (
+            result.report_calls != after.report_calls or result.report_tokens != after.report_tokens
+        ):
+            raise AskPepioAuthError(
+                status_code=409,
+                error="usage_snapshot_changed",
+                description="Usage changed during pagination. Restart the query without a cursor.",
+            )
+        next_cursor: Final = _encode_usage_cursor(result, as_of, query_digest) if result.has_more else None
         coverage: Final[UsageCoverageLiteral] = (
             "partial" if next_cursor is not None or result.has_unattributed_rows else "complete"
         )
@@ -1334,10 +1346,11 @@ class AskPepioService:
             next_cursor=next_cursor,
         )
 
-    async def _resolve_optional_team(self, *, org_id: str, team_id: str | None) -> TeamRecord | None:
+    @staticmethod
+    async def _resolve_optional_team(*, store: AskPepioStore, org_id: str, team_id: str | None) -> TeamRecord | None:
         if team_id is None:
             return None
-        team: Final = await self._store.get_team(team_id=team_id)
+        team: Final = await store.get_team(team_id=team_id)
         if team is None:
             raise AskPepioAuthError(status_code=404, error="team_not_found", description="Team not found")
         if team.organization_id != org_id:
@@ -1357,6 +1370,46 @@ def _org_response(org: OrganizationRecord, *, version: int, status: Organization
         version=version,
         models=org.models,
     )
+
+
+async def _revoke_rotated_keys(
+    store: AskPepioStore,
+    *,
+    org_id: str,
+    member_id: str,
+    instance_id: str,
+    prior_bindings: tuple[InstanceKeyBindingRecord, ...],
+    actor: str,
+) -> tuple[str, ...]:
+    for prior_binding in prior_bindings:
+        if prior_binding.is_current:
+            await store.update_instance_binding(
+                binding_id=prior_binding.binding_id,
+                data=InstanceKeyBindingUpdateInput(
+                    is_current=False,
+                    status="revoked",
+                    block_reason=prior_binding.block_reason or "rotated",
+                ),
+            )
+
+    prior_tokens: Final = await store.find_instance_tokens(
+        organization_id=org_id,
+        user_id=member_id,
+        instance_id=instance_id,
+    )
+    prior_active: Final = tuple(tok for tok in prior_tokens if tok.blocked is not True)
+    prior_ids: Final = tuple(tok.token for tok in prior_active)
+    if prior_active:
+        meta_updates: Final = {
+            tok.token: {**tok.metadata, "askpepio_rotated": True, "askpepio_key_status": "revoked"}
+            for tok in prior_active
+        }
+        await store.soft_block_tokens(
+            tokens=prior_ids,
+            metadata_updates_by_token=meta_updates,
+            updated_by=actor,
+        )
+    return prior_ids
 
 
 def _handle_existing_instance_binding(

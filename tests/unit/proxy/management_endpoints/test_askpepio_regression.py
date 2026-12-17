@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import secrets
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -343,6 +344,9 @@ class _PrismaDbStub:
         )
         self.litellm_verificationtoken: Final = _PrismaTableStub(LiteLLM_VerificationToken, "token")
 
+    def tx(self) -> nullcontext[_PrismaDbStub]:
+        return nullcontext(self)
+
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         return ()
 
@@ -669,6 +673,9 @@ class _MinimalInMemoryStore:
         self.instance_bindings[binding_id] = updated
         return updated
 
+    def member_key_transaction(self, user_id: str) -> nullcontext[_MinimalInMemoryStore]:
+        return nullcontext(self)
+
     async def sync_member_shared_quota(self, data: MemberQuotaSyncInput) -> UserRecord:
         existing: Final = self.users[data.user_id]
         updated_user: Final = existing.model_copy(
@@ -764,7 +771,7 @@ class _MinimalInMemoryStore:
         return 0
 
     async def query_organization_usage(self, query: UsageStoreQuery) -> UsageStoreResult:
-        return UsageStoreResult(rows=(), has_more=False, has_unattributed_rows=False)
+        return UsageStoreResult(rows=(), has_more=False, has_unattributed_rows=False, report_calls=0, report_tokens=0)
 
 
 @pytest.mark.asyncio

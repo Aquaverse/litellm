@@ -458,7 +458,12 @@ async def get_usage(
     cursor: Annotated[str | None, Query()] = None,
     authorization: Annotated[str | None, Header()] = None,
 ) -> UsageResponse | JSONResponse:
-    """Aggregate deduplicated organization usage attributed to members and device instances."""
+    """Aggregate deduplicated organization usage attributed to members and device instances.
+
+    Reuse next_cursor with the same organization, time range, bucket and grouping.
+    If the report totals change during pagination, discard earlier pages and restart
+    without a cursor after a 409 usage_snapshot_changed response.
+    """
     try:
         return await service.get_usage(
             authorization_header=authorization,

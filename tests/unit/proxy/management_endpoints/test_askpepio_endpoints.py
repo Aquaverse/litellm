@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,6 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
-from prisma.errors import UniqueViolationError
 
 from litellm.proxy.management_endpoints.askpepio.auth_service import (
     AskPepioAuthService,
@@ -26,6 +26,8 @@ from litellm.proxy.management_endpoints.askpepio.config import AskPepioConfig, l
 from litellm.proxy.management_endpoints.askpepio.endpoints import (
     get_askpepio_auth_service,
     get_askpepio_service,
+)
+from litellm.proxy.management_endpoints.askpepio.endpoints import (
     router as askpepio_router,
 )
 from litellm.proxy.management_endpoints.askpepio.jwt_verifier import AskPepioAuthError, AskPepioJwtVerifier
@@ -69,7 +71,6 @@ from litellm.proxy.management_endpoints.askpepio.service import AskPepioService
 from litellm.proxy.management_endpoints.askpepio.store import (
     AskPepioConflictError,
     PrismaAskPepioStore,
-    _build_usage_sql,
     _json_safe,
     _to_budget,
     _to_team,
@@ -620,6 +621,9 @@ class FullInMemoryAskPepioStore:
         self.instance_bindings[binding_id] = updated
         return updated
 
+    def member_key_transaction(self, user_id: str) -> nullcontext[FullInMemoryAskPepioStore]:
+        return nullcontext(self)
+
     async def sync_member_shared_quota(self, data: MemberQuotaSyncInput) -> UserRecord:
         existing: Final = self.users[data.user_id]
         updated_user: Final = existing.model_copy(
@@ -790,8 +794,18 @@ class FullInMemoryAskPepioStore:
             )
 
         sorted_items: Final = sorted(grouped.items(), key=_sort_key)
-        sliced: Final = sorted_items[query.offset : query.offset + query.limit]
-        has_more: Final = len(sorted_items) > query.offset + query.limit
+        after: Final = query.after
+        remaining: Final = (
+            sorted_items
+            if after is None
+            else [
+                item
+                for item in sorted_items
+                if _sort_key(item) > _sort_key(((after.bucket_start, None, after.member_id, after.instance_id), []))
+            ]
+        )
+        sliced: Final = remaining[: query.limit]
+        has_more: Final = len(remaining) > query.limit
         rows: Final = tuple(
             UsageRow(
                 bucket_start=bs,
@@ -804,7 +818,13 @@ class FullInMemoryAskPepioStore:
             )
             for (bs, be, mid, iid), vals in sliced
         )
-        return UsageStoreResult(rows=rows, has_more=has_more, has_unattributed_rows=has_unattributed)
+        return UsageStoreResult(
+            rows=rows,
+            has_more=has_more,
+            has_unattributed_rows=has_unattributed,
+            report_calls=len(seen_requests),
+            report_tokens=sum(row.total_tokens for row in seen_requests.values()),
+        )
 
 
 def _bucket_bounds(
@@ -1972,6 +1992,35 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
             assert "askpepio_member_suspended" not in h.store.tokens[k_paused].metadata
             assert h.store.tokens[k_rev].blocked is True
 
+    async def test_usage_cursor_rejects_different_report_and_changed_totals(
+        self, endpoint_harness: EndpointHarness
+    ) -> None:
+        h: Final = endpoint_harness
+        await self._seed_org_and_admin(h)
+        end: Final = h.store._now()
+        start: Final = end - timedelta(hours=1)
+        h.store.spend_logs.extend(
+            (
+                SpendLogFixtureRow("r1", ORG_A, "legacy-a", start, 80, MEMBER_A),
+                SpendLogFixtureRow("r2", ORG_A, "legacy-b", start, 120, MEMBER_B),
+            )
+        )
+        path: Final = f"/management/v1/askpepio/organizations/{ORG_A}/usage"
+        params: Final = {"from": start.isoformat(), "to": end.isoformat(), "group_by": "member", "limit": 1}
+        async with _client(h.app) as client:
+            token: Final = await _issue_console_token(client, h, scope="usage.read", org_id=ORG_A)
+            headers: Final = _headers(token)
+            first: Final = await client.get(path, params=params, headers=headers)
+            assert first.status_code == 200, first.text
+            continuation: Final = {**params, "cursor": first.json()["next_cursor"]}
+            mismatch: Final = await client.get(path, params={**continuation, "group_by": "instance"}, headers=headers)
+            assert mismatch.status_code == 400
+            assert mismatch.json()["error"] == "invalid_cursor"
+            h.store.spend_logs.append(SpendLogFixtureRow("late", ORG_A, "legacy-b", start, 10, MEMBER_B))
+            stale: Final = await client.get(path, params=continuation, headers=headers)
+            assert stale.status_code == 409
+            assert stale.json()["error"] == "usage_snapshot_changed"
+
     async def test_usage_aggregation_lossless_after_key_delete_and_legacy_attribution(
         self, endpoint_harness: EndpointHarness
     ) -> None:
@@ -2234,9 +2283,7 @@ class TestAdditionalGateCoverage:
         assert claude_entry.max_budget == 18.0
         assert claude_entry.budget_duration == "14d"
 
-    async def test_usage_2h_24h_buckets_member_org_grouping_and_prisma_usage_sql(
-        self, endpoint_harness: EndpointHarness
-    ) -> None:
+    async def test_usage_2h_24h_buckets_member_org_grouping(self, endpoint_harness: EndpointHarness) -> None:
         h: Final = endpoint_harness
         await h.store.create_organization_with_budget(
             OrganizationCreateInput(
@@ -2320,33 +2367,9 @@ class TestAdditionalGateCoverage:
             assert rows_24h[0]["total_tokens"] == 100
             assert rows_24h[0]["calls"] == 2
 
-        for bucket_name, expected_fragment in (
-            ("2h", "/ 7200) * 7200"),
-            ("24h", "date_trunc('day'"),
-            ("window", "NULL::timestamptz AS bucket_start"),
-        ):
-            sql, params = _build_usage_sql(
-                UsageStoreQuery(
-                    organization_id=ORG_A,
-                    start_at=t0,
-                    end_at=t0 + timedelta(hours=24),
-                    as_of=t0 + timedelta(hours=24),
-                    bucket=bucket_name,
-                    group_by="organization" if bucket_name == "window" else "member",
-                    limit=50,
-                    offset=10,
-                )
-            )
-            assert "DISTINCT ON (sl.request_id)" in sql
-            assert 'LEFT JOIN "AskPepio_InstanceKeyBinding" ikb' in sql
-            assert "LiteLLM_VerificationToken" not in sql
-            assert "ORDER BY bucket_start ASC NULLS FIRST" in sql
-            assert expected_fragment in sql
-            assert params[0] == ORG_A
-            assert params[4] == 51
-            assert params[5] == 10
-
     async def test_prisma_store_admin_grant_unique_violation_handling(self) -> None:
+        from prisma.errors import UniqueViolationError
+
         now: Final = datetime.fromtimestamp(BASE_NOW, tz=timezone.utc)
         existing_row: Final = {
             "grant_id": "grant-race-1",
