@@ -130,7 +130,7 @@ WITH grouped AS (
         sum(pending) AS pending, sum(settled_micros) AS settled_micros, sum(reserved_micros) AS reserved_micros,
         coalesce(bool_or(calls>0 AND (member_id='' OR instance_id='')),false) AS has_unattributed
     FROM "AskPepio_DailySummary" WHERE {_SCOPE}
-        AND day BETWEEN coalesce($5::date,'-infinity'::date) AND $6::date
+        AND day BETWEEN coalesce($5::text::date,'-infinity'::date) AND $6::text::date
     GROUP BY GROUPING SETS ((day),())
 )
 SELECT (SELECT min(day)::text FROM "AskPepio_DailySummary" WHERE {_SCOPE}) AS earliest, day::text, has_unattributed,

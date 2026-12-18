@@ -654,7 +654,7 @@ async def test_repairs_lock_price_history_release_only_stale_reservations_and_su
         run_id="task",
         request_id="held",
         model="demo",
-        created_at=_START,
+        created_at=datetime.now(timezone.utc),
         status="pending",
         reserved=3000,
         amount=None,
@@ -796,6 +796,91 @@ async def _enable_daily_reports(db: Prisma) -> None:
     async with db.tx() as tx:
         for statement in split_statements(sql):
             await tx.execute_raw(statement)
+
+
+async def test_cached_ledger_windows_isolate_both_sides_of_midnight(db: Prisma) -> None:
+    await db.execute_raw(
+        """INSERT INTO "AskPepio_GatewayCall"
+        (org_id,call_id,member_id,instance_id,request_id,model,status,created_at,reserved,amount,snapshot,audit)
+        SELECT 'org',id,'alice','pc',id,'demo','settled',at_utc,0,40,
+               '{"rate":null,"model_name":"Demo","catalog_version":1}'::jsonb,'{"outcome":"replaced"}'::jsonb
+        FROM (VALUES ('before',timestamp '2024-02-28 15:59:59.999'),('after',timestamp '2024-02-28 16:00:00'))
+             AS calls(id,at_utc)"""
+    )
+    base: Final = "/management/v1/askpepio/organizations/org"
+    midnight: Final = "2024-02-29T00:00:00+08:00"
+    async with await _console_client(db, ("gateway.audit.read", "cost.read")) as http:
+        detail: Final = await http.get(base + "/gateway/requests/before")
+        assert detail.status_code == 200, detail.text
+        for path in ("/gateway/requests", "/gateway/privacy/events", "/costs/transactions"):
+            for start, end, expected in (
+                ("2024-02-28T15:59:59.999Z", midnight, "before"),
+                (midnight, "2024-02-28T16:00:00.001Z", "after"),
+            ):
+                response = await http.get(base + path, params={"from": start, "to": end})
+                assert response.status_code == 200, response.text
+                assert [row["request_id"] for row in response.json()["rows"]] == [expected]
+        assert (await http.get(base + "/gateway/requests/after")).json()["request_id"] == "after"
+
+
+async def test_calendar_switches_from_all_history_to_an_explicit_day(db: Prisma) -> None:
+    await _enable_daily_reports(db)
+    base: Final = "/management/v1/askpepio/organizations/org"
+    async with await _console_client(db, ("usage.read", "cost.read")) as http:
+        history: Final = await http.get(base + "/usage/summary?range=all")
+        assert history.status_code == 200, history.text
+        daily: Final = await http.get(base + "/costs/daily?from=2024-02-29&to=2024-02-29")
+        assert daily.status_code == 200, daily.text
+        assert [day["date"] for day in daily.json()["days"]] == ["2024-02-29"]
+        assert daily.json()["totals"]["cost"]["settled_micros"] == 0
+
+
+async def test_ledger_admission_time_drives_beijing_charge_day(db: Prisma) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Entry, Snapshot, record
+
+    await _enable_daily_reports(db)
+    base: Final = "/management/v1/askpepio/organizations/org"
+    day: Final = "?from=2024-02-28&to=2024-02-29"
+    midnight: Final = datetime(2024, 2, 29, tzinfo=timezone(timedelta(hours=8)))
+    async with await _console_client(db, ("cost.read", "gateway.audit.read")) as http:
+        async with db.tx() as tx:
+            await tx.execute_raw("SET LOCAL TIME ZONE 'Asia/Shanghai'")
+            for name, ts in (("before", midnight - timedelta(microseconds=1)), ("after", midnight)):
+                await record(
+                    tx,
+                    Entry(
+                        call_id=name,
+                        org_id="org",
+                        member_id="alice",
+                        instance_id="pc",
+                        agent_id=None,
+                        run_id=None,
+                        request_id=name,
+                        model="demo",
+                        created_at=ts,
+                        status="pending",
+                        reserved=100,
+                        amount=None,
+                        snapshot=Snapshot(rate=None, model_name="Demo", catalog_version=1),
+                        audit={},
+                        usage=None,
+                    ),
+                )
+        await db.execute_raw(
+            """UPDATE "AskPepio_GatewayCall" SET status='settled', reserved=0,
+               amount=CASE request_id WHEN 'before' THEN 40 ELSE 70 END WHERE org_id='org'"""
+        )
+        before: Final = await http.get(base + "/gateway/requests/before")
+        assert datetime.fromisoformat(before.json()["created_at"].replace("Z", "+00:00")) == midnight - timedelta(
+            milliseconds=1
+        )
+        report: Final = await http.get(base + "/costs/daily" + day)
+        assert report.status_code == 200, report.text
+        assert [(d["date"], d["cost"]["settled_micros"]) for d in report.json()["days"]] == [
+            ("2024-02-28", 40),
+            ("2024-02-29", 70),
+        ]
+        assert report.json()["totals"]["cost"]["settled_micros"] == 110
 
 
 async def test_calendar_summary_keeps_old_totals_and_applies_late_corrections_to_original_day(
