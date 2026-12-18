@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import chain
 from typing import Final, Literal
 from uuid import uuid4
@@ -432,11 +432,16 @@ async def denial(
     return None
 
 
+def _utc_parameter(value: datetime, *, precision: Literal["milliseconds", "microseconds"] = "microseconds") -> str:
+    utc: Final = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return utc.replace(tzinfo=None).isoformat(timespec=precision)
+
+
 async def record(db: GatewayDB, entry: Entry) -> None:
     created: Final = await db.query_raw(
         """INSERT INTO "AskPepio_GatewayCall"
-        (call_id,org_id,member_id,instance_id,agent_id,run_id,request_id,model,status,reserved,snapshot,audit)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb)
+        (call_id,org_id,member_id,instance_id,agent_id,run_id,request_id,model,status,reserved,snapshot,audit,created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::text::timestamp)
         ON CONFLICT (org_id,request_id) DO NOTHING RETURNING call_id""",
         entry.call_id,
         entry.org_id,
@@ -450,6 +455,7 @@ async def record(db: GatewayDB, entry: Entry) -> None:
         entry.reserved,
         entry.snapshot.model_dump_json(),
         json.dumps(entry.audit),
+        _utc_parameter(entry.created_at, precision="milliseconds"),
     )
     if not created:
         raise HTTPException(409, "request_already_admitted")
@@ -465,16 +471,17 @@ async def entries(
     request_id: str | None = None,
 ) -> tuple[Entry, ...]:
     await reconcile(db, org)
+    # Bind optional bounds as text even when Prisma first prepares the statement with NULLs.
     rows: Final = await db.query_raw(
         """SELECT * FROM "AskPepio_GatewayCall" WHERE org_id=$1
-        AND ($2::timestamptz IS NULL OR created_at>=($2::timestamptz AT TIME ZONE 'UTC'))
-        AND ($3::timestamptz IS NULL OR created_at<($3::timestamptz AT TIME ZONE 'UTC'))
+        AND ($2::text IS NULL OR created_at>=$2::text::timestamp)
+        AND ($3::text IS NULL OR created_at<$3::text::timestamp)
         AND ($4::jsonb IS NULL OR run_id IN (SELECT jsonb_array_elements_text($4::jsonb)))
         AND ($5::text IS NULL OR request_id=$5)
         ORDER BY created_at DESC,call_id DESC LIMIT 50001""",
         org,
-        start,
-        end,
+        _utc_parameter(start) if start is not None else None,
+        _utc_parameter(end) if end is not None else None,
         json.dumps(tuple(runs)) if runs else None,
         request_id,
     )
