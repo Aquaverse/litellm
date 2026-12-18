@@ -6,6 +6,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
@@ -106,38 +107,198 @@ class _RestoreRegexCache:
 
 _REGEX_CACHE: Final = _RestoreRegexCache()
 
+_DATE_SHAPE_RE: Final = re.compile(r"^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}$")
+_IPV4_SHAPE_RE: Final = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_NUMERIC_IDENTIFIER_RE: Final = re.compile(r"^(?:\+?[0-9][0-9 \t./()\-*]{5,}[0-9Xx]|[A-Z]{2}\d{2}[0-9A-Z ]{10,}\d{4})$")
+_IDENTIFIER_SEP_RE: Final = re.compile(r"[ \t./()\-*]+")
+_TAIL_TOKEN_RE: Final = re.compile(r"^\d{3}[\dXx]$")
+_ASCII_ALNUM_RE: Final = re.compile(r"[0-9A-Za-z]")
+_TAIL_OPEN_WRAP: Final = r"""[ \t*_`"'“‘「『（(\[【#]*"""
+_TAIL_CLOSE_WRAP: Final = r"""[*_`"'”’」』）)\]】]*"""
+_TAIL_DIRECT_CUE: Final = (
+    r"(?:尾号|尾数|(?:后|末|最后)[ \t]*(?:四|4)[ \t]*位"
+    r"|(?i:(?:ending|ends)[ \t]+(?:in|with)|last[ \t]+(?:4|four)[ \t]+digits?|tail(?:[ \t]+digits?)?"
+    r"|endet[ \t]+auf|endung|letzten?[ \t]+(?:4|vier)[ \t]+ziffern))"
+)
+_TAIL_VERB_GAP: Final = r"(?:[ \t]*(?:为|是|指|(?i:is|of)))?(?:[ \t]*[:：=])?"
+_TAIL_COORD_GAP: Final = r"[ \t]*(?:更新为|改为|改成|变为|换成|替换为|调整为|或|和|及|与|/|、|,|，|->|→|(?i:to|or|and))"
+_TAIL_CUE_SUFFIX_RE: Final = re.compile(
+    rf"{_TAIL_DIRECT_CUE}{_TAIL_VERB_GAP}{_TAIL_OPEN_WRAP}"
+    rf"(?:\d{{3}}[\dXx]{_TAIL_CLOSE_WRAP}{_TAIL_COORD_GAP}{_TAIL_VERB_GAP}{_TAIL_OPEN_WRAP})?\Z"
+)
+_TAIL_CONTEXT_WINDOW: Final = 64
+
+
+class _TailRegexCache:
+    def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
+        self._cache: Final[dict[tuple[str, ...], re.Pattern[str]]] = {}  # mutable-ok: bounded tail regex cache
+
+    def get(self, tail_keys: tuple[str, ...]) -> re.Pattern[str] | None:
+        if not tail_keys:
+            return None
+        with self._lock:
+            cached: Final = self._cache.get(tail_keys)
+            if cached is not None:
+                return cached
+            if len(self._cache) > 256:
+                self._cache.clear()
+            joined: Final = "|".join(re.escape(key) for key in tail_keys)
+            compiled: Final = re.compile(rf"(?<![0-9A-Za-z])(?:{joined})(?![0-9A-Za-z])")
+            self._cache[tail_keys] = compiled
+            return compiled
+
+
+_TAIL_REGEX_CACHE: Final = _TailRegexCache()
+
+
+def _extract_identifier_tail_pair(fake_core: str, orig_core: str) -> tuple[str, str] | None:
+    if not fake_core or not orig_core:
+        return None
+    if _DATE_SHAPE_RE.fullmatch(fake_core) or _IPV4_SHAPE_RE.fullmatch(fake_core):
+        return None
+    if not _NUMERIC_IDENTIFIER_RE.fullmatch(fake_core) or not _NUMERIC_IDENTIFIER_RE.fullmatch(orig_core):
+        return None
+    fake_compact: Final = _IDENTIFIER_SEP_RE.sub("", fake_core)
+    orig_compact: Final = _IDENTIFIER_SEP_RE.sub("", orig_core)
+    if len(fake_compact) < 7 or len(orig_compact) < 7:
+        return None
+    fake_tail: Final = fake_compact[-4:]
+    orig_tail: Final = orig_compact[-4:]
+    if not _TAIL_TOKEN_RE.fullmatch(fake_tail) or not _TAIL_TOKEN_RE.fullmatch(orig_tail) or fake_tail == orig_tail:
+        return None
+    return fake_tail, orig_tail
+
+
+def _derive_tail_map(restore_map: Mapping[str, str]) -> Mapping[str, str]:
+    candidates: Final[dict[str, set[str]]] = {}  # mutable-ok: groups original tails per fake tail
+    for raw_fake, raw_orig in restore_map.items():
+        pair = _extract_identifier_tail_pair(raw_fake.strip(), raw_orig.strip())
+        if pair is not None:
+            candidates.setdefault(pair[0], set()).add(pair[1])
+    unambiguous: Final[dict[str, str]] = {}  # mutable-ok: filters to unique 4-digit tail mappings
+    for fake_tail, orig_tails in candidates.items():
+        if len(orig_tails) == 1 and fake_tail not in restore_map:
+            unambiguous[fake_tail] = next(iter(orig_tails))
+    return MappingProxyType(unambiguous)
+
+
+def _shift_ranges_in_gap(
+    protected_ranges: Sequence[tuple[int, int]],
+    gap_start: int,
+    gap_end: int,
+    delta: int,
+    target: list[tuple[int, int]],  # mutable-ok: accumulates shifted protected ranges
+) -> None:
+    for p_start, p_end in protected_ranges:
+        if gap_start <= p_start and p_end <= gap_end:
+            target.append((p_start + delta, p_end + delta))
+
+
+def _restore_text_with_hits(
+    text: str,
+    restore_map: Mapping[str, str],
+    *,
+    protected_ranges: Sequence[tuple[int, int]] = (),
+    left_context: str = "",
+) -> tuple[str, int]:
+    if not text:
+        return text, 0
+    compiled: Final = _REGEX_CACHE.get(restore_map)
+    if compiled is None:
+        return text, 0
+    pattern, keys = compiled
+
+    pieces: Final[list[str]] = []  # mutable-ok: builds primary restored string
+    step2_protected: Final[list[tuple[int, int]]] = []  # mutable-ok: protects already-restored and excluded spans
+    cursor = 0  # rebind-ok: tracks input offset across primary regex matches
+    out_len = 0  # rebind-ok: tracks output offset across primary regex matches
+    hits = 0  # rebind-ok: counts total primary and contextual tail replacements
+
+    for match in pattern.finditer(text):
+        m_start, m_end = match.start(), match.end()
+        idx = match.lastindex
+        if idx is None or overlaps_ranges(m_start, m_end, protected_ranges):
+            continue
+        gap = text[cursor:m_start]
+        if protected_ranges:
+            _shift_ranges_in_gap(protected_ranges, cursor, m_start, out_len - cursor, step2_protected)
+        pieces.append(gap)
+        out_len += len(gap)
+        repl = restore_map[keys[idx - 1]]
+        pieces.append(repl)
+        step2_protected.append((out_len, out_len + len(repl)))
+        out_len += len(repl)
+        cursor = m_end
+        hits += 1
+
+    if protected_ranges:
+        _shift_ranges_in_gap(protected_ranges, cursor, len(text), out_len - cursor, step2_protected)
+    pieces.append(text[cursor:])
+    step1_text: Final = "".join(pieces) if hits else text
+
+    tail_map: Final = _derive_tail_map(restore_map)
+    tail_pattern: Final = _TAIL_REGEX_CACHE.get(tuple(sorted(tail_map)))
+    if tail_pattern is None:
+        return step1_text, hits
+
+    tail_hits = 0  # rebind-ok: counts contextual tail replacements
+
+    def replace_tail(match: re.Match[str]) -> str:
+        nonlocal tail_hits
+        if overlaps_ranges(match.start(), match.end(), step2_protected):
+            return match.group(0)
+        preceding: Final = (left_context + step1_text[: match.start()])[-_TAIL_CONTEXT_WINDOW:]
+        if _TAIL_CUE_SUFFIX_RE.search(preceding) is None:
+            return match.group(0)
+        tail_hits += 1  # rebind-ok: increments contextual tail hit counter
+        return tail_map[match.group(0)]
+
+    final_text: Final = tail_pattern.sub(replace_tail, step1_text)
+    return final_text, hits + tail_hits
+
+
+def _tail_stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
+    if not text:
+        return 0
+    tail_map: Final = _derive_tail_map(restore_map)
+    if not tail_map:
+        return 0
+    max_probe: Final = min(4, len(text))
+    for k in range(max_probe, 0, -1):
+        suffix = text[-k:]
+        if not any(key.startswith(suffix) for key in tail_map):
+            continue
+        prev_char = text[-k - 1] if len(text) > k else (left_context[-1] if left_context else "")
+        if prev_char and _ASCII_ALNUM_RE.fullmatch(prev_char):
+            continue
+        preceding = (left_context + text[:-k])[-_TAIL_CONTEXT_WINDOW:]
+        if _TAIL_CUE_SUFFIX_RE.search(preceding) is not None:
+            return k
+    return 0
+
 
 def restore_sensitive_text(
     text: str,
     restore_map: Mapping[str, str],
     *,
     protected_ranges: Sequence[tuple[int, int]] = (),
+    left_context: str = "",
 ) -> str:
-    if not text:
-        return text
-    compiled: Final = _REGEX_CACHE.get(restore_map)
-    if compiled is None:
-        return text
-    pattern, keys = compiled
-
-    def replace_match(match: re.Match[str]) -> str:
-        if overlaps_ranges(match.start(), match.end(), protected_ranges):
-            return match.group()
-        idx: Final = match.lastindex
-        if idx is None:
-            return match.group()
-        return restore_map[keys[idx - 1]]
-
-    return pattern.sub(replace_match, text)
+    restored, _ = _restore_text_with_hits(
+        text,
+        restore_map,
+        protected_ranges=protected_ranges,
+        left_context=left_context,
+    )
+    return restored
 
 
-def count_restore_hits(text: object, restore_map: Mapping[str, str]) -> int:
+def count_restore_hits(text: object, restore_map: Mapping[str, str], *, left_context: str = "") -> int:
     if not isinstance(text, str) or not text:
         return 0
-    compiled: Final = _REGEX_CACHE.get(restore_map)
-    if compiled is None:
-        return 0
-    return sum(1 for _ in compiled[0].finditer(text))
+    _, hits = _restore_text_with_hits(text, restore_map, left_context=left_context)
+    return hits
 
 
 def get_container_field(container: object, field_name: str) -> object:
@@ -600,6 +761,7 @@ def _raw_stream_has_finish_signal(raw: str) -> bool:
 class StreamRestoreState:
     restore_map: RestoreMap
     buffers: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field cross-chunk holdback buffer
+    tail_contexts: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field emitted tail context window
     has_tool_calls: bool = False
     chunks: int = 0
     hits: int = 0
@@ -629,7 +791,11 @@ class StreamRestoreState:
             self.last_chunk_kind = "bytes"
             decoded: Final = chunk.decode("utf-8", errors="replace")
             restored_str, b_hits, b_changed, b_fin = _restore_raw_sse_or_json_str(
-                decoded, self.restore_map, buffers=self.buffers, flush=False
+                decoded,
+                self.restore_map,
+                buffers=self.buffers,
+                tail_contexts=self.tail_contexts,
+                flush=False,
             )
             self.chunks += 1
             self.hits += b_hits
@@ -639,7 +805,11 @@ class StreamRestoreState:
         if isinstance(chunk, str):
             self.last_chunk_kind = "str"
             restored_s, s_hits, s_changed, s_fin = _restore_raw_sse_or_json_str(
-                chunk, self.restore_map, buffers=self.buffers, flush=False
+                chunk,
+                self.restore_map,
+                buffers=self.buffers,
+                tail_contexts=self.tail_contexts,
+                flush=False,
             )
             self.chunks += 1
             self.hits += s_hits
@@ -661,6 +831,7 @@ class StreamRestoreState:
         walk_ctx: Final = _StreamWalkContext(
             restore_map=self.restore_map,
             buffers=self.buffers,
+            tail_contexts=self.tail_contexts,
             seen=set(),
             flush=finished,
         )
@@ -689,9 +860,10 @@ class StreamRestoreState:
             self.buffers.pop(path, None)
             if not tail:
                 continue
-            restored_tail = restore_sensitive_text(tail, self.restore_map)
+            prev_ctx = self.tail_contexts.pop(path, "")
+            restored_tail, tail_hits = _restore_text_with_hits(tail, self.restore_map, left_context=prev_ctx)
             if restored_tail != tail:
-                self.hits += count_restore_hits(tail, self.restore_map)
+                self.hits += tail_hits
             if self.last_chunk_kind == "bytes":
                 payload = json.dumps(
                     {"type": "content_block_delta", "delta": {"type": "text_delta", "text": restored_tail}},
@@ -721,17 +893,27 @@ def _restore_streaming_segment(
     field_path: str,
     buffers: dict[str, str],  # mutable-ok: cross-chunk buffer mutated per path
     *,
+    tail_contexts: dict[str, str] | None = None,  # mutable-ok: tracks recent emitted left context per path
     flush: bool = False,
 ) -> tuple[str, int, bool]:
     combined: Final = buffers.get(field_path, "") + text
-    hold_len: Final = 0 if flush else longest_fake_prefix_suffix(combined, restore_map)
+    left_ctx: Final = tail_contexts.get(field_path, "") if tail_contexts is not None else ""
+    hold_len: Final = (
+        0
+        if flush
+        else max(
+            longest_fake_prefix_suffix(combined, restore_map),
+            _tail_stream_holdback(combined, left_ctx, restore_map),
+        )
+    )
     safe_text: Final = combined[:-hold_len] if hold_len else combined
     if hold_len:
         buffers[field_path] = combined[-hold_len:]  # rebind-ok: updates per-field stream holdback buffer
     else:
         buffers.pop(field_path, None)
-    hits: Final = count_restore_hits(safe_text, restore_map)
-    restored: Final = restore_sensitive_text(safe_text, restore_map)
+    restored, hits = _restore_text_with_hits(safe_text, restore_map, left_context=left_ctx)
+    if tail_contexts is not None and restored:
+        tail_contexts[field_path] = (left_ctx + restored)[-_TAIL_CONTEXT_WINDOW:]  # rebind-ok: updates stream context
     return restored, hits, restored != text
 
 
@@ -741,6 +923,7 @@ class _StreamWalkContext:
     buffers: dict[str, str]  # mutable-ok: shared per-stream field holdback map
     seen: set[int]  # mutable-ok: cycle detection set
     flush: bool
+    tail_contexts: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field emitted tail context window
 
 
 def _restore_buffered_dict(
@@ -757,7 +940,12 @@ def _restore_buffered_dict(
             if _is_unauthorized_tool_argument_field(value, key, ctx.restore_map):
                 continue
             restored, hits, f_changed = _restore_streaming_segment(
-                item, ctx.restore_map, child_path, ctx.buffers, flush=ctx.flush
+                item,
+                ctx.restore_map,
+                child_path,
+                ctx.buffers,
+                tail_contexts=ctx.tail_contexts,
+                flush=ctx.flush,
             )
             if f_changed:
                 value[key] = restored  # rebind-ok: mutates stream chunk dict field in place
@@ -791,7 +979,12 @@ def _restore_buffered_list(
             if not _allow_tool_restore(ctx.restore_map) and inherited_field == "arguments":
                 continue
             restored, hits, f_changed = _restore_streaming_segment(
-                item, ctx.restore_map, child_path, ctx.buffers, flush=ctx.flush
+                item,
+                ctx.restore_map,
+                child_path,
+                ctx.buffers,
+                tail_contexts=ctx.tail_contexts,
+                flush=ctx.flush,
             )
             if f_changed:
                 set_item(raw_list, idx, restored)
@@ -821,7 +1014,12 @@ def _restore_buffered_attrs(
             if _is_unauthorized_tool_argument_field(value, field_name, ctx.restore_map):
                 continue
             restored, hits, f_changed = _restore_streaming_segment(
-                item, ctx.restore_map, child_path, ctx.buffers, flush=ctx.flush
+                item,
+                ctx.restore_map,
+                child_path,
+                ctx.buffers,
+                tail_contexts=ctx.tail_contexts,
+                flush=ctx.flush,
             )
             if f_changed and set_container_field(value, field_name, restored):
                 o_changed = True
@@ -1098,8 +1296,12 @@ def _restore_sse_lines(
     restore_map: Mapping[str, str],
     buffers: dict[str, str],  # mutable-ok: cross-chunk SSE holdback buffers
     *,
+    tail_contexts: dict[str, str] | None = None,  # mutable-ok: per-field emitted tail context window
     flush: bool,
 ) -> tuple[str, int, bool, bool]:
+    active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: ensures shared tail context map across SSE lines
+        tail_contexts if tail_contexts is not None else {}
+    )
     out_lines: Final[list[str]] = []  # mutable-ok: rebuilds SSE frame lines
     total_hits = 0  # rebind-ok: accumulates restore hits across SSE data lines
     any_changed = False  # rebind-ok: tracks any data line change
@@ -1120,7 +1322,12 @@ def _restore_sse_lines(
             parsed = json_loaded(payload_part)
         except ValueError:
             r_seg, seg_hits, seg_changed = _restore_streaming_segment(
-                payload_part, restore_map, "sse_raw", buffers, flush=flush
+                payload_part,
+                restore_map,
+                "sse_raw",
+                buffers,
+                tail_contexts=active_tail_ctx,
+                flush=flush,
             )
             total_hits += seg_hits
             any_changed = any_changed or seg_changed
@@ -1131,6 +1338,7 @@ def _restore_sse_lines(
         walk_ctx = _StreamWalkContext(
             restore_map=restore_map,
             buffers=buffers,
+            tail_contexts=active_tail_ctx,
             seen=set(),
             flush=flush or fin,
         )
@@ -1147,22 +1355,26 @@ def _restore_raw_sse_or_json_str(
     restore_map: Mapping[str, str],
     *,
     buffers: dict[str, str] | None = None,  # mutable-ok: optional per-stream holdback buffers
+    tail_contexts: dict[str, str] | None = None,  # mutable-ok: optional per-stream tail context window
     flush: bool = False,
 ) -> tuple[str, int, bool, bool]:
     active_buffers: Final[dict[str, str]] = buffers if buffers is not None else {}  # mutable-ok: holdback buffer map
+    active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: tail context window map
+        tail_contexts if tail_contexts is not None else {}
+    )
     if "data:" in raw and ("\n" in raw or raw.lstrip().startswith("data:")):
-        return _restore_sse_lines(raw, restore_map, active_buffers, flush=flush)
+        return _restore_sse_lines(raw, restore_map, active_buffers, tail_contexts=active_tail_ctx, flush=flush)
     try:
         parsed: Final = json_loaded(raw)
     except ValueError:
-        hits: Final = count_restore_hits(raw, restore_map)
-        restored: Final = restore_sensitive_text(raw, restore_map)
+        restored, hits = _restore_text_with_hits(raw, restore_map)
         return restored, hits, restored != raw, False
     if active_buffers is buffers and is_str_keyed_dict(parsed):
         fin: Final = stream_has_finish_signal(parsed)
         walk_ctx: Final = _StreamWalkContext(
             restore_map=restore_map,
             buffers=active_buffers,
+            tail_contexts=active_tail_ctx,
             seen=set(),
             flush=flush or fin,
         )

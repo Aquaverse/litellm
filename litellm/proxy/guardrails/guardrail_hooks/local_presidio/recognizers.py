@@ -10,8 +10,10 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Final, Protocol
 
 import httpx
@@ -23,7 +25,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from .address_rules import find_addresses, trim_address_span
-from .config import LocalPresidioConfig
+from .config import DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS, LocalPresidioConfig
 from .errors import DetectorExecutionError
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
@@ -398,12 +400,12 @@ def rapidocr_languages() -> frozenset[str]:
 
 def _iter_compacted_ranges(text: str) -> Iterator[tuple[int, int]]:
     for conversation in _COMPACTED_TRANSCRIPT_RE.finditer(text):
-        start, end = conversation.span(1)
-        markers = tuple(_COMPACTED_RECORD_MARKER_RE.finditer(text, start, end))
+        base_start, end = conversation.span(1)
+        markers = tuple(_COMPACTED_RECORD_MARKER_RE.finditer(text[base_start:end]))
         for index, marker in enumerate(markers):
-            block_end = markers[index + 1].start() if index + 1 < len(markers) else end
+            block_end = (base_start + markers[index + 1].start()) if index + 1 < len(markers) else end
             if marker.group("label").lower() in _FIXED_COMPACTED_LABELS:
-                yield marker.start(), block_end
+                yield base_start + marker.start(), block_end
 
 
 def _append_catalog_entry_ranges(
@@ -824,7 +826,15 @@ class RegexFallbackAnalyzer:
                 continue
             for match in re.finditer(spec.regex, text, flags):
                 if match.end() > match.start():
-                    found.append(DetectedEntity(match.start(), match.end(), entity_type, spec.score))
+                    found.append(
+                        DetectedEntity(
+                            match.start(),
+                            match.end(),
+                            entity_type,
+                            spec.score,
+                            context_validated=(entity_type == "PERSON"),
+                        )
+                    )
         _ = language
         return tuple(found)
 
@@ -839,23 +849,243 @@ class _RemoteAnalyzeRow(BaseModel):
 
 
 _REMOTE_ANALYZE_ADAPTER: Final = TypeAdapter(tuple[_RemoteAnalyzeRow, ...])
+_REMOTE_CHUNK_CONCURRENCY: Final = 2
+_DEFAULT_FALLBACK_COOLDOWN_SECONDS: Final = 30.0
+_REMOTE_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 429, 500, 502, 503, 504})
+_CHUNK_BREAK_CHARS: Final = " \t。！？.!?;；,，"
 
 
-class RemotePresidioOnnxAnalyzer:
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        api_key: str = "",
-        timeout_seconds: float = 5.0,
-        fallback: AnalyzerProtocol | None = None,
-        http_client: HTTPHandler | None = None,
-    ) -> None:
-        self._endpoint: Final = f"{base_url.rstrip('/')}/analyze"
-        self._api_key: Final = api_key
-        self._timeout: Final = timeout_seconds
-        _ = fallback
-        self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
+@dataclass(frozen=True, slots=True)
+class _ChunkSlice:
+    packed_start: int
+    packed_end: int
+    orig_start: int
+    cut_left: bool = False
+    cut_right: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PackedChunk:
+    text: str
+    slices: tuple[_ChunkSlice, ...]
+
+
+def _iter_non_metadata_intervals(text: str, raw_meta: Sequence[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    text_len: Final = len(text)
+    ordered: Final = sorted(raw_meta)
+    cursor = 0  # rebind-ok: advances past merged metadata ranges
+    for raw_start, raw_end in ordered:
+        start = max(0, min(text_len, raw_start))
+        end = max(start, min(text_len, raw_end))
+        if start >= end:
+            continue
+        if start > cursor and text[cursor:start].strip():
+            yield cursor, start
+        cursor = max(cursor, end)
+    if cursor < text_len and text[cursor:text_len].strip():
+        yield cursor, text_len
+
+
+def _active_text_intervals(text: str, *, skip_metadata: bool) -> tuple[tuple[int, int], ...]:
+    if not text.strip():
+        return ()
+    if not skip_metadata:
+        return ((0, len(text)),)
+    raw_meta: Final = catalog_metadata_ranges(text)
+    if not raw_meta:
+        return ((0, len(text)),)
+    return tuple(_iter_non_metadata_intervals(text, raw_meta))
+
+
+def _find_chunk_break(text: str, floor: int, window_end: int) -> tuple[int, bool]:
+    nl_idx: Final = text.rfind("\n", floor, window_end)
+    if nl_idx >= floor:
+        return nl_idx + 1, True
+    for idx in range(window_end - 1, floor - 1, -1):
+        if text[idx] in _CHUNK_BREAK_CHARS:
+            return idx + 1, False
+    return window_end, False
+
+
+def _iter_interval_pieces(
+    text: str,
+    seg_start: int,
+    seg_end: int,
+    max_chars: int,
+) -> Iterator[tuple[int, int, bool, bool]]:
+    if seg_end - seg_start <= max_chars:
+        yield seg_start, seg_end, False, False
+        return
+    overlap: Final = min(128, max(32, max_chars // 10))
+    cursor = seg_start  # rebind-ok: advances sliding chunk start
+    cut_left = False  # rebind-ok: tracks overlap cut on left boundary
+    while cursor < seg_end:
+        if seg_end - cursor <= max_chars:
+            yield cursor, seg_end, cut_left, False
+            return
+        floor = cursor + (max_chars // 2)
+        window_end = cursor + max_chars
+        sub_end, clean_nl = _find_chunk_break(text, floor, window_end)
+        yield cursor, sub_end, cut_left, not clean_nl
+        raw_back = max(cursor + 1, sub_end - overlap)
+        if clean_nl:
+            prev_nl = text.rfind("\n", raw_back, sub_end - 1)
+            cursor = (prev_nl + 1) if prev_nl >= raw_back else sub_end
+            cut_left = False
+        else:
+            cursor = raw_back
+            cut_left = True
+
+
+def _flush_packed_buffer(
+    text: str,
+    buffer: Sequence[tuple[int, int, bool, bool]],
+) -> _PackedChunk:
+    if len(buffer) == 1:
+        p_start, p_end, c_left, c_right = buffer[0]
+        piece_text: Final = text if (p_start == 0 and p_end == len(text)) else text[p_start:p_end]
+        return _PackedChunk(
+            text=piece_text,
+            slices=(_ChunkSlice(0, len(piece_text), p_start, c_left, c_right),),
+        )
+    parts: Final[list[str]] = []  # mutable-ok: joins non-overlapping gap substrings
+    slices: Final[list[_ChunkSlice]] = []  # mutable-ok: builds packed slice offset table
+    offset = 0  # rebind-ok: tracks cumulative offset in packed chunk text
+    for idx, (p_start, p_end, c_left, c_right) in enumerate(buffer):
+        if idx > 0:
+            parts.append("\n\n")
+            offset += 2
+        piece_len = p_end - p_start
+        parts.append(text[p_start:p_end])
+        slices.append(_ChunkSlice(offset, offset + piece_len, p_start, c_left, c_right))
+        offset += piece_len
+    return _PackedChunk(text="".join(parts), slices=tuple(slices))
+
+
+def _iter_packed_chunks(
+    text: str,
+    pieces: Sequence[tuple[int, int, bool, bool]],
+    max_chars: int,
+) -> Iterator[_PackedChunk]:
+    buffer: Final[list[tuple[int, int, bool, bool]]] = []  # mutable-ok: batches adjacent non-overlapping gaps
+    packed_len = 0  # rebind-ok: tracks current batch character count
+    prev_end = -1  # rebind-ok: tracks end offset of previous piece in batch
+    for piece in pieces:
+        p_start, p_end, _, _ = piece
+        piece_len = p_end - p_start
+        can_append = bool(buffer) and p_start >= prev_end and (packed_len + 2 + piece_len <= max_chars)
+        if buffer and not can_append:
+            yield _flush_packed_buffer(text, buffer)
+            buffer.clear()
+            packed_len = 0
+        packed_len = (packed_len + 2 + piece_len) if buffer else piece_len
+        buffer.append(piece)
+        prev_end = p_end
+    if buffer:
+        yield _flush_packed_buffer(text, buffer)
+
+
+def _build_remote_chunks(text: str, max_chars: int, *, skip_metadata: bool) -> tuple[_PackedChunk, ...]:
+    eff_max: Final = max(256, max_chars)
+    intervals: Final = _active_text_intervals(text, skip_metadata=skip_metadata)
+    if not intervals:
+        return ()
+    pieces: Final[list[tuple[int, int, bool, bool]]] = []  # mutable-ok: collects split interval pieces
+    for seg_start, seg_end in intervals:
+        pieces.extend(_iter_interval_pieces(text, seg_start, seg_end, eff_max))
+    return tuple(_iter_packed_chunks(text, pieces, eff_max))
+
+
+def _map_chunk_rows(
+    chunk: _PackedChunk,
+    rows: Sequence[_RemoteAnalyzeRow],
+) -> Iterator[tuple[DetectedEntity, bool]]:
+    chunk_len: Final = len(chunk.text)
+    for row in rows:
+        if not (0 <= row.start < row.end <= chunk_len):
+            continue
+        for sl in chunk.slices:
+            if sl.packed_start <= row.start and row.end <= sl.packed_end:
+                touches_cut = (sl.cut_left and row.start == sl.packed_start) or (
+                    sl.cut_right and row.end == sl.packed_end
+                )
+                yield (
+                    DetectedEntity(
+                        start=sl.orig_start + (row.start - sl.packed_start),
+                        end=sl.orig_start + (row.end - sl.packed_start),
+                        entity_type=row.entity_type,
+                        score=row.score,
+                        context_validated=(row.score >= 0.7),
+                    ),
+                    touches_cut,
+                )
+                break
+
+
+def _is_strictly_covered(ent: DetectedEntity, candidates: Sequence[tuple[DetectedEntity, bool]]) -> bool:
+    ent_len: Final = ent.end - ent.start
+    return any(
+        other.start <= ent.start and ent.end <= other.end and (other.end - other.start) > ent_len
+        for other, _ in candidates
+    )
+
+
+def _merge_chunk_entities(tagged: Sequence[tuple[DetectedEntity, bool]]) -> tuple[DetectedEntity, ...]:
+    best: Final[dict[tuple[int, int, str], DetectedEntity]] = {}  # mutable-ok: deduplicates overlapping chunk hits
+    for ent, touches_cut in tagged:
+        if touches_cut and _is_strictly_covered(ent, tagged):
+            continue
+        key = (ent.start, ent.end, ent.entity_type)
+        existing = best.get(key)
+        if existing is None or ent.score > existing.score:
+            best[key] = ent
+    return tuple(sorted(best.values(), key=lambda item: (item.start, item.end)))
+
+
+def _fallback_languages(text: str, language: str, *, mixed_script: bool) -> tuple[str, ...]:
+    if language != "auto":
+        return (language,)
+    detected: Final = detect_language(text)
+    eff_lang: Final = "de" if looks_german_document(text) and detected == "en" else detected
+    primary: Final = analyzer_language(eff_lang)
+    if mixed_script and primary == "zh" and bool(LATIN_NAMEISH_RE.search(text)):
+        return (primary, "en")
+    return (primary,)
+
+
+def _build_local_analyzer(config_path: str) -> AnalyzerProtocol:
+    if config_path and not os.path.exists(config_path):
+        raise DetectorExecutionError(
+            f"Configured analyzer_config_path does not exist: {config_path}",
+            code="detector_unavailable",
+            detector="local_presidio",
+        )
+    try:
+        return create_configured_analyzer(config_path)
+    except (ImportError, AttributeError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        if config_path:
+            raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="local_presidio") from exc
+        verbose_proxy_logger.warning(
+            "[LocalPresidio] Presidio/SpaCy engine unavailable (%s); falling back to regex analyzer", exc
+        )
+        return RegexFallbackAnalyzer()
+
+
+class _LazyLocalFallbackAnalyzer:
+    def __init__(self, config_path: str = "") -> None:
+        self._config_path: Final = config_path
+        self._lock: Final = threading.Lock()
+        self._engine: AnalyzerProtocol | None = None
+
+    def _get_engine(self) -> AnalyzerProtocol:
+        if self._engine is not None:
+            return self._engine
+        with self._lock:
+            if self._engine is not None:
+                return self._engine
+            resolved: Final = _build_local_analyzer(self._config_path)
+            self._engine = resolved
+            return resolved
 
     def analyze(
         self,
@@ -865,44 +1095,216 @@ class RemotePresidioOnnxAnalyzer:
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
     ) -> Sequence[RecognizerResultProtocol]:
+        return self._get_engine().analyze(
+            text=text,
+            language=language,
+            score_threshold=score_threshold,
+            entities=entities,
+        )
+
+
+class RemotePresidioOnnxAnalyzer:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        timeout_seconds: float = 5.0,
+        max_chunk_chars: int = DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
+        max_retries: int = 1,
+        allow_fallback: bool = False,
+        fallback_cooldown_seconds: float = _DEFAULT_FALLBACK_COOLDOWN_SECONDS,
+        mixed_script_analysis: bool = True,
+        fallback: AnalyzerProtocol | None = None,
+        http_client: HTTPHandler | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._endpoint: Final = f"{base_url.rstrip('/')}/analyze"
+        self._api_key: Final = api_key
+        self._timeout: Final = timeout_seconds
+        self._max_chunk_chars: Final = max(256, max_chunk_chars)
+        self._max_retries: Final = max(0, max_retries)
+        self._allow_fallback: Final = allow_fallback
+        self._fallback_cooldown: Final = max(0.0, fallback_cooldown_seconds)
+        self._mixed_script_analysis: Final = mixed_script_analysis
+        self._fallback: Final = fallback
+        self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
+        self._inflight_sem: Final = threading.BoundedSemaphore(_REMOTE_CHUNK_CONCURRENCY)
+        self._clock: Final = clock
+        self._fallback_until: float = 0.0
+
+    def _post_chunk(
+        self,
+        *,
+        chunk_text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: JSON request payload list matching AnalyzerProtocol
+    ) -> tuple[_RemoteAnalyzeRow, ...]:
         headers: Final = (
             {"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"}
             if self._api_key
             else {"Accept": "application/json"}
         )
         payload: Final = {
-            "text": text,
+            "text": chunk_text,
             "language": language,
             "score_threshold": score_threshold,
             "entities": entities,
         }
-        try:
-            resp: Final = self._client.client.post(
-                self._endpoint,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout,
-            )
-            resp.raise_for_status()
-            rows: Final = _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
-        except (httpx.TimeoutException, LiteLLMTimeout) as exc:
-            raise DetectorExecutionError(str(exc), code="detector_timeout", detector="remote_presidio_onnx") from exc
-        except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
-            raise DetectorExecutionError(
-                str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
-            ) from exc
+        total_attempts: Final = 1 + self._max_retries
+        for attempt in range(total_attempts):
+            is_last = (attempt + 1) >= total_attempts
+            try:
+                with self._inflight_sem:
+                    resp = self._client.client.post(
+                        self._endpoint,
+                        json=payload,
+                        headers=headers,
+                        timeout=self._timeout,
+                    )
+                if resp.status_code in _REMOTE_TRANSIENT_STATUS_CODES and not is_last:
+                    continue
+                resp.raise_for_status()
+                return _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
+            except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+                if not is_last:
+                    continue
+                raise DetectorExecutionError(
+                    str(exc), code="detector_timeout", detector="remote_presidio_onnx"
+                ) from exc
+            except httpx.TransportError as exc:
+                if not is_last:
+                    continue
+                raise DetectorExecutionError(
+                    str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
+                ) from exc
+            except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
+                raise DetectorExecutionError(
+                    str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
+                ) from exc
+        return ()
 
-        return tuple(
-            DetectedEntity(
-                start=row.start,
-                end=row.end,
-                entity_type=row.entity_type,
-                score=row.score,
-                context_validated=(row.score >= 0.7),
+    def _analyze_remote(
+        self,
+        *,
+        text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+    ) -> tuple[DetectedEntity, ...]:
+        skip_metadata: Final = not bool(frozenset(entities) & IRREVERSIBLE_ENTITY_TYPES)
+        chunks: Final = _build_remote_chunks(text, self._max_chunk_chars, skip_metadata=skip_metadata)
+        if not chunks:
+            return ()
+        if len(chunks) == 1:
+            rows: Final = self._post_chunk(
+                chunk_text=chunks[0].text,
+                language=language,
+                score_threshold=score_threshold,
+                entities=entities,
             )
-            for row in rows
-            if 0 <= row.start < row.end
+            return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], rows)))
+
+        tagged: Final[list[tuple[DetectedEntity, bool]]] = []  # mutable-ok: collects mapped spans across chunks
+        with ThreadPoolExecutor(max_workers=min(_REMOTE_CHUNK_CONCURRENCY, len(chunks))) as pool:
+            futures: Final = tuple(
+                pool.submit(
+                    self._post_chunk,
+                    chunk_text=chunk.text,
+                    language=language,
+                    score_threshold=score_threshold,
+                    entities=entities,
+                )
+                for chunk in chunks
+            )
+            for chunk, fut in zip(chunks, futures, strict=True):
+                tagged.extend(_map_chunk_rows(chunk, fut.result()))
+        return _merge_chunk_entities(tagged)
+
+    def _analyze_with_fallback(
+        self,
+        *,
+        text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+    ) -> Sequence[RecognizerResultProtocol]:
+        if self._fallback is None:
+            return ()
+        fallback_entities: Final[list[str]] = (  # mutable-ok: AnalyzerProtocol signature requires list[str]
+            [ent for ent in entities if ent != "STREET_ADDRESS"] or entities
         )
+        langs: Final = _fallback_languages(text, language, mixed_script=self._mixed_script_analysis)
+        collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates fallback analyzer passes
+        for index, f_lang in enumerate(langs):
+            try:
+                part = self._fallback.analyze(
+                    text=text,
+                    language=f_lang,
+                    score_threshold=score_threshold,
+                    entities=fallback_entities,
+                )
+            except DetectorExecutionError:
+                raise
+            except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_timeout", detector="local_presidio") from exc
+            except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
+                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="local_presidio") from exc
+            if index:
+                collected.extend(r for r in part if not CJK_CHAR_RE.search(text[r.start : r.end]))
+            else:
+                collected.extend(part)
+        return tuple(collected)
+
+    def analyze(
+        self,
+        *,
+        text: str,
+        language: str,
+        score_threshold: float,
+        entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+    ) -> Sequence[RecognizerResultProtocol]:
+        if self._allow_fallback and self._fallback is not None and self._clock() < self._fallback_until:
+            return self._analyze_with_fallback(
+                text=text,
+                language=language,
+                score_threshold=score_threshold,
+                entities=entities,
+            )
+        try:
+            return self._analyze_remote(
+                text=text,
+                language=language,
+                score_threshold=score_threshold,
+                entities=entities,
+            )
+        except DetectorExecutionError as exc:
+            if self._allow_fallback and self._fallback is not None:
+                if self._fallback_cooldown > 0:
+                    self._fallback_until = self._clock() + self._fallback_cooldown
+                verbose_proxy_logger.warning(
+                    "[LocalPresidio] Remote ONNX analyzer %s (%s); falling back to local analyzer",
+                    exc.code,
+                    exc,
+                )
+                return self._analyze_with_fallback(
+                    text=text,
+                    language=language,
+                    score_threshold=score_threshold,
+                    entities=entities,
+                )
+            raise
+
+
+def _analyzer_entities(
+    cfg: LocalPresidioConfig,
+    *,
+    is_remote: bool,
+) -> list[str]:  # mutable-ok: AnalyzerProtocol signature requires list[str]
+    if is_remote and cfg.detect_address and "STREET_ADDRESS" not in cfg.entities:
+        return [*cfg.entities, "STREET_ADDRESS"]
+    return list(cfg.entities)
 
 
 class PiiDetector:
@@ -926,26 +1328,22 @@ class PiiDetector:
 
     def _create_default_analyzer(self) -> AnalyzerProtocol:
         if self._config.remote_analyzer_url:
+            fallback_engine: Final[AnalyzerProtocol | None] = (
+                _LazyLocalFallbackAnalyzer(self._config.analyzer_config_path)
+                if self._config.remote_analyzer_fallback_to_local
+                else None
+            )
             return RemotePresidioOnnxAnalyzer(
                 base_url=self._config.remote_analyzer_url,
                 api_key=self._config.remote_analyzer_api_key,
                 timeout_seconds=self._config.remote_analyzer_timeout_seconds,
+                max_chunk_chars=self._config.remote_analyzer_chunk_chars,
+                max_retries=self._config.remote_analyzer_max_retries,
+                allow_fallback=self._config.remote_analyzer_fallback_to_local,
+                mixed_script_analysis=self._config.mixed_script_analysis,
+                fallback=fallback_engine,
             )
-        if self._config.analyzer_config_path and not os.path.exists(self._config.analyzer_config_path):
-            raise DetectorExecutionError(
-                f"Configured analyzer_config_path does not exist: {self._config.analyzer_config_path}",
-                code="detector_unavailable",
-                detector="local_presidio",
-            )
-        try:
-            return create_configured_analyzer(self._config.analyzer_config_path)
-        except (ImportError, AttributeError, RuntimeError, OSError, ValueError, TypeError) as exc:
-            if self._config.analyzer_config_path:
-                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="local_presidio") from exc
-            verbose_proxy_logger.warning(
-                "[LocalPresidio] Presidio/SpaCy engine unavailable (%s); falling back to regex analyzer", exc
-            )
-            return RegexFallbackAnalyzer()
+        return _build_local_analyzer(self._config.analyzer_config_path)
 
     def _get_analyzer(self) -> AnalyzerProtocol:
         if self._injected_analyzer is not None:
@@ -1211,7 +1609,8 @@ class PiiDetector:
             else ((primary_lang, "en") if run_en_second else (primary_lang,))
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
-        entities_arg: Final = list(cfg.entities)
+        is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
+        entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:
                 part = engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)

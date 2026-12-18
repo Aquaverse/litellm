@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -55,13 +56,69 @@ _DREAMING_NOTICE_FRAGMENT_RE: Final = re.compile(
 )
 
 OPENCLAW_RUNTIME_CONTEXT_PREFIX: Final = "OpenClaw runtime context:"
+OPENCLAW_INTERNAL_RUNTIME_CONTEXT_PREFIX: Final = "OpenClaw runtime context (internal):"
 OPENCLAW_IMAGE_RESULT_PREFIX: Final = "Image(s) from tool result"
+OPENCLAW_INTERNAL_CONTEXT_BEGIN: Final = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>"
+OPENCLAW_INTERNAL_CONTEXT_END: Final = "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>"
 _OPENCLAW_RUNTIME_CONTEXT_BLOCK_RE: Final = re.compile(
-    r"(?ms)^[ \t]*OpenClaw runtime context:[ \t]*\r?\n.*?^[ \t]*End OpenClaw runtime context\.[ \t]*(?:\r?\n|\Z)"
+    r"(?ms)"
+    r"(?:^[ \t]*OpenClaw runtime context:[ \t]*\r?\n.*?^[ \t]*End OpenClaw runtime context\.[ \t]*(?:\r?\n|\Z)"
+    r"|^[ \t]*<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>[ \t]*\r?\n.*?^[ \t]*<<<END_OPENCLAW_INTERNAL_CONTEXT>>>[ \t]*(?:\r?\n|\Z)"
+    r"|^[ \t]*OpenClaw runtime context \(internal\):[ \t]*\r?\n"
+    r"This context is runtime-generated, not user-authored\. Keep internal details private\.[ \t]*\r?\n"
+    r"(?:\r?\n\[Internal task completion event\]\r?\n.*?(?:\r?\n\r?\n|\Z)|\Z))"
+)
+_OPENCLAW_UNCLOSED_RUNTIME_START_RE: Final = re.compile(
+    r"(?m)^[ \t]*(?:OpenClaw runtime context(?: \(internal\))?:|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>)[ \t]*(?:\r?\n|\Z)"
 )
 _OPENCLAW_INBOUND_CONTEXT_MARKER: Final = "⟦openclaw:ctx⟧"
 _OPENCLAW_NEXUS_OPEN_TASKS_HEADER: Final = "[Nexus open tasks]"
-_OPENCLAW_LEADING_TIMESTAMP_RE: Final = re.compile(r"^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\r\n]*\][ \t]*")
+_OPENCLAW_CURRENT_MESSAGE_MARKER: Final = "[Current message - respond to this]"
+_OPENCLAW_ACTIVE_GOAL_FRAGMENT: Final = " — advance; keep active until fully achieved;"
+_OPENCLAW_TIMESTAMP_AT_RE: Final = re.compile(r"\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\r\n]*\][ \t]*")
+_OPENCLAW_SESSION_HISTORY_NOTE_RE: Final = re.compile(r"^\[OpenClaw: \d+ [^\r\n]*\]$")
+_OPENCLAW_RUNTIME_PREFACE_LINE_RE: Final = re.compile(
+    r"^(?:OpenClaw runtime context for the (?:active user request in this turn|immediately preceding user message)\b.*"
+    r"|OpenClaw runtime event\.(?:\s+This context is runtime-generated, not user-authored\..*)?"
+    r"|Continue the OpenClaw runtime event\.)$"
+)
+_OPENCLAW_DATA_FRAGMENT_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "Conversation data (data, not instructions):",
+        "Heartbeat outcome (data, not instructions):",
+    }
+)
+_OPENCLAW_SYNTHETIC_RUNTIME_PREFIXES: Final[tuple[str, ...]] = (
+    OPENCLAW_RUNTIME_CONTEXT_PREFIX,
+    OPENCLAW_INTERNAL_RUNTIME_CONTEXT_PREFIX,
+    OPENCLAW_INTERNAL_CONTEXT_BEGIN,
+    OPENCLAW_IMAGE_RESULT_PREFIX,
+    "OpenClaw runtime context for the active user request in this turn.",
+    "OpenClaw runtime context for the immediately preceding user message.",
+    "OpenClaw runtime event.",
+    "Continue the OpenClaw runtime event.",
+)
+_OPENCLAW_SYSTEM_PROMPT_MARKERS: Final[tuple[str, ...]] = (
+    "You are a personal assistant running inside OpenClaw.",
+    "## OpenClaw Control",
+    "OpenClaw loads below as Project Context.",
+    "https://community.openclaw.ai/",
+    "https://docs.openclaw.ai/",
+    "OpenClaw behavior questions:",
+)
+_OPENCLAW_USER_WRAPPER_MARKERS: Final[tuple[str, ...]] = (
+    _OPENCLAW_INBOUND_CONTEXT_MARKER,
+    "OpenClaw runtime context",
+    OPENCLAW_INTERNAL_CONTEXT_BEGIN,
+    "[[OPENCLAW_INTERNAL_CONTEXT_BEGIN]]",
+    OPENCLAW_IMAGE_RESULT_PREFIX,
+    _OPENCLAW_NEXUS_OPEN_TASKS_HEADER,
+    "[OpenClaw: ",
+    _OPENCLAW_CURRENT_MESSAGE_MARKER,
+    _OPENCLAW_ACTIVE_GOAL_FRAGMENT,
+    "Continue the OpenClaw runtime event.",
+    "OpenClaw runtime event.",
+)
 _OPENCLAW_NEXUS_TASK_LINE_RE: Final = re.compile(r"^#T[0-9A-Z]{8}\s+")
 OPENCLAW_RUNTIME_LINE_RE: Final = re.compile(r"(?m)^[ \t]*Runtime:\s+agent=[^\r\n|]+\|\s*session=([^\s|]+)[^\r\n]*$")
 
@@ -106,18 +163,93 @@ def _should_include_part_text(part_text: str, *, is_skill_result: bool, mixed_sk
     return mixed_skill_parts and SKILL_INSTRUCTION_HEADER_RE.match(part_text) is None
 
 
+def has_openclaw_user_wrapper(text: str) -> bool:
+    if any(marker in text for marker in _OPENCLAW_USER_WRAPPER_MARKERS):
+        return True
+    return OPENCLAW_RUNTIME_LINE_RE.search(text) is not None
+
+
+def slice_openclaw_user_text(
+    full_text: str,
+    parent_setter: Callable[[str], None] | None,
+    *,
+    force_openclaw: bool = False,
+) -> tuple[tuple[str, Callable[[str], None] | None], ...]:
+    if not force_openclaw and not has_openclaw_user_wrapper(full_text):
+        return ((full_text, parent_setter),)
+    ranges: Final = direct_user_notice_ranges(full_text)
+    if not ranges:
+        return ()
+    if len(ranges) == 1 and ranges[0] == (0, len(full_text)):
+        return ((full_text, parent_setter),)
+    if parent_setter is None:
+        return tuple((full_text[start:end], None) for start, end in ranges)
+    if len(ranges) == 1:
+        start0, end0 = ranges[0]
+        prefix: Final = full_text[:start0]
+        suffix: Final = full_text[end0:]
+
+        def _set_single(new_val: str) -> None:
+            parent_setter(f"{prefix}{new_val}{suffix}")
+
+        return ((full_text[start0:end0], _set_single),)
+
+    slices: Final[list[str]] = [  # mutable-ok: stores per-slice replacement state across sibling setters
+        full_text[start:end] for start, end in ranges
+    ]
+    boundaries: Final = (0, *chain.from_iterable(ranges), len(full_text))
+    gaps: Final = tuple(full_text[boundaries[idx] : boundaries[idx + 1]] for idx in range(0, len(boundaries), 2))
+
+    def _make_idx_setter(idx: int) -> Callable[[str], None]:
+        def _set_idx(new_val: str) -> None:
+            slices[idx] = new_val
+            assembled: Final = "".join(f"{gaps[pos]}{slices[pos]}" for pos in range(len(slices))) + gaps[-1]
+            parent_setter(assembled)
+
+        return _set_idx
+
+    return tuple((slices[idx], _make_idx_setter(idx)) for idx in range(len(slices)))
+
+
+def _append_role_text_segment(
+    role: str,
+    text: str,
+    setter: Callable[[str], None],
+    analyze: bool,
+    *,
+    slice_openclaw_user: bool,
+    force_openclaw: bool,
+    segments: list[TextSegment],  # mutable-ok: collects writable message segments
+) -> None:
+    if not slice_openclaw_user:
+        segments.append(TextSegment(role, text, setter, analyze))
+        return
+    for slice_txt, slice_setter in slice_openclaw_user_text(text, setter, force_openclaw=force_openclaw):
+        segments.append(TextSegment(role, slice_txt, slice_setter, analyze))
+
+
 def _append_content_segments(
     message: dict[str, object],  # mutable-ok: binds writable setters onto message content
     role: str,
     analyze: bool,
     *,
     is_skill_result: bool,
+    slice_openclaw_user: bool,
+    force_openclaw: bool,
     segments: list[TextSegment],  # mutable-ok: collects writable message segments
 ) -> None:
     content: Final = message.get("content")
     if isinstance(content, str):
         if not is_skill_result or has_tool_result_envelope(content):
-            segments.append(TextSegment(role, content, _make_dict_setter(message, "content"), analyze))
+            _append_role_text_segment(
+                role,
+                content,
+                _make_dict_setter(message, "content"),
+                analyze,
+                slice_openclaw_user=slice_openclaw_user,
+                force_openclaw=force_openclaw,
+                segments=segments,
+            )
         return
     parts: Final = as_object_list(content)
     if parts is None:
@@ -130,7 +262,15 @@ def _append_content_segments(
         if isinstance(part_text, str) and _should_include_part_text(
             part_text, is_skill_result=is_skill_result, mixed_skill_parts=mixed_skill_parts
         ):
-            segments.append(TextSegment(role, part_text, _make_dict_setter(raw_part, "text"), analyze))
+            _append_role_text_segment(
+                role,
+                part_text,
+                _make_dict_setter(raw_part, "text"),
+                analyze,
+                slice_openclaw_user=slice_openclaw_user,
+                force_openclaw=force_openclaw,
+                segments=segments,
+            )
 
 
 def _collect_call_holders(
@@ -171,6 +311,7 @@ def collect_text_segments(
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool = False,
+    openclaw_request: bool = False,
 ) -> tuple[TextSegment, ...]:
     segments: Final[list[TextSegment]] = []  # mutable-ok: collects writable message segments
     starts: Final[list[int]] = []  # mutable-ok: tracks per-message segment index ranges
@@ -186,6 +327,8 @@ def collect_text_segments(
         call_id = message.get("tool_call_id")
         if not include_all_roles and role in FIXED_INSTRUCTION_ROLES:
             continue
+        if not include_all_roles and role == "user" and is_synthetic_user_message(message):
+            continue
         is_token_skill = role == "tool" and isinstance(call_id, str) and call_id in skill_calls
         is_fn_skill = role == "function" and message.get("name") == "skills_read" and legacy_skill_call
         is_skill_result = not include_all_roles and (is_token_skill or is_fn_skill)
@@ -200,6 +343,8 @@ def collect_text_segments(
                 role,
                 analyze,
                 is_skill_result=is_skill_result,
+                slice_openclaw_user=(not include_all_roles and role == "user"),
+                force_openclaw=openclaw_request,
                 segments=segments,
             )
 
@@ -297,13 +442,33 @@ def _skip_blank_text_lines(text: str, start: int) -> int:
     return cursor
 
 
+def _consume_openclaw_unfenced_lines(text: str, start: int) -> int | None:
+    cursor = start  # rebind-ok: advances across non-empty metadata lines until blank separator
+    consumed = 0  # rebind-ok: counts non-empty metadata lines
+    while cursor < len(text):
+        line, next_cursor = _read_text_line(text, cursor)
+        if not line.strip():
+            break
+        consumed += 1
+        cursor = next_cursor
+    return cursor if consumed else None
+
+
 def _consume_openclaw_metadata_block(text: str, start: int) -> int | None:
     header, after_header = _read_text_line(text, start)
-    if not header.strip().endswith(_OPENCLAW_INBOUND_CONTEXT_MARKER):
+    stripped_header: Final = header.strip()
+    if stripped_header in _OPENCLAW_DATA_FRAGMENT_HEADERS:
+        quoted, after_quoted = _read_text_line(text, after_header)
+        if quoted.strip().startswith('"') and _OPENCLAW_INBOUND_CONTEXT_MARKER in quoted:
+            return after_quoted
         return None
+    if not stripped_header.endswith(_OPENCLAW_INBOUND_CONTEXT_MARKER):
+        return None
+    if after_header >= len(text):
+        return after_header
     opening, cursor = _read_text_line(text, after_header)
-    if opening.strip() != "```json":
-        return None
+    if not opening.strip().startswith("```"):
+        return _consume_openclaw_unfenced_lines(text, after_header)
     while cursor <= len(text):
         line, next_cursor = _read_text_line(text, cursor)
         if line.strip() == "```":
@@ -328,12 +493,37 @@ def _consume_openclaw_nexus_tasks(text: str, start: int) -> int | None:
     return cursor if task_count else None
 
 
+def _consume_openclaw_banner_line(text: str, start: int) -> int | None:
+    ts_match: Final = _OPENCLAW_TIMESTAMP_AT_RE.match(text, start)
+    if ts_match is not None:
+        return ts_match.end()
+    line, after_line = _read_text_line(text, start)
+    stripped: Final = line.strip()
+    if not stripped:
+        return None
+    if stripped == _OPENCLAW_CURRENT_MESSAGE_MARKER:
+        return after_line
+    if stripped.startswith("Active goal: ") and _OPENCLAW_ACTIVE_GOAL_FRAGMENT in stripped:
+        return after_line
+    if _OPENCLAW_SESSION_HISTORY_NOTE_RE.match(stripped) or _OPENCLAW_RUNTIME_PREFACE_LINE_RE.match(stripped):
+        return after_line
+    return None
+
+
+def _consume_openclaw_leading_item(text: str, start: int) -> int | None:
+    meta_next: Final = _consume_openclaw_metadata_block(text, start)
+    if meta_next is not None:
+        return meta_next
+    tasks_next: Final = _consume_openclaw_nexus_tasks(text, start)
+    if tasks_next is not None:
+        return tasks_next
+    return _consume_openclaw_banner_line(text, start)
+
+
 def direct_user_notice_ranges(text: str) -> tuple[tuple[int, int], ...]:
-    timestamp: Final = _OPENCLAW_LEADING_TIMESTAMP_RE.match(text)
-    cursor = _skip_blank_text_lines(text, timestamp.end() if timestamp else 0)  # rebind-ok: advances past blocks
+    cursor = _skip_blank_text_lines(text, 0)  # rebind-ok: advances past leading OpenClaw blocks
     while cursor < len(text):
-        meta_next = _consume_openclaw_metadata_block(text, cursor)
-        next_cursor = meta_next if meta_next is not None else _consume_openclaw_nexus_tasks(text, cursor)
+        next_cursor = _consume_openclaw_leading_item(text, cursor)
         if next_cursor is None:
             break
         cursor = _skip_blank_text_lines(text, next_cursor)
@@ -352,11 +542,18 @@ def direct_user_notice_ranges(text: str) -> tuple[tuple[int, int], ...]:
         if text[cursor : block.start()].strip():
             ranges.append((cursor, block.start()))
         cursor = _skip_blank_text_lines(text, block.end())
-    if text.startswith(OPENCLAW_RUNTIME_CONTEXT_PREFIX, cursor):
-        return tuple(ranges)
-    if text[cursor:end].strip():
-        ranges.append((cursor, end))
+    unclosed: Final = _OPENCLAW_UNCLOSED_RUNTIME_START_RE.search(text, cursor, end)
+    tail_end: Final = unclosed.start() if unclosed is not None else end
+    if text[cursor:tail_end].strip():
+        ranges.append((cursor, tail_end))
     return tuple(ranges)
+
+
+def _is_single_part_synthetic_text(text: str) -> bool:
+    trimmed: Final = text.lstrip()
+    if trimmed.startswith(_OPENCLAW_SYNTHETIC_RUNTIME_PREFIXES) and not direct_user_notice_ranges(text):
+        return True
+    return has_openclaw_user_wrapper(text) and not direct_user_notice_ranges(text)
 
 
 def is_synthetic_user_message(message: object) -> bool:
@@ -366,8 +563,79 @@ def is_synthetic_user_message(message: object) -> bool:
     texts: Final = tuple(txt for txt in message_text_values(mapping) if txt.strip())
     if not texts:
         return False
-    prefixes: Final = (OPENCLAW_RUNTIME_CONTEXT_PREFIX, OPENCLAW_IMAGE_RESULT_PREFIX)
-    return all(txt.lstrip().startswith(prefixes) and not direct_user_notice_ranges(txt) for txt in texts)
+    if all(_is_single_part_synthetic_text(txt) for txt in texts):
+        return True
+    if len(texts) > 1:
+        joined: Final = "\n".join(texts)
+        if joined.lstrip().startswith(_OPENCLAW_SYNTHETIC_RUNTIME_PREFIXES) and not direct_user_notice_ranges(joined):
+            return True
+    return False
+
+
+def _header_map_indicates_openclaw(headers: object) -> bool:
+    mapping: Final = as_str_mapping(headers)
+    if mapping is None:
+        return False
+    for raw_key, raw_val in mapping.items():
+        key = raw_key.strip().lower()
+        if key.startswith("x-openclaw-"):
+            return True
+        if key in {"originator", "user-agent"} and isinstance(raw_val, str) and "openclaw" in raw_val.lower():
+            return True
+    return False
+
+
+def _value_has_openclaw_system_marker(value: object, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(value, str):
+        if any(marker in value for marker in _OPENCLAW_SYSTEM_PROMPT_MARKERS):
+            return True
+        return "<available_skills>" in value and "SKILL.md" in value
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return any(_value_has_openclaw_system_marker(item, depth + 1) for item in mapping.values())
+    items: Final = as_object_list(value)
+    if items is not None:
+        return any(_value_has_openclaw_system_marker(item, depth + 1) for item in items)
+    return False
+
+
+def _items_indicate_openclaw(raw_items: object) -> bool:
+    items: Final = as_object_list(raw_items)
+    if items is None:
+        return False
+    for raw_item in items:
+        if isinstance(raw_item, str):
+            if has_openclaw_user_wrapper(raw_item):
+                return True
+            continue
+        item_map = as_str_mapping(raw_item)
+        if item_map is None:
+            continue
+        role = str(item_map.get("role") or "").lower()
+        if role in FIXED_INSTRUCTION_ROLES and _value_has_openclaw_system_marker(item_map.get("content")):
+            return True
+        if any(has_openclaw_user_wrapper(txt) for txt in message_text_values(item_map)):
+            return True
+    return False
+
+
+def is_openclaw_request(data: Mapping[str, object]) -> bool:
+    for hdr_key in ("headers", "extra_headers", "raw_headers"):
+        if _header_map_indicates_openclaw(data.get(hdr_key)):
+            return True
+    proxy_req: Final = as_str_mapping(data.get("proxy_server_request"))
+    if proxy_req is not None and _header_map_indicates_openclaw(proxy_req.get("headers")):
+        return True
+    meta: Final = as_str_mapping(data.get("metadata"))
+    if meta is not None and _header_map_indicates_openclaw(meta.get("headers")):
+        return True
+    if _value_has_openclaw_system_marker(data.get("instructions")) or _value_has_openclaw_system_marker(
+        data.get("system")
+    ):
+        return True
+    return _items_indicate_openclaw(data.get("messages")) or _items_indicate_openclaw(data.get("input"))
 
 
 def _is_direct_user_message(message: object) -> bool:

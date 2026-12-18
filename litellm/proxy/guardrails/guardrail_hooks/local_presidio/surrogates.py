@@ -10,7 +10,14 @@ from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
-from .address_rules import USA_CODE, detect_address_country, fake_address, is_locality_only_address
+from .address_rules import (
+    USA_CODE,
+    detect_address_country,
+    fake_address,
+    is_locality_only_address,
+    normalize_zh_address,
+    zh_address_replay_regex,
+)
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     CN_PUBLIC_EMAIL_PROVIDERS,
@@ -712,6 +719,68 @@ def fake_phone(original: str, lang: str, n: int, hmac_key: bytes = _DEFAULT_HMAC
     return f"+1-212-{safe_fb[:3]}-{safe_fb[3:]}"
 
 
+def _split_phone_country_prefix(value: str, country: str) -> tuple[str, str]:
+    prefix_patterns: Final[Mapping[str, str]] = {
+        "CN": r"^\s*((?:\+86|0086)[ \t.-]*)(.+)$",
+        "DE": r"^\s*((?:\+49|0049)[ \t.-]*)(.+)$",
+        "US": r"^\s*((?:\+1|001)[ \t.-]*)(.+)$",
+    }
+    pattern: Final = (
+        rf"^\s*(\+{re.escape(country.split(':', 1)[1])}[ \t.-]*)(.+)$"
+        if country.startswith("INTL:")
+        else prefix_patterns.get(country, "")
+    )
+    if not pattern:
+        return "", value.strip()
+    match: Final = re.match(pattern, value)
+    return (match.group(1), match.group(2).strip()) if match else ("", value.strip())
+
+
+def _derived_phone_restore_pairs(original: str, fake: str, lang: str) -> tuple[tuple[str, str], ...]:
+    country, _ = phone_profile(fake, lang)
+    orig_prefix, orig_nat_raw = _split_phone_country_prefix(original, country)
+    _, fake_nat_raw = _split_phone_country_prefix(fake, country)
+    orig_nat_digits: Final = re.sub(r"\D", "", orig_nat_raw)
+    fake_nat_digits: Final = re.sub(r"\D", "", fake_nat_raw)
+    if len(fake_nat_digits) < 7 or len(orig_nat_digits) < 7:
+        return ()
+    orig_nat_target: Final = orig_nat_raw or original
+    pairs: Final[list[tuple[str, str]]] = [  # mutable-ok: collects derived phone format pairs
+        (fake_nat_raw, orig_nat_target),
+        (fake_nat_digits, orig_nat_target),
+    ]
+    if country == "CN" and len(fake_nat_digits) == 11 and len(orig_nat_digits) == 11:
+        f_head, f_mid, f_tail = fake_nat_digits[:3], fake_nat_digits[3:7], fake_nat_digits[7:]
+        o_head, o_tail = orig_nat_digits[:3], orig_nat_digits[7:]
+        pairs.extend(
+            (
+                (f"{f_head} {f_mid} {f_tail}", orig_nat_target),
+                (f"{f_head}-{f_mid}-{f_tail}", orig_nat_target),
+                (f"{f_head}****{f_tail}", f"{o_head}****{o_tail}"),
+                (f"{f_head} **** {f_tail}", f"{o_head} **** {o_tail}"),
+            )
+        )
+        if orig_prefix:
+            pairs.extend(
+                (
+                    (f"+86{fake_nat_digits}", original),
+                    (f"+86 {fake_nat_digits}", original),
+                    (f"+86 {f_head} {f_mid} {f_tail}", original),
+                    (f"+86-{f_head}-{f_mid}-{f_tail}", original),
+                )
+            )
+    elif country == "US" and len(fake_nat_digits) == 10 and len(orig_nat_digits) == 10:
+        f_area, f_ex, f_line = fake_nat_digits[:3], fake_nat_digits[3:6], fake_nat_digits[6:]
+        pairs.extend(
+            (
+                (f"{f_area}-{f_ex}-{f_line}", orig_nat_target),
+                (f"({f_area}) {f_ex}-{f_line}", orig_nat_target),
+                (f"{f_area} {f_ex} {f_line}", orig_nat_target),
+            )
+        )
+    return tuple(pairs)
+
+
 def _fallback_other_entity_value(entity_type: str, n: int) -> str:
     if entity_type == "STREET_ADDRESS":
         return fake_address(USA_CODE, n)
@@ -933,7 +1002,11 @@ class ConversationAnonymizer:
         for start, end, entity_type, _ in resolved:
             if entity_type != "PERSON":
                 raw_orig = text[start:end]
-                orig = HORIZONTAL_WHITESPACE_RE.sub(" ", raw_orig) if entity_type == "ORGANIZATION" else raw_orig
+                orig = (
+                    normalize_zh_address(raw_orig)
+                    if entity_type == "STREET_ADDRESS"
+                    else (HORIZONTAL_WHITESPACE_RE.sub(" ", raw_orig) if entity_type == "ORGANIZATION" else raw_orig)
+                )
                 self._register_other(orig, entity_type, lang)
                 self.entity_types.setdefault(orig, entity_type)
                 self.entity_languages.setdefault(orig, lang)
@@ -984,12 +1057,13 @@ class ConversationAnonymizer:
             return self._literal_regex
         parts: Final[list[str]] = []  # mutable-ok: builds regex union pieces
         for key in sorted(self.entity_map, key=lambda k: (-len(k), k)):
-            if self.entity_types.get(key) == "PASSWORD" and not any(c.isalnum() for c in key):
+            ent_kind = self.entity_types.get(key)
+            if ent_kind == "PASSWORD" and not any(c.isalnum() for c in key):
                 continue
             base_piece = (
                 HORIZONTAL_WHITESPACE.join(re.escape(part) for part in key.split(" "))
-                if self.entity_types.get(key) == "ORGANIZATION"
-                else re.escape(key)
+                if ent_kind == "ORGANIZATION"
+                else (zh_address_replay_regex(key) if ent_kind == "STREET_ADDRESS" else re.escape(key))
             )
             with_left = rf"(?<![{LATIN_TOKEN_CHAR_CLASS}]){base_piece}" if is_latin_token_char(key[0]) else base_piece
             with_right = rf"{with_left}(?![{LATIN_TOKEN_CHAR_CLASS}])" if is_latin_token_char(key[-1]) else with_left
@@ -1004,6 +1078,9 @@ class ConversationAnonymizer:
         normalized: Final = HORIZONTAL_WHITESPACE_RE.sub(" ", value)
         if self.entity_types.get(normalized) == "ORGANIZATION":
             return normalized
+        compact_addr: Final = normalize_zh_address(value)
+        if self.entity_types.get(compact_addr) == "STREET_ADDRESS":
+            return compact_addr
         return value
 
     def find_replacements(
@@ -1057,11 +1134,23 @@ class ConversationAnonymizer:
         return result
 
     def restore_map(self) -> dict[str, str]:  # mutable-ok: feeds RestoreMap dict constructor
-        return {
+        primary: Final[dict[str, str]] = {  # mutable-ok: builds primary fake->original map
             (f" {fake} " if fake in self.suffixed else fake): original
             for original, fake in self.entity_map.items()
             if self.entity_types.get(original) not in IRREVERSIBLE_ENTITY_TYPES
         }
+        derived_candidates: Final[dict[str, set[str]]] = {}  # mutable-ok: tracks unambiguous derived phone forms
+        for original, fake in self.entity_map.items():
+            if self.entity_types.get(original) != "PHONE_NUMBER":
+                continue
+            lang = self.entity_languages.get(original, "en")
+            for fake_variant, orig_variant in _derived_phone_restore_pairs(original, fake, lang):
+                if fake_variant and fake_variant not in primary and fake_variant != orig_variant:
+                    derived_candidates.setdefault(fake_variant, set()).add(orig_variant)
+        for fake_variant, orig_variants in derived_candidates.items():
+            if len(orig_variants) == 1:
+                primary[fake_variant] = next(iter(orig_variants))
+        return primary
 
     def reversible_entity_count(self) -> int:
         return sum(1 for orig in self.entity_map if self.entity_types.get(orig) not in IRREVERSIBLE_ENTITY_TYPES)
