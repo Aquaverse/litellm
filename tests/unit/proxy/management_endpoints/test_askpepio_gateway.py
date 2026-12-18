@@ -1,0 +1,195 @@
+"""Managed text chat protection, input validation and opt-in behavior."""
+
+from __future__ import annotations
+
+from typing import Final
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
+    Catalog,
+    Keyword,
+    ModelRule,
+    Preferences,
+    Privacy,
+    protect,
+)
+from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, check_route, enabled
+
+
+def test_only_managed_keys_are_restricted_and_only_after_enabling(monkeypatch: pytest.MonkeyPatch) -> None:
+    device: Final = UserAPIKeyAuth(metadata={"askpepio_instance_id": "device"})
+    monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
+    assert not enabled(device)
+    check_route(device, "/v1/responses", "POST")
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    check_route(UserAPIKeyAuth(), "/v1/responses", "POST")
+    check_route(device, "/v1/models", "GET")
+    check_route(device, "/v1/chat/completions", "POST")
+    with pytest.raises(HTTPException, match="unsupported_managed_route"):
+        check_route(device, "/v1/responses", "POST")
+    with pytest.raises(ValidationError):
+        Chat.model_validate({"model": "m", "messages": [{"role": "user", "content": "x"}], "tools": [{}]})
+    with pytest.raises(ValidationError):
+        Chat.model_validate({"model": "m", "messages": [{"role": "user", "content": "x"}], "api_base": "untrusted"})
+
+
+def test_mandatory_terms_are_checked_in_every_part_and_block_wins_over_overlap() -> None:
+    policy: Final = Privacy(
+        scope="attachments",
+        keywords=(
+            Keyword(rule_id="short", term="星辰计划", mandatory=True),
+            Keyword(rule_id="block", term="星辰计划预算", action="block"),
+        ),
+    )
+    result: Final = protect(
+        (("body", "星 辰\u200b计　划 public@test.org"), ("attachment", "internal@test.org")), policy, Preferences()
+    )
+    assert not result.blocked
+    assert result.texts[0].endswith(" public@test.org") and "星" not in result.texts[0]
+    assert "internal" not in result.texts[1] and "internal" not in str(result.hits)
+    assert set(result.restore.values()) == {"星 辰\u200b计　划", "internal@test.org"}
+    denied: Final = protect((("body", "星 辰计 划预算"),), policy, Preferences())
+    assert denied.blocked and not denied.texts and not denied.restore
+    assert denied.hits[0].rule_id == "block"
+    assert not protect((("body", "星辰\n计划"),), policy, Preferences()).hits
+
+
+def test_per_agent_choice_cannot_weaken_org_mask_or_credential_block() -> None:
+    keyword: Final = Keyword(rule_id="term", term="ORION", action="replace")
+    policy: Final = Privacy(scope="user", rules={"TERM": "mask"}, keywords=(keyword,))
+    assert not protect((("body", "ＯＲＩＯＮ"),), policy, Preferences()).hits
+    masked: Final = protect((("body", "ＯＲＩＯＮ"),), policy, Preferences(body_opt_in=True))
+    assert masked.texts == ("[REDACTED]",) and not masked.restore
+    assert protect((("attachment", "API_KEY=" + "synthetic"),), policy, Preferences()).blocked
+    strict: Final = Privacy(rules={"TERM": "block"}, keywords=(keyword,))
+    assert protect((("body", "Orion"),), strict, Preferences()).blocked
+    disabled: Final = Privacy(scope="all", keywords=(keyword.model_copy(update={"enabled": False}),))
+    assert not protect((("body", "Orion"),), disabled, Preferences()).hits
+    with pytest.raises(ValidationError):
+        Privacy(keywords=(keyword, Keyword(rule_id="duplicate", term="O RION")))
+
+
+def test_empty_member_list_and_disabled_default_are_not_valid_catalogs() -> None:
+    with pytest.raises(ValidationError):
+        Catalog(default="m", models=(ModelRule(model="m", name="test", members=()),))
+    with pytest.raises(ValidationError):
+        Catalog(default="m", models=(ModelRule(model="m", name="test", enabled=False),))
+
+
+def test_provider_cannot_change_destination_key_org_or_upstream_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import secrets
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import Provider, Providers
+
+    secret: Final = secrets.token_hex(24)
+    monkeypatch.setenv("TENANT_PROVIDER", secret)
+    item: Final = Provider(
+        name="internal",
+        provider_id="p",
+        protocol="openai",
+        endpoint="https://inference.example.org/v1",
+        credential="TENANT_PROVIDER",
+    )
+    monkeypatch.setenv(
+        "ASKPEPIO_PROVIDER_APPROVALS",
+        json.dumps(
+            [
+                {
+                    "org_id": "org",
+                    "protocol": "openai",
+                    "endpoint": item.endpoint,
+                    "credential": item.credential,
+                    "models": {"mini": "private-mini"},
+                    "version": "v1",
+                }
+            ]
+        ),
+    )
+    directory: Final = Providers(items=(item,))
+    model: Final = ModelRule(model="mini", name="Mini", provider_id="p", code="private-mini")
+    route: Final = directory.route("org", model)
+    assert secret not in str(route.router_config())
+    assert "os.environ/TENANT_PROVIDER" in str(route.router_config())
+    assert "openai/private-mini" in str(route.router_config())
+    with pytest.raises(HTTPException, match="not_approved"):
+        directory.route("other", model)
+    with pytest.raises(HTTPException, match="model_not_approved"):
+        directory.route("org", model.model_copy(update={"code": "other"}))
+    with pytest.raises(HTTPException, match="not_approved"):
+        item.model_copy(update={"credential": "ANOTHER_PROVIDER"}).approval("org")
+    with pytest.raises(HTTPException, match="not_approved"):
+        item.model_copy(update={"endpoint": "https://other.example.org"}).approval("org")
+    for url in (
+        "https://name@example.org",
+        "http://example.org",
+        "https://example.org/v1?x",
+        "https://example.org/../x",
+    ):
+        with pytest.raises(ValidationError):
+            Provider.model_validate({**item.model_dump(), "endpoint": url})
+    monkeypatch.delenv("TENANT_PROVIDER")
+    with pytest.raises(HTTPException, match="unavailable"):
+        directory.route("org", model)
+
+
+def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() -> None:
+    import base64
+    import io
+    import json
+    import zipfile
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import File, expand, extract
+
+    buf: Final = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", "<doc><p><r><t>星辰</t></r><r><t> 计划</t></r></p></doc>")
+    encoded: Final = base64.b64encode(buf.getvalue()).decode()
+    payload: Final = {
+        "model": "mini",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "text", "text": "b"},
+                    {"type": "file", "file": {"filename": "info.docx", "file_data": encoded}},
+                ],
+            }
+        ],
+    }
+    expanded, layout = expand(json.dumps(payload).encode())
+    parsed: Final = Chat.model_validate(expanded)
+    assert layout.attachments == {1} and layout.indexes == (0, 0)
+    assert parsed.messages[0].content == "ab"
+    assert parsed.messages[1].content == "info.docx\n星辰 计划"
+    assert encoded not in str(expanded)
+    policy: Final = Privacy(keywords=(Keyword(rule_id="r", term="星辰计划", action="block"),))
+    assert protect((("attachment", parsed.messages[1].content),), policy, Preferences()).blocked
+    sheet: Final = io.BytesIO()
+    with zipfile.ZipFile(sheet, "w") as z:
+        z.writestr("xl/sharedStrings.xml", "<sst><si><t>internal@test.org</t></si></sst>")
+        z.writestr("xl/worksheets/sheet1.xml", '<sheet><row><c t="s"><v>0</v></c></row></sheet>')
+    value: Final = extract(File(filename="data.xlsx", file_data=base64.b64encode(sheet.getvalue()).decode()))
+    assert value == "data.xlsx\ninternal@test.org"
+    protected: Final = protect((("attachment", value),), Privacy(scope="attachments"), Preferences())
+    assert "internal@test.org" not in protected.texts[0] and protected.hits[0].category == "EMAIL"
+
+
+def test_unreadable_or_remote_attachments_never_fall_back_to_original_content() -> None:
+    import base64
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import File, expand, extract
+
+    for name in ("x.docx", "x.xlsm", "x.exe", "x.pdf"):
+        with pytest.raises(HTTPException):
+            extract(File(filename=name, file_data=base64.b64encode(b"invalid").decode()))
+    url: Final = {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}}
+    body: Final = {"messages": [{"role": "user", "content": [url]}]}
+    with pytest.raises(HTTPException, match="inline_image_required"):
+        expand(json.dumps(body).encode())

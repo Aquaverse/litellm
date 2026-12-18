@@ -22,6 +22,7 @@ def _post_with_media_types(request_media_type: str, response_media_type: str) ->
 
 @pytest.mark.parametrize("request_type, response_type", [
     ("application/json", "application/json"), ("application/sdp", "application/sdp"),
+    ("application/x-www-form-urlencoded", "application/json"),
     ("multipart/form-data", "application/json"),
     ("application/connect+proto", "text/event-stream"), ("application/proto", "application/proto"),
 ])
@@ -35,10 +36,20 @@ def test_a_documented_created_response_satisfies_the_success_schema_rule() -> No
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
 
 
+def test_a_documented_no_content_response_satisfies_the_success_schema_rule() -> None:
+    operation: Final = {
+        **_post_with_media_types("application/x-www-form-urlencoded", "application/json"),
+        "responses": {"204": {"description": "Management session revoked"}},
+    }
+    assert checker.violations({"paths": {"/management/v1/askpepio/sessions/revoke": {"post": operation}}}) == ()
+
+
 @pytest.mark.parametrize("responses", (
     {},
     {"201": {"description": "Created"}},
     {"201": {"content": {"application/json": {"schema": {}}}}},
+    {"204": {}},
+    {"204": {"description": "   "}},
     {"422": _RESPONSES["200"]},
 ))
 def test_an_error_schema_or_an_untyped_created_response_cannot_replace_a_success_schema(
@@ -61,7 +72,15 @@ def test_each_missing_piece_is_its_own_rule() -> None:
     assert codes == {"OA001", "OA002", "OA003"}
 
 
-@pytest.mark.parametrize("body", [{}, {"content": {"multipart/form-data": {}}}, {"content": {"application/proto": {}}}])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"content": {"multipart/form-data": {}}},
+        {"content": {"application/x-www-form-urlencoded": {}}},
+        {"content": {"application/proto": {}}},
+    ],
+)
 def test_only_the_missing_piece_is_reported(body: Mapping[str, object]) -> None:
     no_body: Final = {**_DOCUMENTED, "requestBody": body}
     blank_description: Final = {**_DOCUMENTED, "description": "   "}

@@ -985,6 +985,7 @@ model LiteLLM_SpendLogs {
   @@index([session_id])
   @@index([litellm_call_id])
   @@index([api_key, startTime])
+  @@index([organization_id, startTime])
 }
 
 model LiteLLM_BudgetWindowSpend {
@@ -2652,4 +2653,154 @@ model LiteLLM_ChatUIMessage {
   conversation    LiteLLM_ChatUIConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
 
   @@id([conversation_id, seq])
+}
+
+model AskPepio_AdminGrant {
+  grant_id        String   @id @default(uuid())
+  issuer          String
+  subject         String
+  litellm_user_id String   @unique
+  role            String
+  scopes          String[] @default([])
+  status          String   @default("active")
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+
+  @@unique([issuer, subject])
+}
+
+model AskPepio_MgmtSession {
+  token_hash           String    @id
+  jti                  String
+  client_id            String
+  issuer               String
+  subject              String
+  litellm_user_id      String
+  sid                  String
+  org_id               String?
+  target_type          String?
+  target_org_id        String?
+  member_id            String?
+  instance_id          String?
+  scopes               String[]  @default([])
+  is_revocation_marker Boolean   @default(false)
+  expires_at           DateTime
+  revoked_at           DateTime?
+  created_at           DateTime  @default(now())
+
+  @@index([issuer, subject, sid])
+  @@index([expires_at])
+}
+
+model AskPepio_InstanceKeyBinding {
+  binding_id      String   @id @default(uuid())
+  org_id          String
+  member_id       String
+  instance_id     String
+  key_id          String   @unique
+  binding_version Int
+  is_current      Boolean  @default(true)
+  status          String   @default("active")
+  block_reason    String?
+  team_id         String?
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+
+  @@unique([org_id, member_id, instance_id, binding_version])
+  @@index([org_id, member_id, instance_id, is_current])
+  @@index([org_id, key_id])
+}
+
+model AskPepio_Operation {
+  id               String   @id @default(uuid())
+  caller           String
+  org_id           String   @default("")
+  action           String
+  operation_id     String
+  request_digest   String
+  status           String
+  http_status      Int?
+  response_summary Json?
+  error_code       String?
+  error_message    String?
+  created_at       DateTime @default(now())
+  updated_at       DateTime @updatedAt
+
+  @@unique([caller, org_id, action, operation_id])
+  @@index([operation_id])
+}
+
+model AskPepio_GatewayRevision {
+  org_id       String
+  resource     String
+  version      Int
+  operation_id String
+  actor        String
+  payload      Json
+  created_at   DateTime @default(now())
+
+  @@id([org_id, resource, version])
+  @@unique([org_id, operation_id])
+}
+
+model AskPepio_GatewayContext {
+  context_id  String   @id
+  source      Json
+  org_id      String
+  member_id   String
+  instance_id String
+  agent_id    String
+  request_id  String
+  run_id      String?
+  expires_at  DateTime
+
+  @@unique([org_id, request_id])
+  @@index([org_id, run_id])
+}
+
+model AskPepio_GatewayCall {
+  call_id       String   @id
+  org_id        String
+  member_id     String
+  instance_id   String
+  agent_id      String?
+  run_id        String?
+  request_id    String
+  model         String
+  created_at    DateTime @default(now())
+  status        String
+  reserved      BigInt
+  amount        BigInt?
+  snapshot      Json
+  audit         Json
+  usage         Json?
+
+  @@unique([org_id, request_id])
+  @@index([org_id, created_at])
+  @@index([org_id, run_id])
+  @@index([org_id, status])
+}
+
+model AskPepio_ReportCoverage {
+  org_id      String   @id
+  started_at  DateTime @default(now()) @client.Timestamptz(3)
+}
+
+model AskPepio_DailySummary {
+  org_id          String
+  day             DateTime @client.Date
+  member_id       String
+  instance_id     String
+  model           String
+  calls           BigInt
+  input_tokens    BigInt
+  output_tokens   BigInt
+  total_tokens    BigInt
+  unknown_split   BigInt
+  charged         BigInt
+  pending         BigInt
+  settled_micros  BigInt
+  reserved_micros BigInt
+
+  @@id([org_id, day, member_id, instance_id, model], map: "AskPepio_DailySummary_pkey")
 }

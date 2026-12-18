@@ -853,6 +853,8 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
 )
+from litellm.proxy.management_endpoints.askpepio import router as askpepio_router
+from litellm.proxy.management_endpoints.askpepio.config import load_askpepio_config
 from litellm.proxy.management_endpoints.auto_router_endpoints import (
     router as auto_router_management_router,
 )
@@ -2334,6 +2336,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
                     await setup_proxy_callbacks(app, startup_callbacks)
+                    _ = load_askpepio_config()
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
                     yield state
@@ -12935,7 +12938,14 @@ async def _key_model_listing(
         unlisted_alias_targets(translated_entries, caller_aliases),
         TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
     )
-    listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import allowed_models
+
+    enterprise: Final = await allowed_models(user_api_key_dict)
+    listed_entries: Final = tuple(
+        entry
+        for entry in translated_entries
+        if entry[0] not in verdict.hidden and (enterprise is None or entry[0] in enterprise)
+    )
     entries: Final = tuple(
         entry
         for entry in alias_listing_entries(
@@ -12945,7 +12955,7 @@ async def _key_model_listing(
                 listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
             ),
         )
-        if entry[0] not in verdict.hid
+        if entry[0] not in verdict.hid and (enterprise is None or entry[0] in enterprise)
     )
     return _KeyModelListing(
         rows=tuple(
@@ -24061,6 +24071,7 @@ include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT
 include_router(app, workspace_governance_router, RouteCategory.MANAGEMENT)
 include_router(app, enterprise_iam_auth_router, RouteCategory.AUTH)
 include_router(app, enterprise_iam_router, RouteCategory.MANAGEMENT)
+include_router(app, askpepio_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_quarantine_router, RouteCategory.MANAGEMENT)
 include_router(app, cost_attribution_router, RouteCategory.MANAGEMENT)
 include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)

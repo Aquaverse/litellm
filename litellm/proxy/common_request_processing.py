@@ -3887,7 +3887,15 @@ class ProxyBaseLLMRequestProcessing:
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
 
-        raw_request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
+        from litellm.proxy.management_endpoints.askpepio.gateway_runtime import prepare
+
+        original: Final[object] = getattr(self, "data", None)
+        raw_request_fields: Final = _REQUEST_FIELDS.validate_python(original)
+        admission: Final = await prepare(request, user_api_key_dict)
+        if admission is not None:
+            if not is_str_keyed_dict(original):
+                raise HTTPException(422, "invalid_chat_request")
+            original.update(admission.sanitized())
         requested_model: Final = raw_request_fields.get("model")
         if requested_model is not None and not isinstance(requested_model, str):
             raise ProxyException(
@@ -3999,7 +4007,11 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
 
-        litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
+        litellm_call_id: Final = (
+            admission.call_id
+            if admission is not None
+            else resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
+        )
         self.data["litellm_call_id"] = litellm_call_id
         bind_telemetry_call_id(litellm_call_id)
         DDSpanTagger.tag_call_id(litellm_call_id)
@@ -4692,7 +4704,10 @@ class ProxyBaseLLMRequestProcessing:
         path_model_for_response: Final = (
             model if route_type == "acompletion" and body_model is body_model_missing else None
         )
-        self._debug_log_request_payload()
+        from litellm.proxy.management_endpoints.askpepio.gateway_runtime import current, enabled
+
+        if not enabled(user_api_key_dict):
+            self._debug_log_request_payload()
 
         try:
             if skip_pre_call_logic:
@@ -4726,6 +4741,22 @@ class ProxyBaseLLMRequestProcessing:
                 )
                 phase_event("litellm.request.pre_call_completed")
 
+            routed: Final = _REQUEST_FIELDS.validate_python(
+                self.data  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # legacy request body
+            )
+            managed: Final = current(request) if enabled(user_api_key_dict) else None
+            if enabled(user_api_key_dict):
+                if managed is None or route_type != "acompletion":
+                    raise HTTPException(403, "managed_routing_mismatch")
+                if routed.get("model") != managed.model or logging_obj.litellm_call_id != managed.call_id:
+                    raise HTTPException(403, "managed_routing_mismatch")
+            if managed and managed.route:
+                routing_data: Final[object] = getattr(self, "data", None)
+                if not is_str_keyed_dict(routing_data):
+                    raise HTTPException(422, "invalid_chat_request")
+                if any(option in routing_data for option in ("api_key", "api_base", "user_config")):
+                    raise HTTPException(403, "conflicting_provider_route")
+                routing_data.update({"user_config": managed.route.router_config(), "caching": False})
             await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
         except Exception as pre_adm_exc:
             maybe_record_pre_admission_rejection(
@@ -4739,9 +4770,7 @@ class ProxyBaseLLMRequestProcessing:
             raise
 
         _ = maybe_run_pre_call_attribution_checks(
-            request_body=_REQUEST_FIELDS.validate_python(
-                self.data  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # self.data is the untyped request dict
-            ),
+            request_body=routed,
             valid_token=user_api_key_dict,
             call_id=logging_obj.litellm_call_id or self.litellm_call_id or "",
             requested_model=requested_model_from_client,
@@ -5020,7 +5049,9 @@ class ProxyBaseLLMRequestProcessing:
                     )
                 if selected_data_generator is not None:
                     return await create_response(
-                        generator=selected_data_generator,
+                        generator=managed.stream(selected_data_generator)
+                        if managed and managed.restore
+                        else selected_data_generator,
                         media_type="text/event-stream",
                         headers=custom_headers,
                         request=request,
@@ -5230,6 +5261,8 @@ class ProxyBaseLLMRequestProcessing:
             response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
                 response, computed_cost_for_headers, logging_obj
             )
+        if managed and managed.restore and isinstance(response, ModelResponse):
+            response = await managed.restored(response)  # rebind-ok: restore a client-only copy
         await check_response_size_is_safe(response=response)
 
         if route_type in {"aresponses", "aget_responses"}:

@@ -1,0 +1,515 @@
+"""Scoped enterprise console routes."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Annotated, Final, Literal, TypeAlias
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import Field, TypeAdapter
+
+from litellm.proxy.route_metadata import RouteCategory, route_category
+
+from . import gateway_calendar as calendar
+from . import gateway_reports as reports
+from .auth_service import AskPepioAuthService
+from .endpoints import get_askpepio_auth_service
+from .gateway_corrections import Correction, exceptions, history, repair
+from .gateway_files import File, extract
+from .gateway_ledger import (
+    Context,
+    Entry,
+    Manifest,
+    Settings,
+    balances,
+    close_run,
+    entries,
+    manifests,
+    model_counts,
+    publish,
+    rates,
+    reconcile,
+    register,
+    revision,
+)
+from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
+from .gateway_providers import Providers
+from .jwt_verifier import AskPepioAuthError
+from .key_projection import RouterModelCatalogProvider
+from .models import AuthenticatedMgmtCaller
+from .store import PrismaAskPepioStore
+
+router: Final = APIRouter(prefix="/organizations/{org_id}")
+_META: Final = route_category(RouteCategory.MANAGEMENT)
+_Limit: TypeAlias = Annotated[int, Query(ge=1, le=500)]
+_Offset: TypeAlias = Annotated[int, Query(ge=0)]
+_Result: TypeAlias = Mapping[str, object]
+
+
+def runtime_store() -> PrismaAskPepioStore:
+    from litellm.proxy import proxy_server
+
+    if proxy_server.prisma_client is None:
+        raise HTTPException(503, "database_required")
+    return PrismaAskPepioStore(proxy_server.prisma_client)
+
+
+@dataclass(frozen=True, slots=True)
+class Access:
+    org: str
+    token: str | None
+    auth: AskPepioAuthService
+    store: PrismaAskPepioStore
+
+    async def require(
+        self, scope: str, instance: str | None = None, member: str | None = None
+    ) -> AuthenticatedMgmtCaller:
+        try:
+            return await self.auth.authenticate_bearer(
+                self.token,
+                required_scopes=(scope,),
+                org_id=self.org,
+                instance_id=instance,
+                member_id=member,
+                require_active_org_for_provision=True,
+            )
+        except AskPepioAuthError as exc:
+            raise HTTPException(exc.status_code, exc.error) from exc
+
+    async def write(self, scope: str, key: str, op: Revision, data: Contract) -> Settings:
+        caller: Final = await self.require(scope)
+        if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+            raise HTTPException(503, "gateway_v2_disabled")
+        if isinstance(data, Catalog):
+            from litellm.proxy import proxy_server
+
+            allowed: Final = RouterModelCatalogProvider(proxy_server.llm_router).list_router_models()
+            if any(model.model not in allowed or "*" in model.model for model in data.models):
+                raise HTTPException(422, "unknown_model")
+        async with self.store.gateway_transaction(self.org) as db:
+            return await publish(db, self.org, key, caller.litellm_user_id, op, data)
+
+    async def task_rows(self, ids: tuple[str, ...]) -> tuple[tuple[Entry, ...], bool]:
+        caller: Final = await self.require("usage.read")
+        money: Final = "cost.read" in caller.scopes
+        if money:
+            await self.require("cost.read")
+        return await entries(self.store.gateway_reader(), self.org, runs=ids), money
+
+
+def access(
+    org_id: str,
+    request: Request,
+    auth: Annotated[AskPepioAuthService, Depends(get_askpepio_auth_service)],
+    store: Annotated[PrismaAskPepioStore, Depends(runtime_store)],
+) -> Access:
+    return Access(org_id, request.headers.get("authorization"), auth, store)
+
+
+_Admin: TypeAlias = Annotated[Access, Depends(access)]
+
+
+class PrivacyEdit(Revision):
+    privacy: Privacy
+
+
+class CatalogEdit(Revision):
+    catalog: Catalog
+
+
+class ProviderEdit(Revision):
+    providers: Providers
+
+
+@router.get("/gateway/providers", openapi_extra=_META)
+async def get_providers(admin: _Admin) -> Settings:
+    """Read the organization's supplier names, endpoints, and credential references."""
+    await admin.require("gateway.providers.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "providers")
+
+
+@router.put("/gateway/providers", openapi_extra=_META)
+async def set_providers(admin: _Admin, body: ProviderEdit) -> Settings:
+    """Publish an operator-approved supplier directory for this organization."""
+    return await admin.write("gateway.providers.write", "providers", body, body.providers)
+
+
+class BudgetEdit(Revision):
+    budgets: Budgets
+
+
+class PreferenceEdit(Revision):
+    preferences: Preferences
+
+
+class Example(Contract):
+    body: str = Field(default="", max_length=50000)
+    file: File | None = None
+    attachment: str = Field(default="", max_length=102400)
+    preferences: Preferences = Preferences()
+
+
+class TaskQuery(Contract):
+    run_ids: tuple[Identifier, ...] = Field(min_length=1, max_length=100)
+
+
+@router.get("/gateway/privacy", openapi_extra=_META)
+async def get_privacy(admin: _Admin) -> Settings:
+    await admin.require("gateway.privacy.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "privacy")
+
+
+@router.put("/gateway/privacy", openapi_extra=_META)
+async def set_privacy(admin: _Admin, body: PrivacyEdit) -> Settings:
+    return await admin.write("gateway.privacy.write", "privacy", body, body.privacy)
+
+
+@router.post("/gateway/privacy/test", openapi_extra=_META)
+async def preview(admin: _Admin, body: Example) -> _Result:
+    """Inspect a synthetic text sample without persistence, routing or billing."""
+    await admin.require("gateway.privacy.test")
+    if body.file and body.attachment:
+        raise HTTPException(422, "ambiguous_attachment")
+    attachment: Final = await asyncio.to_thread(extract, body.file) if body.file else body.attachment
+    if len(body.attachment.encode()) > 102400 or not (body.body or attachment):
+        raise HTTPException(422, "invalid_sample")
+    setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
+    result: Final = protect(
+        (("body", body.body), ("attachment", attachment)),
+        Privacy.model_validate(setting.payload),
+        body.preferences,
+    )
+    return {"version": setting.version, "blocked": result.blocked, "texts": result.texts, "hits": result.hits[:200]}
+
+
+@router.get("/gateway/models", openapi_extra=_META)
+async def get_catalog(admin: _Admin) -> _Result:
+    await admin.require("gateway.models.read")
+    db: Final = admin.store.gateway_reader()
+    settings: Final = await revision(db, admin.org, "models")
+    directory: Final = Providers.model_validate((await revision(db, admin.org, "providers")).payload)
+    prices: Final = rates()
+    models: Final = Catalog.model_validate(settings.payload).models if settings.version else ()
+    return {
+        "version": settings.version,
+        "payload": settings.payload,
+        "providers": {
+            m.model: directory.lookup(m.provider_id).name if m.provider_id else prices[m.model].provider
+            for m in models
+            if m.provider_id or m.model in prices
+        },
+        "today": await model_counts(db, admin.org),
+    }
+
+
+@router.put("/gateway/models", openapi_extra=_META)
+async def set_catalog(admin: _Admin, body: CatalogEdit) -> Settings:
+    return await admin.write("gateway.models.write", "models", body, body.catalog)
+
+
+@router.get("/budgets", openapi_extra=_META)
+@router.get("/budgets/alerts", openapi_extra=_META)
+async def get_budgets(admin: _Admin, request: Request) -> _Result:
+    await admin.require("budget.read")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        await reconcile(db, admin.org)
+        return {
+            "version": (await revision(db, admin.org, "budgets")).version,
+            "rules": tuple(
+                r for r in await balances(db, admin.org) if r.alert or not request.url.path.endswith("/alerts")
+            ),
+        }
+
+
+@router.put("/budgets", openapi_extra=_META)
+async def set_budgets(admin: _Admin, body: BudgetEdit) -> Settings:
+    return await admin.write("budget.write", "budgets", body, body.budgets)
+
+
+@router.post("/gateway/contexts", openapi_extra=_META)
+async def create_context(admin: _Admin, body: Context) -> Mapping[str, str]:
+    """Bind a logical request to a verified instance, agent and optional task run."""
+    await admin.require("gateway.context", body.instance_id, body.member_id)
+    async with admin.store.gateway_transaction(admin.org) as db:
+        return {"audit_context_id": await register(db, admin.org, body)}
+
+
+async def _personal(admin: Access, instance_id: str, agent_id: str) -> Context:
+    caller: Final = await admin.require("gateway.preferences", instance_id)
+    if not caller.member_id:
+        raise HTTPException(403, "missing_member")
+    return Context(member_id=caller.member_id, instance_id=instance_id, agent_id=agent_id, request_id="preferences")
+
+
+_PREF: Final = "/gateway/instances/{instance_id}/agents/{agent_id}/preferences"
+
+
+@router.get(_PREF, openapi_extra=_META)
+async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier) -> _Result:
+    identity: Final = await _personal(admin, instance_id, agent_id)
+    db: Final = admin.store.gateway_reader()
+    saved: Final = await revision(db, admin.org, identity.preference_key())
+    policy: Final = await revision(db, admin.org, "privacy")
+    privacy: Final = Privacy.model_validate(policy.payload)
+    prefs: Final = Preferences.model_validate(saved.payload)
+    return {
+        "version": saved.version,
+        "preferences": prefs,
+        "policy_version": policy.version,
+        "scope": privacy.scope,
+        "effective": {"body": privacy.enabled("body", prefs), "attachment": privacy.enabled("attachment", prefs)},
+    }
+
+
+@router.put(_PREF, openapi_extra=_META)
+async def set_preferences(admin: _Admin, instance_id: str, agent_id: Identifier, body: PreferenceEdit) -> Settings:
+    identity: Final = await _personal(admin, instance_id, agent_id)
+    async with admin.store.gateway_transaction(admin.org) as db:
+        return await publish(db, admin.org, identity.preference_key(), identity.member_id, body, body.preferences)
+
+
+class CloseRun(Revision):
+    manifest: Manifest
+
+
+@router.post("/gateway/task-runs/{run_id}/close", openapi_extra=_META)
+async def finish(admin: _Admin, run_id: Identifier, body: CloseRun) -> Settings:
+    """Declare the verified request list without charging the task again."""
+    await admin.require("gateway.context", body.manifest.instance_id, body.manifest.member_id)
+    async with admin.store.gateway_transaction(admin.org) as db:
+        return await close_run(db, admin.org, run_id, body.manifest, body)
+
+
+@router.get("/task-runs/{run_id}/usage", openapi_extra=_META)
+async def task_usage(admin: _Admin, run_id: Identifier, offset: _Offset = 0, limit: _Limit = 100) -> _Result:
+    rows, money = await admin.task_rows((run_id,))
+    closed: Final = await manifests(admin.store.gateway_reader(), admin.org, (run_id,))
+    return reports.task(run_id, rows, money, offset, limit, manifest=closed.get(run_id))
+
+
+@router.post("/task-runs/usage/query", openapi_extra=_META)
+async def task_batch(admin: _Admin, body: TaskQuery) -> _Result:
+    """Return execution totals without exposing charges to usage-only callers."""
+    rows, money = await admin.task_rows(body.run_ids)
+    closed: Final = await manifests(admin.store.gateway_reader(), admin.org, body.run_ids)
+    return {
+        "runs": tuple(
+            reports.task(key, rows, money, limit=0, manifest=closed.get(key)) for key in dict.fromkeys(body.run_ids)
+        )
+    }
+
+
+def _scope(row: Entry) -> str:
+    if row.audit.get("outcome") != "replaced":
+        return "unmasked"
+    sources: Final = TypeAdapter(tuple[str, ...]).validate_python(row.audit.get("sources", ())) or frozenset(
+        hit.source for hit in TypeAdapter(tuple[Hit, ...]).validate_python(row.audit.get("hits", ()))
+    )
+    if len(sources) > 1:
+        return "body_and_attachments"
+    return "attachments_only" if "attachment" in sources else "body_only"
+
+
+@dataclass(frozen=True, slots=True)
+class Filters:
+    start: datetime
+    end: datetime
+    member_id: str | None
+    instance_id: str | None
+    model: str | None
+    run_id: str | None
+    q: str
+    status: str | None
+
+    def matches(self, r: Entry) -> bool:
+        return (
+            self.member_id in (None, r.member_id)
+            and self.instance_id in (None, r.instance_id)
+            and self.model in (None, r.model)
+            and self.run_id in (None, r.run_id)
+            and self.status in (None, r.status, r.audit.get("outcome"), r.audit.get("scope"), _scope(r))
+            and any(
+                self.q in v.casefold()
+                for v in (
+                    r.request_id,
+                    r.model,
+                    r.snapshot.model_name,
+                    r.member_id,
+                    r.instance_id,
+                    reports.group_key(r, "provider"),
+                    "gateway",
+                )
+            )
+        )
+
+    async def rows(self, admin: Access, *, audit: bool = False) -> tuple[Entry, ...]:
+        await admin.require("gateway.audit.read" if audit else "cost.read")
+        rows: Final = await entries(admin.store.gateway_reader(), admin.org, start=self.start, end=self.end)
+        return tuple(r for r in rows if (audit or r.status in ("settled", "unpriced", "pending")) and self.matches(r))
+
+
+def filters(
+    start: Annotated[datetime, Query(alias="from")],
+    end: Annotated[datetime, Query(alias="to")],
+    member_id: str | None = None,
+    instance_id: str | None = None,
+    model: str | None = None,
+    run_id: str | None = None,
+    q: str = "",
+    status: str | None = None,
+) -> Filters:
+    if not start.tzinfo or not end.tzinfo or not timedelta(0) < end - start <= timedelta(days=31):
+        raise HTTPException(422, "invalid_window")
+    return Filters(start, end, member_id, instance_id, model, run_id, q.strip().casefold(), status)
+
+
+_Filter: TypeAlias = Annotated[Filters, Depends(filters)]
+
+
+_Calendar: TypeAlias = Annotated[calendar.Selection, Depends(calendar.selection)]
+
+
+@router.get("/usage/settings", openapi_extra=_META)
+async def reporting_settings(admin: _Admin) -> Settings:
+    """Read the organization's default reporting date and revision."""
+    await admin.require("usage.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "reporting")
+
+
+@router.put("/usage/settings", openapi_extra=_META)
+async def set_reporting_settings(admin: _Admin, body: calendar.Edit) -> Settings:
+    """Set the default reporting date or clear it with null."""
+    if body.default_start_date and body.default_start_date > datetime.now(reports.BJ).date():
+        raise HTTPException(422, "future_start_date")
+    return await admin.write(
+        "usage.settings.write", "reporting", body, calendar.Preferences(default_start_date=body.default_start_date)
+    )
+
+
+@router.get("/usage/summary", openapi_extra=_META)
+async def usage_summary(admin: _Admin, query: _Calendar) -> _Result:
+    """Return Beijing calendar usage and, with a cost grant, settled enterprise charges."""
+    caller: Final = await admin.require("usage.read")
+    money: Final = "cost.read" in caller.scopes
+    if money:
+        await admin.require("cost.read")
+    return await calendar.report(
+        admin.store.gateway_reader(), admin.org, query, usage=True, money=money, now=datetime.now(reports.BJ)
+    )
+
+
+@router.get("/costs/daily", openapi_extra=_META)
+async def daily_costs(admin: _Admin, query: _Calendar) -> _Result:
+    """Return daily charges and a period total with the same dates as the usage report."""
+    await admin.require("cost.read")
+    return await calendar.report(
+        admin.store.gateway_reader(), admin.org, query, usage=False, money=True, now=datetime.now(reports.BJ)
+    )
+
+
+@router.get("/costs/summary", openapi_extra=_META)
+@router.get("/costs/analysis", openapi_extra=_META)
+async def costs(admin: _Admin, query: _Filter, group_by: reports.Group = "member") -> _Result:
+    rows: Final = await query.rows(admin)
+    return {"totals": reports.totals(rows, True), "groups": reports.analysis(rows, group_by, True)}
+
+
+@router.get("/costs/transactions", openapi_extra=_META)
+async def charges(admin: _Admin, query: _Filter, limit: _Limit = 100, offset: _Offset = 0) -> _Result:
+    rows: Final = await query.rows(admin)
+    return {
+        "totals": reports.totals(rows, True),
+        "rows": tuple(reports.charge(r) for r in rows[offset : offset + limit]),
+    }
+
+
+@router.get("/costs/export", openapi_extra=_META)
+async def cost_csv(admin: _Admin, query: _Filter) -> Response:
+    await admin.require("cost.export")
+    return Response(
+        reports.export(await query.rows(admin)),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="charges.csv"', "Cache-Control": "no-store"},
+    )
+
+
+@router.get("/gateway/requests", openapi_extra=_META)
+@router.get("/gateway/privacy/events", openapi_extra=_META)
+async def requests_page(
+    admin: _Admin,
+    query: _Filter,
+    limit: _Limit = 100,
+    offset: _Offset = 0,
+    order: Literal["time", "duration_ms", "input_tokens", "output_tokens"] = "time",
+    ascending: bool = False,
+) -> _Result:
+    rows: Final = await query.rows(admin, audit=True)
+    ordered: Final = sorted(
+        rows,
+        key=lambda r: r.created_at.timestamp() if order == "time" else (getattr(r.usage, order, None) or 0),
+        reverse=not ascending,
+    )
+    return {"total": len(rows), "rows": tuple(reports.audit(r) for r in ordered[offset : offset + limit])}
+
+
+@router.get("/gateway/requests/{request_id}", openapi_extra=_META)
+async def request_detail(admin: _Admin, request_id: str) -> _Result:
+    await admin.require("gateway.audit.read")
+    rows: Final = await entries(admin.store.gateway_reader(), admin.org, request_id=request_id)
+    if not rows:
+        raise HTTPException(404, "unknown_request")
+    return reports.audit(rows[0])
+
+
+@router.get("/costs/transactions/{request_id}", openapi_extra=_META)
+async def charge_detail(admin: _Admin, request_id: str) -> _Result:
+    await admin.require("cost.read")
+    rows: Final = await entries(admin.store.gateway_reader(), admin.org, request_id=request_id)
+    if not rows or rows[0].status not in ("settled", "unpriced", "pending"):
+        raise HTTPException(404, "unknown_transaction")
+    return reports.charge(rows[0])
+
+
+@router.get("/costs/exceptions", openapi_extra=_META)
+async def outstanding(admin: _Admin, limit: _Limit = 100, offset: _Offset = 0) -> _Result:
+    """List missing prices and unresolved reservations older than fifteen minutes."""
+    await admin.require("cost.read")
+    rows: Final = await exceptions(admin.store.gateway_reader(), admin.org, limit, offset)
+    return {"rows": tuple(reports.charge(row) for row in rows)}
+
+
+@router.get("/costs/transactions/{request_id}/corrections", openapi_extra=_META)
+async def correction_log(admin: _Admin, request_id: Identifier) -> _Result:
+    """Read the immutable before and after values of prior corrections."""
+    await admin.require("cost.read")
+    return {"rows": await history(admin.store.gateway_reader(), admin.org, request_id)}
+
+
+@router.post("/costs/transactions/{request_id}/corrections", openapi_extra=_META)
+async def correct(admin: _Admin, request_id: Identifier, body: Correction) -> Settings:
+    """Record evidence and atomically update a stale, unpriced, or disputed transaction."""
+    await admin.require("cost.read")
+    caller: Final = await admin.require("cost.reconcile")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        return await repair(db, admin.org, request_id, caller.litellm_user_id, body)
+
+
+class Rescan(Contract):
+    request_id: Identifier
+
+
+@router.post("/costs/reconcile", openapi_extra=_META)
+async def rescan(admin: _Admin, body: Rescan) -> _Result:
+    """Recheck spend receipts by organization and logical request, including old receipts."""
+    await admin.require("cost.read")
+    await admin.require("cost.reconcile")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        changed: Final = await reconcile(db, admin.org, request_id=body.request_id)
+        current: Final = await entries(db, admin.org, request_id=body.request_id)
+        if not current:
+            raise HTTPException(404, "unknown_request")
+        return {"changed": changed, "row": reports.charge(current[0])}

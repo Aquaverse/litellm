@@ -425,10 +425,10 @@ class OcrManager:
             verbose_proxy_logger.info("[LocalPresidio OCR] engine=%s unavailable: %s", name, exc)
             return None
 
-    def ocr_lines_for(self, raw: bytes) -> tuple[OcrLine, ...] | None:
+    def ocr_lines_for(self, raw: bytes, *, cache: bool = True) -> tuple[OcrLine, ...] | None:
         key: Final = hashlib.sha1(raw).hexdigest()
         with self._cache_lock:
-            cached: Final = self._cache.get(key)
+            cached: Final = self._cache.get(key) if cache else None
             if cached is not None:
                 self._cache.move_to_end(key)
                 return cached
@@ -444,6 +444,8 @@ class OcrManager:
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             verbose_proxy_logger.warning("[LocalPresidio OCR] failed: %s", exc)
             return None
+        if not cache:
+            return lines
         with self._cache_lock:
             self._cache[key] = lines
             while len(self._cache) > max(self._config.ocr_cache_size, 1):

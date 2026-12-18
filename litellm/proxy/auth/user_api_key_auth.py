@@ -4112,6 +4112,9 @@ async def user_api_key_auth(
         )
 
     user_api_key_auth_obj: Final = authorized_auth or request_auth
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import check_route
+
+    check_route(user_api_key_auth_obj, route, getattr(request, "method", ""))
 
     # Identity is now resolved. Seed it AFTER the auth span closes so the Baggage
     # persists on the request task (detaching the span's context token inside the

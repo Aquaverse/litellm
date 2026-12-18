@@ -198,21 +198,6 @@ def _collect_entity_types(segments: Sequence[TextSegment]) -> frozenset[str]:
     return frozenset(types)
 
 
-def _merge_spans_preserving_existing(
-    existing: tuple[SpanTuple, ...],
-    extra: tuple[SpanTuple, ...],
-) -> tuple[SpanTuple, ...]:
-    if not extra:
-        return existing
-    if not existing:
-        return extra
-    occ: Final[tuple[tuple[int, int], ...]] = tuple((sp[0], sp[1]) for sp in existing)
-    kept: Final = tuple(sp for sp in extra if not overlaps_ranges(sp[0], sp[1], occ))
-    if not kept:
-        return existing
-    return tuple(sorted((*existing, *kept), key=lambda sp: (sp[0], sp[1])))
-
-
 def _pseudonymize_spans_for_segment(
     seg: TextSegment,
     policy: EffectiveRequestPolicy | None,
@@ -971,7 +956,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             for seg in all_segments:
                 if seg.analyze and seg.text.strip():
                     extra = detect_custom_category_spans(seg.text, policy)
-                    seg.spans = _merge_spans_preserving_existing(seg.spans, extra)
+                    seg.spans = (*seg.spans, *extra)
         detected_spans_per_seg: Final = tuple(seg.spans for seg in view_segments)
         detected_entity_types: Final = _collect_entity_types(all_segments)
         disallowed_hits: Final = detected_entity_types & constraints.disallowed_entity_types

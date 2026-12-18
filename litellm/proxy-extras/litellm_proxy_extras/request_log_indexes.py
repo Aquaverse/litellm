@@ -97,6 +97,11 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts <= 0))',
     ),
+    RequestLogIndex(
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogs_organization_id_startTime_idx",
+        '("organization_id", "startTime")',
+    ),
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
