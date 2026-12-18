@@ -1,0 +1,1619 @@
+{
+  "info": {
+    "name": "AskPepio Gateway · 企业 Token 与费用",
+    "description": "先导入配套环境并填入 org_id 与 management_token。可选用 00 交换新令牌。01 至 03 按北京自然日统计，04 用于明细核对。05 的 PUT 默认跳过。请勿共享填有真实凭据的环境。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{management_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const base = pm.variables.get('base_url') || '';",
+          "if (!/^https:\\/\\//i.test(base) && !/^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?(\\/|$)/i.test(base)) {",
+          "    throw new Error('Use HTTPS or a local loopback proxy.');",
+          "}",
+          "if (base.endsWith('/')) throw new Error('Remove the trailing slash from base_url.');",
+          "if (!pm.variables.get('org_id')) throw new Error('Set org_id in the active environment.');",
+          "if (!pm.request.url.getPath().endsWith('/token') && !pm.variables.get('management_token')) {",
+          "    throw new Error('Provide a management_token or exchange fresh signed assertions first.');",
+          "}",
+          "const now = Date.now();",
+          "const dateBJ = ms => new Date(ms + 8 * 3600000).toISOString().slice(0,10);",
+          "pm.variables.set('report_from', pm.environment.get('start_date') || dateBJ(now - 6 * 86400000));",
+          "pm.variables.set('report_to', pm.environment.get('end_date') || dateBJ(now));",
+          "pm.variables.set('window_from', pm.environment.get('from_utc') || new Date(now - 86400000).toISOString());",
+          "pm.variables.set('window_to', pm.environment.get('to_utc') || new Date(now).toISOString());"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "00 · 可选鉴权",
+      "description": "已有短期管理令牌时直接打开 01。",
+      "item": [
+        {
+          "name": "可选 · 换取短期管理令牌",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/token",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "token"
+              ]
+            },
+            "description": "已有 management_token 时跳过。需要账号服务新签发的两份断言，成功后更新当前环境的 management_token。",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "grant_type",
+                  "value": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "type": "text"
+                },
+                {
+                  "key": "client_id",
+                  "value": "{{console_client_id}}",
+                  "type": "text"
+                },
+                {
+                  "key": "client_assertion_type",
+                  "value": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                  "type": "text"
+                },
+                {
+                  "key": "client_assertion",
+                  "value": "{{client_assertion}}",
+                  "type": "text"
+                },
+                {
+                  "key": "subject_token_type",
+                  "value": "urn:ietf:params:oauth:token-type:jwt",
+                  "type": "text"
+                },
+                {
+                  "key": "subject_token",
+                  "value": "{{subject_token}}",
+                  "type": "text"
+                },
+                {
+                  "key": "audience",
+                  "value": "{{management_audience}}",
+                  "type": "text"
+                },
+                {
+                  "key": "scope",
+                  "value": "{{scope}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('client_assertion') || !pm.environment.get('subject_token')) {",
+                  "    pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    pm.test('Received a short-lived management token', function () {",
+                  "        pm.expect(r.token_type).to.eql('Bearer');",
+                  "        pm.expect(r.expires_in).to.be.above(0);",
+                  "        pm.expect(r.access_token).to.be.a('string').and.not.empty;",
+                  "    });",
+                  "    pm.environment.set('management_token', r.access_token);",
+                  "    pm.environment.unset('client_assertion');",
+                  "    pm.environment.unset('subject_token');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "01 · 企业用量",
+      "description": "需 usage.read。另有 cost.read 时，同一响应内包含每日与期间费用。",
+      "item": [
+        {
+          "name": "企业默认区间",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ]
+            },
+            "description": "使用企业默认起始日至今。未配置时取近 30 天。"
+          }
+        },
+        {
+          "name": "近 90 天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=90d",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "90d"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "近 1 年",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=1y",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "1y"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "全部可查历史",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=all",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "all"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "今天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=today",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "today"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "近 7 天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=7d",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "7d"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "近 30 天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=30d",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "30d"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "本月",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?range=month",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "month"
+                }
+              ]
+            },
+            "description": "显式周期覆盖企业默认起始日。按北京时间自然日统计。"
+          }
+        },
+        {
+          "name": "自定义起止日期",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}&to={{report_to}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                }
+              ]
+            },
+            "description": "start_date 至 end_date，包含首尾两日。留空时取近 7 个自然日。"
+          }
+        },
+        {
+          "name": "从指定起始日到今天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                }
+              ]
+            },
+            "description": "只传 start_date，默认起始日为 6 天前。"
+          }
+        },
+        {
+          "name": "指定单日",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_to}}&to={{report_to}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_to}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                }
+              ]
+            },
+            "description": "取 end_date 当天，留空时取今天。"
+          }
+        }
+      ],
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 200) {",
+              "    const r = pm.response.json();",
+              "    const usage = pm.request.url.getPath().endsWith('/usage/summary');",
+              "    const sum = f => r.days.reduce((n, d) => n + f(d), 0);",
+              "    pm.test('Beijing calendar and coverage', function () {",
+              "        pm.expect(r.timezone).to.eql('Asia/Shanghai');",
+              "        pm.expect(r.coverage).to.be.oneOf(['available_history','tracked']);",
+              "        pm.expect(r.days).to.be.an('array');",
+              "        if (!r.sparse && r.from) {",
+              "            const days = (Date.parse(r.to) - Date.parse(r.from)) / 86400000 + 1;",
+              "            pm.expect(r.days.length).to.eql(days);",
+              "            pm.expect(r.days[0].date).to.eql(r.from);",
+              "            pm.expect(r.days[days - 1].date).to.eql(r.to);",
+              "        }",
+              "    });",
+              "    if (usage) pm.test('Daily tokens and calls match the period totals', function () {",
+              "        pm.expect(sum(d => d.total_tokens)).to.eql(r.totals.total_tokens);",
+              "        pm.expect(sum(d => d.calls)).to.eql(r.totals.calls);",
+              "    });",
+              "    if (!usage || r.totals.cost) pm.test('Daily CNY charges match the period total', function () {",
+              "        pm.expect(r.totals.cost.currency).to.eql('CNY');",
+              "        pm.expect(sum(d => d.cost.settled_micros)).to.eql(r.totals.cost.settled_micros);",
+              "        pm.expect(sum(d => d.cost.pending_estimate_micros)).to.eql(r.totals.cost.pending_estimate_micros);",
+              "        if (!usage) pm.expect(r.totals).not.to.have.property('total_tokens');",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 · 员工、设备和模型",
+      "description": "按需填写筛选变量。未填的请求自动跳过。",
+      "item": [
+        {
+          "name": "员工跨设备 · 自定义日期",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}&to={{report_to}}&member_id={{member_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                },
+                {
+                  "key": "member_id",
+                  "value": "{{member_id}}"
+                }
+              ]
+            },
+            "description": "填写 member_id 后发送。未填写时自动跳过。"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('member_id')) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "单台设备 · 自定义日期",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}&to={{report_to}}&instance_id={{instance_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                },
+                {
+                  "key": "instance_id",
+                  "value": "{{instance_id}}"
+                }
+              ]
+            },
+            "description": "填写 instance_id 后发送。未填写时自动跳过。"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('instance_id')) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "指定模型 · 自定义日期",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}&to={{report_to}}&model={{model}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                },
+                {
+                  "key": "model",
+                  "value": "{{model}}"
+                }
+              ]
+            },
+            "description": "填写 model 后发送。未填写时自动跳过。"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('model')) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "员工、设备和模型组合筛选",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/summary?from={{report_from}}&to={{report_to}}&member_id={{member_id}}&instance_id={{instance_id}}&model={{model}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                },
+                {
+                  "key": "member_id",
+                  "value": "{{member_id}}"
+                },
+                {
+                  "key": "instance_id",
+                  "value": "{{instance_id}}"
+                },
+                {
+                  "key": "model",
+                  "value": "{{model}}"
+                }
+              ]
+            },
+            "description": "需要同时填写三个筛选项。按企业内的交集查询。"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (['member_id','instance_id','model'].some(k => !pm.environment.get(k))) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 200) {",
+              "    const r = pm.response.json();",
+              "    const usage = pm.request.url.getPath().endsWith('/usage/summary');",
+              "    const sum = f => r.days.reduce((n, d) => n + f(d), 0);",
+              "    pm.test('Beijing calendar and coverage', function () {",
+              "        pm.expect(r.timezone).to.eql('Asia/Shanghai');",
+              "        pm.expect(r.coverage).to.be.oneOf(['available_history','tracked']);",
+              "        pm.expect(r.days).to.be.an('array');",
+              "        if (!r.sparse && r.from) {",
+              "            const days = (Date.parse(r.to) - Date.parse(r.from)) / 86400000 + 1;",
+              "            pm.expect(r.days.length).to.eql(days);",
+              "            pm.expect(r.days[0].date).to.eql(r.from);",
+              "            pm.expect(r.days[days - 1].date).to.eql(r.to);",
+              "        }",
+              "    });",
+              "    if (usage) pm.test('Daily tokens and calls match the period totals', function () {",
+              "        pm.expect(sum(d => d.total_tokens)).to.eql(r.totals.total_tokens);",
+              "        pm.expect(sum(d => d.calls)).to.eql(r.totals.calls);",
+              "    });",
+              "    if (!usage || r.totals.cost) pm.test('Daily CNY charges match the period total', function () {",
+              "        pm.expect(r.totals.cost.currency).to.eql('CNY');",
+              "        pm.expect(sum(d => d.cost.settled_micros)).to.eql(r.totals.cost.settled_micros);",
+              "        pm.expect(sum(d => d.cost.pending_estimate_micros)).to.eql(r.totals.cost.pending_estimate_micros);",
+              "        if (!usage) pm.expect(r.totals).not.to.have.property('total_tokens');",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 · 费用日报",
+      "description": "仅需 cost.read。金额为整数微元，1 元等于 1,000,000 微元。",
+      "item": [
+        {
+          "name": "费用 · 企业默认区间",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ]
+            },
+            "description": "与用量默认日期相同，只返回费用。"
+          }
+        },
+        {
+          "name": "费用 · 近 90 天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily?range=90d",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "90d"
+                }
+              ]
+            },
+            "description": "按北京自然日返回结算净额和待结算预占，金额为人民币微元。"
+          }
+        },
+        {
+          "name": "费用 · 近 1 年",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily?range=1y",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "1y"
+                }
+              ]
+            },
+            "description": "按北京自然日返回结算净额和待结算预占，金额为人民币微元。"
+          }
+        },
+        {
+          "name": "费用 · 全部可查历史",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily?range=all",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ],
+              "query": [
+                {
+                  "key": "range",
+                  "value": "all"
+                }
+              ]
+            },
+            "description": "按北京自然日返回结算净额和待结算预占，金额为人民币微元。"
+          }
+        },
+        {
+          "name": "费用 · 自定义起止日期",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily?from={{report_from}}&to={{report_to}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{report_to}}"
+                }
+              ]
+            },
+            "description": "自选日期，含首尾。"
+          }
+        },
+        {
+          "name": "费用 · 从指定起始日到今天",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/daily?from={{report_from}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "daily"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{report_from}}"
+                }
+              ]
+            },
+            "description": "只传入 start_date。"
+          }
+        }
+      ],
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 200) {",
+              "    const r = pm.response.json();",
+              "    const usage = pm.request.url.getPath().endsWith('/usage/summary');",
+              "    const sum = f => r.days.reduce((n, d) => n + f(d), 0);",
+              "    pm.test('Beijing calendar and coverage', function () {",
+              "        pm.expect(r.timezone).to.eql('Asia/Shanghai');",
+              "        pm.expect(r.coverage).to.be.oneOf(['available_history','tracked']);",
+              "        pm.expect(r.days).to.be.an('array');",
+              "        if (!r.sparse && r.from) {",
+              "            const days = (Date.parse(r.to) - Date.parse(r.from)) / 86400000 + 1;",
+              "            pm.expect(r.days.length).to.eql(days);",
+              "            pm.expect(r.days[0].date).to.eql(r.from);",
+              "            pm.expect(r.days[days - 1].date).to.eql(r.to);",
+              "        }",
+              "    });",
+              "    if (usage) pm.test('Daily tokens and calls match the period totals', function () {",
+              "        pm.expect(sum(d => d.total_tokens)).to.eql(r.totals.total_tokens);",
+              "        pm.expect(sum(d => d.calls)).to.eql(r.totals.calls);",
+              "    });",
+              "    if (!usage || r.totals.cost) pm.test('Daily CNY charges match the period total', function () {",
+              "        pm.expect(r.totals.cost.currency).to.eql('CNY');",
+              "        pm.expect(sum(d => d.cost.settled_micros)).to.eql(r.totals.cost.settled_micros);",
+              "        pm.expect(sum(d => d.cost.pending_estimate_micros)).to.eql(r.totals.cost.pending_estimate_micros);",
+              "        if (!usage) pm.expect(r.totals).not.to.have.property('total_tokens');",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 · 滚动窗口、交易和任务",
+      "description": "费用明细需 cost.read，其余需 usage.read。按任务查询需提供 run_id。",
+      "item": [
+        {
+          "name": "滚动 24 小时 · 企业每两小时趋势",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage?from={{window_from}}&to={{window_to}}&alignment=rolling&group_by=organization&bucket=2h",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{window_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{window_to}}"
+                },
+                {
+                  "key": "alignment",
+                  "value": "rolling"
+                },
+                {
+                  "key": "group_by",
+                  "value": "organization"
+                },
+                {
+                  "key": "bucket",
+                  "value": "2h"
+                }
+              ]
+            },
+            "description": "按实际时刻滚动，默认区间是过去 24 小时。最多 30 天。合计取 totals，翻页请沿用原时间、as_of 和 next_cursor。"
+          }
+        },
+        {
+          "name": "滚动 24 小时 · 按员工分组",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage?from={{window_from}}&to={{window_to}}&alignment=rolling&group_by=member&bucket=window",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{window_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{window_to}}"
+                },
+                {
+                  "key": "alignment",
+                  "value": "rolling"
+                },
+                {
+                  "key": "group_by",
+                  "value": "member"
+                },
+                {
+                  "key": "bucket",
+                  "value": "window"
+                }
+              ]
+            },
+            "description": "按实际时刻滚动，默认区间是过去 24 小时。最多 30 天。合计取 totals，翻页请沿用原时间、as_of 和 next_cursor。"
+          }
+        },
+        {
+          "name": "滚动 24 小时 · 按设备分组",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage?from={{window_from}}&to={{window_to}}&alignment=rolling&group_by=instance&bucket=window",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{window_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{window_to}}"
+                },
+                {
+                  "key": "alignment",
+                  "value": "rolling"
+                },
+                {
+                  "key": "group_by",
+                  "value": "instance"
+                },
+                {
+                  "key": "bucket",
+                  "value": "window"
+                }
+              ]
+            },
+            "description": "按实际时刻滚动，默认区间是过去 24 小时。最多 30 天。合计取 totals，翻页请沿用原时间、as_of 和 next_cursor。"
+          }
+        },
+        {
+          "name": "费用 · 按模型分组",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/analysis?from={{window_from}}&to={{window_to}}&group_by=model",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "analysis"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{window_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{window_to}}"
+                },
+                {
+                  "key": "group_by",
+                  "value": "model"
+                }
+              ]
+            },
+            "description": "需要 cost.read。使用精确时刻，区间最多 31 天。"
+          }
+        },
+        {
+          "name": "费用 · 交易明细",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/costs/transactions?from={{window_from}}&to={{window_to}}&limit=20&offset=0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "costs",
+                "transactions"
+              ],
+              "query": [
+                {
+                  "key": "from",
+                  "value": "{{window_from}}"
+                },
+                {
+                  "key": "to",
+                  "value": "{{window_to}}"
+                },
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "offset",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "需要 cost.read。offset 和 limit 用于分页，默认展示前 20 条。"
+          }
+        },
+        {
+          "name": "单次任务执行 · 多次调用",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/task-runs/{{run_id}}/usage",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "task-runs",
+                "{{run_id}}",
+                "usage"
+              ]
+            },
+            "description": "填写 run_id。任务详情按执行 ID 查询，独立于日期范围。"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('run_id')) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "批量任务 · 执行汇总",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/task-runs/usage/query",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "task-runs",
+                "usage",
+                "query"
+              ]
+            },
+            "description": "填写 run_id。可在 Body 数组中追加执行 ID，最多 100 个。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"run_ids\": [\"{{run_id}}\"]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('run_id')) pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "05 · 企业配置",
+      "description": "默认只读取。写入需显式启用，使用一次后复位。",
+      "item": [
+        {
+          "name": "读取默认起始日和版本",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/settings",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "settings"
+              ]
+            },
+            "description": "先读取当前版本。未设置时版本为 0，保存的版本仅适用于当前服务和企业。"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    pm.test('Revision present', function () { pm.expect(r.version).to.be.a('number'); });",
+                  "    pm.environment.set('settings_version', String(r.version));",
+                  "    pm.environment.set('settings_target', pm.variables.get('base_url') + '/' + pm.variables.get('org_id'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "设置企业默认起始日 · 写入",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/settings",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "settings"
+              ]
+            },
+            "description": "仅测试企业。需 usage.settings.write。先读取版本，再设置 write_action=set。发送前自动清空该开关。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"operation_id\": \"{{edit_id}}\",\n  \"expected_version\": {{settings_version}},\n  \"default_start_date\": \"{{default_start_date}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('write_action') !== 'set') pm.execution.skipRequest();",
+                  "pm.environment.set('write_action', '');",
+                  "const target = pm.variables.get('base_url') + '/' + pm.variables.get('org_id');",
+                  "if (target !== pm.environment.get('settings_target') || !/^\\d+$/.test(pm.environment.get('settings_version'))) {",
+                  "    throw new Error('Read the settings for this organization first.');",
+                  "}",
+                  "if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(pm.environment.get('default_start_date'))) {",
+                  "    throw new Error('Set default_start_date to YYYY-MM-DD.');",
+                  "}",
+                  "pm.variables.set('edit_id', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    pm.test('Revision present', function () { pm.expect(r.version).to.be.a('number'); });",
+                  "    pm.environment.set('settings_version', String(r.version));",
+                  "    pm.environment.set('settings_target', pm.variables.get('base_url') + '/' + pm.variables.get('org_id'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "清空企业默认起始日 · 写入",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/usage/settings",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "usage",
+                "settings"
+              ]
+            },
+            "description": "仅测试企业。需 usage.settings.write。先读取版本，再设置 write_action=clear。发送前自动清空该开关。",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"operation_id\": \"{{edit_id}}\",\n  \"expected_version\": {{settings_version}},\n  \"default_start_date\": null\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('write_action') !== 'clear') pm.execution.skipRequest();",
+                  "pm.environment.set('write_action', '');",
+                  "const target = pm.variables.get('base_url') + '/' + pm.variables.get('org_id');",
+                  "if (target !== pm.environment.get('settings_target') || !/^\\d+$/.test(pm.environment.get('settings_version'))) {",
+                  "    throw new Error('Read the settings for this organization first.');",
+                  "}",
+                  "pm.variables.set('edit_id', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    pm.test('Revision present', function () { pm.expect(r.version).to.be.a('number'); });",
+                  "    pm.environment.set('settings_version', String(r.version));",
+                  "    pm.environment.set('settings_target', pm.variables.get('base_url') + '/' + pm.variables.get('org_id'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
