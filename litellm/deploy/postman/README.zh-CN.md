@@ -1,6 +1,6 @@
 # 使用 Postman 管理企业、设备 Key 和用量费用
 
-已有管理令牌可直接查询。首次开通企业请跳到 [06 企业初始化与管理](#06-企业初始化与管理)。
+已有管理令牌可直接查询。首次开通企业请跳到 [06 企业初始化与管理](#06-企业初始化与管理)。要联调[五类网关管理接口](#模型动态供应商脱敏和预算)，请在首次分配管理员前确认所需权限。
 
 ## 首次查询
 
@@ -27,7 +27,7 @@ Authorization: Bearer {{management_token}}
 | 03 费用日报 | 默认区间、90 天、1 年、全部、指定起止和起始日至今 | `cost.read` |
 | 04 滚动窗口、交易和任务 | 组织趋势、员工与设备分组、按模型分析、交易明细、单次和批量任务 | 费用请求需 `cost.read`，其余需 `usage.read`。任务请求填写执行 ID `run_id` |
 | 05 企业配置 | 读取、设置、清空企业默认统计起始日 | 读取需 `usage.read`，写入需 `usage.settings.write` 及 `ASKPEPIO_GATEWAY_V2_ENABLED=1` |
-| 06 企业初始化与管理 | 16 个请求，涵盖企业、团队、管理员、员工和设备 Key | 测试密钥与单次开关 `admin_action`，默认全部跳过 |
+| 06 企业初始化与管理 | 32 个请求，包含企业开通和[五类网关管理请求](#模型动态供应商脱敏和预算) | 测试密钥与单次开关 `admin_action`，默认全部跳过 |
 
 **可选令牌交换。** 仅在测试环境配置了令牌交换、可信签发方、公钥和 Redis 时使用。由账号服务签发当前企业的新 `client_assertion` 和 `subject_token`，分别对应 `ap-client+jwt` 与 `ap-admin+jwt`。将 `scope` 设为实际获准的权限，以空格分隔，默认 `usage.read cost.read`。成功后脚本保存 `management_token` 并清除断言。令牌过期后需要重新签发断言，集合不保存私钥。
 
@@ -38,7 +38,7 @@ Authorization: Bearer {{management_token}}
 ### 准备签名和网关
 
 1. 使用已迁移的测试数据库、Redis 和[网关鉴权配置示例](../compose/askpepio-auth.env.example)。启用 `ASKPEPIO_TOKEN_EXCHANGE_ENABLED=true`。注册设备前，把 `ASKPEPIO_TEMPLATE_KEY_ID` 指向已存在且未绑定团队的模板 Key ID 或摘要。模板、企业、团队和员工的模型范围需要有交集。
-2. 使用支持 Web Crypto、`await pm.sendRequest()` 和 `pm.execution.skipRequest()` 的 Postman。新增流程已用 Postman Runtime 7.57.0 验证。Newman 6.2.1 缺少 Web Crypto，可继续运行 00–05，不能自动签名。
+2. 使用支持 Web Crypto、`await pm.sendRequest()` 和 `pm.execution.skipRequest()` 的 Postman。自动签名与网关管理已用 Postman Runtime 7.51.1、Sandbox 6.4.0 验证。Newman 6.2.1 缺少 Web Crypto，可继续运行 00–05，不能自动签名。
 3. 使用两套独立的测试 RSA 密钥。已有对应私钥时跳过以下命令。新环境可在仓库外生成，再将 `public` 目录挂载到代理的 `ASKPEPIO_PUBLIC_KEY_DIR` 并重启代理。只挂载公钥目录。
 
 ```sh
@@ -88,6 +88,95 @@ printf '%s\n' "$test_keys"
 - **员工管理。** `member_disable` 会影响员工名下所有设备。恢复时将允许解锁的摘要填入 `unblock_key_ids` JSON 数组，再执行 `member_enable`。默认 `[]` 不解锁任何 Key。核对响应的 `affected_key_ids`。
 - **撤销管理员。** `admin_revoke` 移除指定管理员在当前企业的身份并使相关会话失效。清除失效的 `management_token`。
 - **清理。** 主密钥、签名私钥、管理令牌、设备 Key 和待确认 Key 均为敏感值。只填写本地值，不同步云端，不分享环境导出、控制台输出、请求历史或带正文的运行报告。测试结束后清理本地凭据。
+
+### 模型、动态供应商、脱敏和预算
+
+更新旧集合时请同时导入新版环境模板，在本地重新填写测试凭据。06 下的五个子目录共 16 个请求。每次发送前，把 `admin_action` 设为表中的一个动作。所有路径都接在 `{{base_url}}/management/v1/askpepio/organizations/{{org_id}}` 后。
+
+| 子目录 | 读取或测试 | 发布 | 发布内容的本地变量 | 权限 |
+| --- | --- | --- | --- | --- |
+| 动态供应商 | `providers_get` | `providers_put` | `providers_json` | `gateway.providers.read`、`gateway.providers.write` |
+| 模型管理 | `models_get` | `models_put` | `catalog_json` | `gateway.models.read`、`gateway.models.write` |
+| 脱敏策略 | `privacy_get` | `privacy_put` | `privacy_json` | `gateway.privacy.read`、`gateway.privacy.write` |
+| 脱敏策略 | `privacy_test`、`privacy_file` | 无 | 预览样例见下文 | `gateway.privacy.test` |
+| 脱敏策略 | `preferences_get` | `preferences_put` | `preferences_json` | 开通服务的 `gateway.preferences` |
+| 脱敏记录 | `privacy_events`、`requests_list`、`request_detail` | 无 | 筛选条件见下文 | `gateway.audit.read` |
+| 预算管理 | `budgets_get`、`budgets_alerts` | `budgets_put` | `budgets_json` | `budget.read`、`budget.write` |
+
+**授权。** `gateway_auth=sign` 时，脚本用 `admin_id` 和控制台私钥按动作申请单项权限。若已持有具备相应权限的企业管理令牌，可设 `gateway_auth=token` 并填写 `management_token`。这两个选项只影响上述子目录的企业管理员请求。Agent 偏好始终使用开通服务私钥，需填 `member_id`、`instance_id`、`agent_id`，避免将管理员令牌发到员工接口。
+
+原有 `admin_scopes` 默认值不含新增管理权限。首次执行 `admin_assign` 前按需追加上表中的管理员权限。下面是一次测试全部功能的示例，供新建的隔离测试账号使用。已有管理员会沿用原授权，仅修改本地变量不会提升权限。
+
+```text
+usage.read cost.read member.manage instance.manage gateway.providers.read gateway.providers.write gateway.models.read gateway.models.write gateway.privacy.read gateway.privacy.write gateway.privacy.test gateway.audit.read budget.read budget.write
+```
+
+**先读后写。** 企业配置写入要求网关启用 `ASKPEPIO_GATEWAY_V2_ENABLED=1`。以模型为例，设置 `admin_action=models_get` 并发送对应请求。将响应中的 `payload` 复制到 `catalog_json`，编辑并核对完整目录，再设置 `admin_action=models_put` 并发送。最后重新读取核对。配置变量只填 JSON 对象，直接填写实际 ID，不嵌套 Postman 占位符。
+
+每次 PUT 都会**完整替换**目标配置。示例仅用于空白测试企业。脚本在 `gateway_revision` 中保留最近一次配置读取的地址、企业、资源和版本。Agent 偏好还会核对员工、设备、Agent。发送时自动带上 `operation_id` 和 `expected_version`。切换资源、写入失败、超时或收到 409 后，重新读取并合并变更。预算告警列表不能作为预算写入依据。
+
+#### 动态供应商与模型目录
+
+先发布 `/gateway/providers`，再发布 `/gateway/models`。代理端需要配置 `ASKPEPIO_PROVIDER_APPROVALS`，例如下列测试映射。把 `test-org` 换成本次企业 ID，在代理进程中单独设置 `DEMO_PROVIDER_KEY`。Postman 中的 `credential` 只填写环境变量名，禁止粘贴供应商密钥。
+
+```json
+[{"org_id":"test-org","version":"v1","protocol":"openai","endpoint":"https://provider.example.com/v1","credential":"DEMO_PROVIDER_KEY","models":{"demo":"demo-chat"}}]
+```
+
+`providers_json` 对应供应商目录。可使用 `openai`、`anthropic` 或 `gemini`，协议、HTTPS 地址和凭据引用须与该企业的一条审批配置完全匹配。
+
+```json
+{"items":[{"provider_id":"office","name":"测试供应商","protocol":"openai","endpoint":"https://provider.example.com/v1","credential":"DEMO_PROVIDER_KEY","enabled":true}]}
+```
+
+`catalog_json` 对应已注册的 Router 别名。把 `demo` 换成实际别名，把 `test-member` 换成本企业已开通的员工 ID。省略 `members` 表示不限制员工，不能填空数组。默认模型必须启用。`daily_limit` 是北京时间自然日共享调用次数，0 表示不限。GET 响应中的 `today` 分别列出已用和预占次数。
+
+```json
+{"default":"demo","models":[{"model":"demo","name":"演示模型","enabled":true,"members":["test-member"],"daily_limit":100,"provider_id":"office","code":"demo-chat"}]}
+```
+
+沿用静态路由时同时省略 `provider_id` 和 `code`。动态路由需要同时提供这两个字段，且别名到上游编码的映射须获审批。已有别名的绑定不能直接修改，变更时用新别名迁移。遇到 `unknown_model` 先核对 Router，遇到 `provider_not_approved` 或 `provider_model_not_approved` 先核对服务端审批。
+
+#### 企业策略、Agent 偏好与预览
+
+`privacy_json` 对应 `/gateway/privacy`。`scope` 可选 `user`、`attachments`、`all`。规则支持 `replace`、`mask`、`block`、`off`。以下策略强制检查附件，要求始终匹配企业关键词，并阻止含凭据的请求。
+
+```json
+{"scope":"attachments","rules":{"EMAIL":"replace","SECRET":"block","TERM":"replace"},"keywords":[{"rule_id":"project","term":"星辰计划","match":"standard","mandatory":true}]}
+```
+
+在 `/gateway/instances/{instance_id}/agents/{agent_id}/preferences` 发布偏好。将 `preferences_json` 设为 `{"body_opt_in":true,"attachment_opt_in":false}`。用 `preferences_get` 比较员工选择的 `preferences` 和实际生效的 `effective`。上面的策略下，员工关闭附件选项后，附件仍受保护。
+
+两种预览都调用 `POST /gateway/privacy/test`，使用已发布的策略和样例内的偏好。预览不调用模型、不计费、不写入脱敏记录。仅使用合成样例。
+
+- `privacy_test` 读取 `text_sample_json`。默认正文含「星 辰 计 划」，附件含示例邮箱。发布上述策略后，可检查 `hits` 中的 `TERM` 与 `EMAIL`。`standard` 支持间隔空格，`exact` 要求字面匹配。改用 `{"body":"password=synthetic"}` 可验证 `blocked=true`。
+- `privacy_file` 读取 `file_sample_json`，默认含 Base64 编码的 UTF-8 文本文件。替换时填写 `file.filename` 和 `file.file_data`，不要同时提交 `attachment`。文件解码后最多 8 MiB，PDF、Office 或图片需要网关安装相应解析或 OCR 依赖。
+
+#### 脱敏记录与请求详情
+
+`privacy_events` 和 `requests_list` 分别访问 `/gateway/privacy/events`、`/gateway/requests`。两个接口共用筛选逻辑，默认返回近 24 小时的请求。只看发生替换的记录可设 `audit_filters={"status":"replaced"}`。需要重放时设置带时区的 `from_utc`、`to_utc`，跨度不超过 31 天。
+
+`audit_filters` 默认为 `{}`。可按 `member_id`、`instance_id`、`model`、`run_id`、`status`、`q` 筛选。`order` 可选 `time`、`duration_ms`、`input_tokens`、`output_tokens`，`limit` 为 1–500。以下示例按耗时降序排列。
+
+```json
+{"status":"replaced","order":"duration_ms","ascending":false,"limit":20,"offset":0}
+```
+
+将 `rows` 中的 `request_id` 复制到 `audit_request_id`，再发 `request_detail` 查看 `/gateway/requests/{request_id}` 返回的审计摘要、员工、设备、Agent 和用量。空列表时先核对时间范围和企业是否已有真实网关请求。
+
+#### 预算规则和告警
+
+`budgets_get` 查询 `/budgets`。只把规则配置放入 `budgets_json`，移除 GET 返回的 `spent`、`reserved`、`available`、`alert`。金额单位是微元，1 元等于 1,000,000 微元，预算必须是 10,000 微元的正整数倍。成员和模型目标必须已存在，企业规则省略 `target`。同一范围、目标与周期组合只能出现一次。
+
+```json
+{"rules":[
+  {"scope":"organization","period":"monthly","amount_micros":100000000,"threshold":80,"mode":"warn"},
+  {"scope":"member","target":"test-member","period":"daily","amount_micros":10000000,"threshold":80,"mode":"block"},
+  {"scope":"model","target":"demo","period":"daily","amount_micros":20000000,"threshold":90,"mode":"warn"}
+]}
+```
+
+`warn` 用于预警，`block` 用于预算限制。`budgets_alerts` 查询 `/budgets/alerts`，只返回已花费金额占预算比例达到阈值的规则。预占金额会减少可用余额。这里管理的是网关人民币预算，与企业初始化时的 LiteLLM `max_budget` 分开。
 
 ## 日期与筛选
 

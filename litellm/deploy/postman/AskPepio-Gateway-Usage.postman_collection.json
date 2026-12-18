@@ -1635,7 +1635,7 @@
     },
     {
       "name": "06 · 企业初始化与管理",
-      "description": "仅用于隔离测试环境。先在本地设置 admin_action 为请求名方括号中的动作。每次只发送一个请求，发送前清空开关。密钥轮换与撤销前请先查询绑定。",
+      "description": "仅用于隔离环境。设置 admin_action 为请求名方括号中的动作。默认全部跳过。下方五个子目录涵盖模型、供应商、脱敏策略与记录、预算。先读取目标版本，再提交完整配置。",
       "event": [
         {
           "listen": "prerequest",
@@ -1687,7 +1687,7 @@
               "    const form = {client_id, scope, client_assertion_type:'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'};",
               "    if (provision) {",
               "        Object.assign(client, {org_id, member_id:identifier('member_id'), scope});",
-              "        if (scope.includes('key.')) client.instance_id = identifier('instance_id');",
+              "        if (scope.includes('key.') || scope === 'gateway.preferences') client.instance_id = identifier('instance_id');",
               "        form.grant_type = 'client_credentials';",
               "    } else {",
               "        const target = scope === 'org.create' ? {target_type:'platform', target_org_id:org_id} : {org_id};",
@@ -1733,6 +1733,94 @@
               "    pm.variables.set('new_key', key);",
               "    pm.variables.set('new_key_id', digest);",
               "}",
+              "const gatewayScopes = {",
+              "    models_get:'gateway.models.read', models_put:'gateway.models.write',",
+              "    providers_get:'gateway.providers.read', providers_put:'gateway.providers.write',",
+              "    privacy_get:'gateway.privacy.read', privacy_put:'gateway.privacy.write',",
+              "    privacy_test:'gateway.privacy.test', privacy_file:'gateway.privacy.test',",
+              "    preferences_get:'gateway.preferences', preferences_put:'gateway.preferences',",
+              "    privacy_events:'gateway.audit.read', requests_list:'gateway.audit.read', request_detail:'gateway.audit.read',",
+              "    budgets_get:'budget.read', budgets_alerts:'budget.read', budgets_put:'budget.write'",
+              "};",
+              "function objectValue(name) {",
+              "    const raw = required(name);",
+              "    let value;",
+              "    try { value = JSON.parse(raw); } catch { throw Error('Invalid JSON in ' + name); }",
+              "    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Expected a JSON object in ' + name);",
+              "    return value;",
+              "}",
+              "function configureRevision(org) {",
+              "    const [resource, method] = action.split('_');",
+              "    const target = [required('base_url'), org, resource];",
+              "    if (resource === 'preferences') target.push(identifier('member_id'), identifier('instance_id'), identifier('agent_id'));",
+              "    const owner = JSON.stringify(target);",
+              "    if (method === 'get') {",
+              "        env.set('gateway_revision', '');",
+              "        pm.variables.set('revision_owner', owner);",
+              "        return;",
+              "    }",
+              "    const saved = JSON.parse(env.get('gateway_revision') || 'null');",
+              "    if (!saved || saved.owner !== owner || !Number.isSafeInteger(saved.version) || saved.version < 0) {",
+              "        throw Error('Read ' + resource + '_get for this target before writing.');",
+              "    }",
+              "    const config = objectValue(resource === 'models' ? 'catalog_json' : resource + '_json');",
+              "    if (!Object.keys(config).length) throw Error('Provide a complete configuration before writing.');",
+              "    if (resource === 'preferences' && (typeof config.body_opt_in !== 'boolean' ||",
+              "        typeof config.attachment_opt_in !== 'boolean')) throw Error('Set both Agent preferences explicitly.');",
+              "    if (resource === 'privacy' && (!config.scope || !config.rules || !Array.isArray(config.keywords))) {",
+              "        throw Error('Include the full scope, rules and keywords in privacy_json.');",
+              "    }",
+              "    if (resource === 'providers') {",
+              "        const fields = ['provider_id','name','protocol','endpoint','credential','enabled'];",
+              "        if (Object.keys(config).length !== 1 || !Array.isArray(config.items) || config.items.some(item => !item ||",
+              "            Object.keys(item).some(k => !fields.includes(k)) || !/^[A-Z_][A-Z_0-9]{0,79}$/.test(item.credential) ||",
+              "            !/^https:\\/\\/[a-zA-Z0-9.-]+(:[0-9]+)?(\\/[a-zA-Z0-9._~-]+)*\\/?$/.test(item.endpoint))) {",
+              "            throw Error('Use approved HTTPS endpoints and server credential variable names only.');",
+              "        }",
+              "    }",
+              "    if (resource === 'budgets' && (!Array.isArray(config.rules) || config.rules.some(rule =>",
+              "        !Number.isSafeInteger(rule.amount_micros) || rule.amount_micros < 10000 || rule.amount_micros % 10000))) {",
+              "        throw Error('Use whole multiples of 10000 CNY micros for each budget.');",
+              "    }",
+              "    json('gateway_payload', config);",
+              "    pm.variables.set('expected_version', String(saved.version));",
+              "    env.set('gateway_revision', '');",
+              "}",
+              "function configureAudit() {",
+              "    if (action === 'request_detail') {",
+              "        const id = required('audit_request_id');",
+              "        if (!/^[\\w.:-]{1,160}$/.test(id) || id === '.' || id === '..') throw Error('Invalid audit_request_id.');",
+              "        pm.variables.set('audit_id', id);",
+              "        return;",
+              "    }",
+              "    const now = Date.now();",
+              "    const start = env.get('from_utc') || new Date(now - 86400000).toISOString();",
+              "    const end = env.get('to_utc') || new Date(now).toISOString();",
+              "    const interval = Date.parse(end) - Date.parse(start);",
+              "    if (![start,end].every(t => /(Z|[+-]\\d\\d:\\d\\d)$/.test(t)) || !(interval > 0 && interval <= 31 * 86400000)) {",
+              "        throw Error('Use a timezone-aware audit window of at most 31 days.');",
+              "    }",
+              "    const filters = objectValue('audit_filters');",
+              "    const allowed = ['member_id','instance_id','model','run_id','q','status','order','ascending','limit','offset'];",
+              "    for (const [name, value] of Object.entries(filters)) {",
+              "        if (!allowed.includes(name) || !['string','boolean','number'].includes(typeof value)) throw Error('Invalid audit filter.');",
+              "        if (value !== '') pm.request.url.query.add({key:name, value:encodeURIComponent(String(value))});",
+              "    }",
+              "    pm.variables.set('audit_start', new Date(start).toISOString());",
+              "    pm.variables.set('audit_end', new Date(end).toISOString());",
+              "}",
+              "function configureGateway(org, scope) {",
+              "    if (!['sign','token'].includes(required('gateway_auth'))) throw Error('Set gateway_auth to sign or token.');",
+              "    if (action.endsWith('_get') || action.endsWith('_put')) configureRevision(org);",
+              "    if (scope === 'gateway.audit.read') configureAudit();",
+              "    if (scope === 'gateway.privacy.test') {",
+              "        const sample = objectValue(action === 'privacy_file' ? 'file_sample_json' : 'text_sample_json');",
+              "        if (action === 'privacy_file' ? !sample.file || sample.attachment : sample.file) {",
+              "            throw Error('Use one attachment format per preview.');",
+              "        }",
+              "        json('preview_sample', sample);",
+              "    }",
+              "}",
               "async function prepare() {",
               "    const api = required('base_url') + '/management/v1/askpepio';",
               "    if (!action) throw Error('Missing admin_action.');",
@@ -1753,6 +1841,15 @@
               "        key_rotate:['provision','key.provision key.inspect'], key_inspect:['provision','key.inspect'],",
               "        key_pause:['provision','key.status'], key_resume:['provision','key.status'], key_revoke:['admin','instance.manage']",
               "    };",
+              "    const gatewayScope = gatewayScopes[action];",
+              "    if (gatewayScope) {",
+              "        configureGateway(org, gatewayScope);",
+              "        if (gatewayScope !== 'gateway.preferences' && env.get('gateway_auth') === 'token') {",
+              "            pm.variables.set('control_token', required('management_token'));",
+              "            return;",
+              "        }",
+              "        grants[action] = [gatewayScope === 'gateway.preferences' ? 'provision' : 'admin', gatewayScope];",
+              "    }",
               "    if (!grants[action]) throw Error('Select a supported admin_action.');",
               "    const [role, scope] = grants[action];",
               "    if (!scope) throw Error('Set scope for the report token.');",
@@ -3196,6 +3293,1178 @@
                   "pm.variables.unset('control_token');"
                 ]
               }
+            }
+          ]
+        },
+        {
+          "name": "模型管理",
+          "description": "管理员需 gateway.models.read / write。查看默认模型、授权员工、供应商名称与今日调用。使用已注册的 Router 模型别名。",
+          "item": [
+            {
+              "name": "[models_get] 读取模型目录与版本",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/models",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "models"
+                  ]
+                },
+                "description": "读取版本，供同一目标的下一次写入使用。切换配置类型或企业后需重新读取。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('models_get response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        pm.expect(r.providers).to.be.an('object');",
+                      "        pm.expect(r.today).to.be.an('object');",
+                      "        if (r.version) pm.expect(r.payload.models.some(m => m.model === r.payload.default && m.enabled)).to.be.true;",
+                      "        pm.environment.set('gateway_revision', JSON.stringify({owner:pm.variables.get('revision_owner'), version:r.version}));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[models_put] 发布模型目录",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/models",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "models"
+                  ]
+                },
+                "description": "完整替换。先执行 models_get，再在 catalog_json 中填写完整对象，保留要继续使用的条目。下例只用于空白测试企业。\n\n```json\n{\n  \"default\": \"demo\",\n  \"models\": [\n    {\n      \"model\": \"demo\",\n      \"name\": \"演示模型\",\n      \"enabled\": true,\n      \"daily_limit\": 100,\n      \"provider_id\": \"office\",\n      \"code\": \"demo-chat\"\n    }\n  ]\n}\n```",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"operation_id\": \"{{operation}}\",\n  \"expected_version\": {{expected_version}},\n  \"catalog\": {{gateway_payload}}\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('models_put response matches the operation', () => {",
+                      "        pm.expect(r.version).to.eql(Number(pm.variables.get('expected_version')) + 1);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        const submitted = JSON.parse(pm.variables.get('gateway_payload'));",
+                      "        for (const key of Object.keys(submitted)) pm.expect(r.payload).to.have.property(key);",
+                      "        pm.expect(r.payload.default).to.eql(submitted.default);",
+                      "        pm.expect(r.payload.models.map(m => m.model)).to.have.members(submitted.models.map(m => m.model));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "动态供应商",
+          "description": "管理员需 gateway.providers.read / write。供应商地址和服务端凭据引用必须匹配 ASKPEPIO_PROVIDER_APPROVALS。请勿输入供应商密钥。",
+          "item": [
+            {
+              "name": "[providers_get] 读取供应商目录与版本",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/providers",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "providers"
+                  ]
+                },
+                "description": "读取版本，供同一目标的下一次写入使用。切换配置类型或企业后需重新读取。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('providers_get response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        for (const item of r.payload.items || []) pm.expect(/^[A-Z_][A-Z_0-9]{0,79}$/.test(item.credential)).to.be.true;",
+                      "        pm.environment.set('gateway_revision', JSON.stringify({owner:pm.variables.get('revision_owner'), version:r.version}));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[providers_put] 发布供应商目录",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/providers",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "providers"
+                  ]
+                },
+                "description": "完整替换。先执行 providers_get，再在 providers_json 中填写完整对象，保留要继续使用的条目。下例只用于空白测试企业。\n\n```json\n{\n  \"items\": [\n    {\n      \"provider_id\": \"office\",\n      \"name\": \"测试供应商\",\n      \"protocol\": \"openai\",\n      \"endpoint\": \"https://provider.example.com/v1\",\n      \"credential\": \"DEMO_PROVIDER_KEY\",\n      \"enabled\": true\n    }\n  ]\n}\n```",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"operation_id\": \"{{operation}}\",\n  \"expected_version\": {{expected_version}},\n  \"providers\": {{gateway_payload}}\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('providers_put response matches the operation', () => {",
+                      "        pm.expect(r.version).to.eql(Number(pm.variables.get('expected_version')) + 1);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        const submitted = JSON.parse(pm.variables.get('gateway_payload'));",
+                      "        for (const key of Object.keys(submitted)) pm.expect(r.payload).to.have.property(key);",
+                      "        pm.expect(r.payload.items.map(p => p.provider_id)).to.have.members(submitted.items.map(p => p.provider_id));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "脱敏策略",
+          "description": "企业策略与预览需要管理员授权。Agent 偏好使用开通服务签名，并绑定员工、设备和 Agent。",
+          "item": [
+            {
+              "name": "[privacy_get] 读取企业脱敏策略与版本",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/privacy",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "privacy"
+                  ]
+                },
+                "description": "读取版本，供同一目标的下一次写入使用。切换配置类型或企业后需重新读取。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('privacy_get response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        if (r.version) pm.expect(r.payload.scope).to.be.oneOf(['user','attachments','all']);",
+                      "        pm.environment.set('gateway_revision', JSON.stringify({owner:pm.variables.get('revision_owner'), version:r.version}));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[privacy_put] 发布企业脱敏策略",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/privacy",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "privacy"
+                  ]
+                },
+                "description": "完整替换。先执行 privacy_get，再在 privacy_json 中填写完整对象，保留要继续使用的条目。下例只用于空白测试企业。\n\n```json\n{\n  \"scope\": \"attachments\",\n  \"rules\": {\n    \"EMAIL\": \"replace\",\n    \"SECRET\": \"block\",\n    \"TERM\": \"replace\"\n  },\n  \"keywords\": [\n    {\n      \"rule_id\": \"project\",\n      \"term\": \"星辰计划\",\n      \"match\": \"standard\",\n      \"mandatory\": true\n    }\n  ]\n}\n```",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"operation_id\": \"{{operation}}\",\n  \"expected_version\": {{expected_version}},\n  \"privacy\": {{gateway_payload}}\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('privacy_put response matches the operation', () => {",
+                      "        pm.expect(r.version).to.eql(Number(pm.variables.get('expected_version')) + 1);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        const submitted = JSON.parse(pm.variables.get('gateway_payload'));",
+                      "        for (const key of Object.keys(submitted)) pm.expect(r.payload).to.have.property(key);",
+                      "        if (submitted.scope) pm.expect(r.payload.scope).to.eql(submitted.scope);",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[privacy_test] 预览正文与附件文本",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/privacy/test",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "privacy",
+                    "test"
+                  ]
+                },
+                "description": "用 text_sample_json 中的合成样例测试当前已发布策略。预览不产生审计记录或计费。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{preview_sample}}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('privacy_test response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.hits).to.be.an('array');",
+                      "        for (const hit of r.hits) {",
+                      "            pm.expect(hit.source).to.be.oneOf(['body','attachment']);",
+                      "            pm.expect(hit.count).to.be.at.least(1);",
+                      "            pm.expect(hit).not.to.have.property('raw');",
+                      "        }",
+                      "        pm.expect(r.blocked).to.be.a('boolean');",
+                      "        pm.expect(r.texts).to.have.length(r.blocked ? 0 : 2);",
+                      "        pm.expect(r).not.to.have.property('restore');",
+                      "        if (r.blocked) pm.expect(r.hits.some(h => h.action === 'block')).to.be.true;",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[privacy_file] 预览 Base64 文件脱敏",
+              "request": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/privacy/test",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "privacy",
+                    "test"
+                  ]
+                },
+                "description": "用 file_sample_json 中的合成样例测试当前已发布策略。预览不产生审计记录或计费。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{{preview_sample}}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('privacy_file response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.hits).to.be.an('array');",
+                      "        for (const hit of r.hits) {",
+                      "            pm.expect(hit.source).to.be.oneOf(['body','attachment']);",
+                      "            pm.expect(hit.count).to.be.at.least(1);",
+                      "            pm.expect(hit).not.to.have.property('raw');",
+                      "        }",
+                      "        pm.expect(r.blocked).to.be.a('boolean');",
+                      "        pm.expect(r.texts).to.have.length(r.blocked ? 0 : 2);",
+                      "        pm.expect(r).not.to.have.property('restore');",
+                      "        if (r.blocked) pm.expect(r.hits.some(h => h.action === 'block')).to.be.true;",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[preferences_get] 读取Agent 脱敏偏好与版本",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/instances/{{instance_id}}/agents/{{agent_id}}/preferences",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "instances",
+                    "{{instance_id}}",
+                    "agents",
+                    "{{agent_id}}",
+                    "preferences"
+                  ]
+                },
+                "description": "读取版本，供同一目标的下一次写入使用。切换配置类型或企业后需重新读取。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('preferences_get response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.preferences.body_opt_in).to.be.a('boolean');",
+                      "        pm.expect(r.preferences.attachment_opt_in).to.be.a('boolean');",
+                      "        pm.expect(r.effective.body).to.be.a('boolean');",
+                      "        pm.expect(r.effective.attachment).to.be.a('boolean');",
+                      "        if (r.scope === 'all') pm.expect(r.effective.body).to.be.true;",
+                      "        if (r.scope !== 'user') pm.expect(r.effective.attachment).to.be.true;",
+                      "        pm.environment.set('gateway_revision', JSON.stringify({owner:pm.variables.get('revision_owner'), version:r.version}));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[preferences_put] 发布Agent 脱敏偏好",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/instances/{{instance_id}}/agents/{{agent_id}}/preferences",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "instances",
+                    "{{instance_id}}",
+                    "agents",
+                    "{{agent_id}}",
+                    "preferences"
+                  ]
+                },
+                "description": "完整替换。先执行 preferences_get，再在 preferences_json 中填写完整对象，保留要继续使用的条目。下例只用于空白测试企业。\n\n```json\n{\n  \"body_opt_in\": true,\n  \"attachment_opt_in\": false\n}\n```",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"operation_id\": \"{{operation}}\",\n  \"expected_version\": {{expected_version}},\n  \"preferences\": {{gateway_payload}}\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('preferences_put response matches the operation', () => {",
+                      "        pm.expect(r.version).to.eql(Number(pm.variables.get('expected_version')) + 1);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        const submitted = JSON.parse(pm.variables.get('gateway_payload'));",
+                      "        for (const key of Object.keys(submitted)) pm.expect(r.payload).to.have.property(key);",
+                      "        pm.expect(r.payload).to.include(submitted);",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "脱敏记录",
+          "description": "需要 gateway.audit.read。列表默认最近 24 小时。用 audit_filters 指定筛选条件。将返回行的 request_id 填到 audit_request_id 查看详情。",
+          "item": [
+            {
+              "name": "[privacy_events] 查询脱敏事件",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/privacy/events?from={{audit_start}}&to={{audit_end}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "privacy",
+                    "events"
+                  ],
+                  "query": [
+                    {
+                      "key": "from",
+                      "value": "{{audit_start}}"
+                    },
+                    {
+                      "key": "to",
+                      "value": "{{audit_end}}"
+                    }
+                  ]
+                },
+                "description": "两个列表共用查询逻辑。from_utc 与 to_utc 需要时区，跨度最多 31 天。按需设置 audit_filters，例如 {\"status\":\"blocked\",\"limit\":20,\"offset\":0}。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('privacy_events response matches the operation', () => {",
+                      "        pm.expect(r.rows).to.be.an('array');",
+                      "        pm.expect(r.total).to.be.at.least(r.rows.length);",
+                      "        for (const row of r.rows) {",
+                      "            pm.expect(row.request_id).to.be.a('string').and.not.empty;",
+                      "            pm.expect(row.audit).to.be.an('object');",
+                      "            pm.expect(row.audit).not.to.have.property('restore');",
+                      "        }",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[requests_list] 查询 Gateway 请求记录",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/requests?from={{audit_start}}&to={{audit_end}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "requests"
+                  ],
+                  "query": [
+                    {
+                      "key": "from",
+                      "value": "{{audit_start}}"
+                    },
+                    {
+                      "key": "to",
+                      "value": "{{audit_end}}"
+                    }
+                  ]
+                },
+                "description": "两个列表共用查询逻辑。from_utc 与 to_utc 需要时区，跨度最多 31 天。按需设置 audit_filters，例如 {\"status\":\"blocked\",\"limit\":20,\"offset\":0}。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('requests_list response matches the operation', () => {",
+                      "        pm.expect(r.rows).to.be.an('array');",
+                      "        pm.expect(r.total).to.be.at.least(r.rows.length);",
+                      "        for (const row of r.rows) {",
+                      "            pm.expect(row.request_id).to.be.a('string').and.not.empty;",
+                      "            pm.expect(row.audit).to.be.an('object');",
+                      "            pm.expect(row.audit).not.to.have.property('restore');",
+                      "        }",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[request_detail] 按请求 ID 查看脱敏详情",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/gateway/requests/{{audit_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "gateway",
+                    "requests",
+                    "{{audit_id}}"
+                  ]
+                },
+                "description": "填写 audit_request_id。返回审计摘要、Token 和关联设备信息。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('request_detail response matches the operation', () => {",
+                      "        pm.expect(r.request_id).to.eql(pm.environment.get('audit_request_id'));",
+                      "        pm.expect(r.audit).to.be.an('object');",
+                      "        pm.expect(r.audit).not.to.have.property('restore');",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "预算管理",
+          "description": "需要 budget.read / write。金额单位为微元。GET 返回余额和预占金额，PUT 仅提交配置字段。",
+          "item": [
+            {
+              "name": "[budgets_get] 读取预算规则与版本",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/budgets",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "budgets"
+                  ]
+                },
+                "description": "读取版本，供同一目标的下一次写入使用。切换配置类型或企业后需重新读取。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('budgets_get response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.rules).to.be.an('array');",
+                      "        for (const b of r.rules) {",
+                      "            pm.expect(b.amount_micros % 10000).to.eql(0);",
+                      "            pm.expect(b.alert).to.be.a('boolean');",
+                      "            pm.expect(b.spent).to.be.a('number');",
+                      "            pm.expect(b.reserved).to.be.a('number');",
+                      "            pm.expect(b.available).to.eql(Math.max(0, b.amount_micros - b.spent - b.reserved));",
+                      "            pm.expect(b.alert).to.eql(b.spent * 100 >= b.amount_micros * b.threshold);",
+                      "        }",
+                      "        pm.environment.set('gateway_revision', JSON.stringify({owner:pm.variables.get('revision_owner'), version:r.version}));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[budgets_put] 发布预算规则",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/budgets",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "budgets"
+                  ]
+                },
+                "description": "完整替换。先执行 budgets_get，再在 budgets_json 中填写完整对象，保留要继续使用的条目。下例只用于空白测试企业。\n\n```json\n{\n  \"rules\": [\n    {\n      \"scope\": \"organization\",\n      \"period\": \"monthly\",\n      \"amount_micros\": 100000000,\n      \"threshold\": 80,\n      \"mode\": \"warn\"\n    }\n  ]\n}\n```",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"operation_id\": \"{{operation}}\",\n  \"expected_version\": {{expected_version}},\n  \"budgets\": {{gateway_payload}}\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('budgets_put response matches the operation', () => {",
+                      "        pm.expect(r.version).to.eql(Number(pm.variables.get('expected_version')) + 1);",
+                      "        pm.expect(r.payload).to.be.an('object');",
+                      "        const submitted = JSON.parse(pm.variables.get('gateway_payload'));",
+                      "        for (const key of Object.keys(submitted)) pm.expect(r.payload).to.have.property(key);",
+                      "        pm.expect(r.payload.rules.map(b => b.amount_micros)).to.have.members(submitted.rules.map(b => b.amount_micros));",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "name": "[budgets_alerts] 查询预算告警",
+              "request": {
+                "method": "GET",
+                "header": [
+                  {
+                    "key": "Accept",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/budgets/alerts",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "management",
+                    "v1",
+                    "askpepio",
+                    "organizations",
+                    "{{org_id}}",
+                    "budgets",
+                    "alerts"
+                  ]
+                },
+                "description": "仅返回已触发告警的规则。发布前仍须读取完整预算。",
+                "auth": {
+                  "type": "bearer",
+                  "bearer": [
+                    {
+                      "key": "token",
+                      "value": "{{control_token}}",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "protocolProfileBehavior": {
+                "followRedirects": false
+              },
+              "event": [
+                {
+                  "listen": "test",
+                  "script": {
+                    "type": "text/javascript",
+                    "exec": [
+                      "if (pm.response.code === 200) {",
+                      "    const r = pm.response.json();",
+                      "    pm.test('budgets_alerts response matches the operation', () => {",
+                      "        pm.expect(r.version).to.be.a('number').and.at.least(0);",
+                      "        pm.expect(r.rules).to.be.an('array');",
+                      "        for (const b of r.rules) {",
+                      "            pm.expect(b.amount_micros % 10000).to.eql(0);",
+                      "            pm.expect(b.alert).to.be.a('boolean');",
+                      "            pm.expect(b.spent).to.be.a('number');",
+                      "            pm.expect(b.reserved).to.be.a('number');",
+                      "            pm.expect(b.available).to.eql(Math.max(0, b.amount_micros - b.spent - b.reserved));",
+                      "            pm.expect(b.alert).to.eql(b.spent * 100 >= b.amount_micros * b.threshold);",
+                      "        }",
+                      "        pm.expect(r.rules.every(b => b.alert)).to.be.true;",
+                      "    });",
+                      "}",
+                      "pm.variables.unset('control_token');"
+                    ]
+                  }
+                }
+              ]
             }
           ]
         }
