@@ -14,6 +14,7 @@ from pydantic import Field, TypeAdapter
 
 from litellm.proxy.route_metadata import RouteCategory, route_category
 
+from . import gateway_calendar as calendar
 from . import gateway_reports as reports
 from .auth_service import AskPepioAuthService
 from .endpoints import get_askpepio_auth_service
@@ -367,6 +368,47 @@ def filters(
 
 
 _Filter: TypeAlias = Annotated[Filters, Depends(filters)]
+
+
+_Calendar: TypeAlias = Annotated[calendar.Selection, Depends(calendar.selection)]
+
+
+@router.get("/usage/settings", openapi_extra=_META)
+async def reporting_settings(admin: _Admin) -> Settings:
+    """Read the organization's default reporting date and revision."""
+    await admin.require("usage.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "reporting")
+
+
+@router.put("/usage/settings", openapi_extra=_META)
+async def set_reporting_settings(admin: _Admin, body: calendar.Edit) -> Settings:
+    """Set the default reporting date or clear it with null."""
+    if body.default_start_date and body.default_start_date > datetime.now(reports.BJ).date():
+        raise HTTPException(422, "future_start_date")
+    return await admin.write(
+        "usage.settings.write", "reporting", body, calendar.Preferences(default_start_date=body.default_start_date)
+    )
+
+
+@router.get("/usage/summary", openapi_extra=_META)
+async def usage_summary(admin: _Admin, query: _Calendar) -> _Result:
+    """Return Beijing calendar usage and, with a cost grant, settled enterprise charges."""
+    caller: Final = await admin.require("usage.read")
+    money: Final = "cost.read" in caller.scopes
+    if money:
+        await admin.require("cost.read")
+    return await calendar.report(
+        admin.store.gateway_reader(), admin.org, query, usage=True, money=money, now=datetime.now(reports.BJ)
+    )
+
+
+@router.get("/costs/daily", openapi_extra=_META)
+async def daily_costs(admin: _Admin, query: _Calendar) -> _Result:
+    """Return daily charges and a period total with the same dates as the usage report."""
+    await admin.require("cost.read")
+    return await calendar.report(
+        admin.store.gateway_reader(), admin.org, query, usage=False, money=True, now=datetime.now(reports.BJ)
+    )
 
 
 @router.get("/costs/summary", openapi_extra=_META)

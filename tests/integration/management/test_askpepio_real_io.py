@@ -7,6 +7,7 @@ import os
 import secrets
 from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -44,6 +45,7 @@ from litellm.proxy.management_endpoints.askpepio.store import (
 from tests.integration._support.prisma_clients import connected_prisma
 
 if TYPE_CHECKING:
+    from httpx import AsyncClient
     from prisma import Prisma
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -418,9 +420,7 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     assert (balance.spent, balance.reserved, balance.available) == (2600, 0, 7400)
 
 
-async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
-    db: Prisma, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def _console_client(db: Prisma, scopes: tuple[str, ...]) -> AsyncClient:
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
 
@@ -429,7 +429,6 @@ async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
 
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
     config: Final = load_askpepio_config({})
-    scopes: Final = ("usage.read", "gateway.privacy.write", "gateway.privacy.test")
     await store.create_organization_with_budget(
         OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
     )
@@ -458,6 +457,15 @@ async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
     app.include_router(router)
     app.dependency_overrides[runtime_store] = lambda: store
     app.dependency_overrides[get_askpepio_auth_service] = lambda: auth
+    return AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers={"Authorization": f"Bearer {bearer}"}
+    )
+
+
+async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scopes: Final = ("usage.read", "gateway.privacy.write", "gateway.privacy.test")
     base: Final = "/management/v1/askpepio/organizations/org"
     url: Final = base + "/gateway/privacy"
     payload: Final = {
@@ -465,9 +473,7 @@ async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
         "expected_version": 0,
         "privacy": {"scope": "attachments", "keywords": [{"rule_id": "k", "term": "星辰计划", "mandatory": True}]},
     }
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test", headers={"Authorization": f"Bearer {bearer}"}
-    ) as http:
+    async with await _console_client(db, scopes) as http:
         monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
         assert (await http.put(url, json=payload)).status_code == 503
         monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
@@ -780,3 +786,167 @@ async def test_repairs_lock_price_history_release_only_stale_reservations_and_su
     assert await asyncio.gather(apply("held", late), apply("held", late)) == [2, 2]
     repaired: Final = await entries(conn, "org", runs=("task",))
     assert {r.request_id: r.amount for r in repaired} == {"held": 2600, "unpriced": 1000}
+
+
+async def _enable_daily_reports(db: Prisma) -> None:
+    from litellm_proxy_extras.destructive_migrations import split_statements
+
+    migrations: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
+    sql: Final = (migrations / "20261218030000_enterprise_daily_summary/migration.sql").read_text()
+    async with db.tx() as tx:
+        for statement in split_statements(sql):
+            await tx.execute_raw(statement)
+
+
+async def test_calendar_summary_keeps_old_totals_and_applies_late_corrections_to_original_day(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable_daily_reports(db)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    base: Final = "/management/v1/askpepio/organizations/org"
+    usage: Final = base + "/usage/summary"
+    settings: Final = base + "/usage/settings"
+    scopes: Final = ("usage.read", "cost.read", "usage.settings.write")
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "pc",
+            "key_id": "retired",
+            "binding_version": 1,
+            "is_current": False,
+        }
+    )
+    await db.execute_raw(
+        """INSERT INTO "LiteLLM_SpendLogs"
+        (organization_id, request_id, api_key, "user", model,call_type,total_tokens,prompt_tokens,"startTime","endTime")
+        VALUES ('org','old','retired','wrong','demo','chat',10,10,'2024-02-28 15:59:59',now()),
+               ('org','first','retired','wrong','demo','chat',20,20,'2024-02-28 16:00:00',now()),
+               ('other','foreign','retired','alice','demo','chat',99,99,'2024-02-28 16:00:00',now())"""
+    )
+    await db.execute_raw(
+        """INSERT INTO "AskPepio_GatewayCall"
+        (org_id,call_id,member_id,instance_id,request_id,model,status,created_at,reserved,amount,snapshot,audit)
+        VALUES ('org','aa','alice','pc','r1','demo','settled','2024-02-28 15:59:59',0,40,'{}','{}'),
+               ('org','bb','alice','pc','r2','demo','pending','2024-02-28 16:00:00',120,NULL,'{}','{}')"""
+    )
+    day: Final = "?from=2024-02-29&to=2024-02-29&member_id=alice&instance_id=pc&model=demo"
+    async with await _console_client(db, scopes) as http:
+        assert (await http.get(usage.replace("/org/", "/other/"))).status_code == 403
+        first, second = await asyncio.gather(http.get(usage + day), http.get(usage + day))
+        assert first.status_code == second.status_code == 200, first.text
+        assert first.json() == second.json()
+        assert first.json()["days"] == [
+            {
+                "date": "2024-02-29",
+                "calls": 1,
+                "input_tokens": 20,
+                "output_tokens": 0,
+                "total_tokens": 20,
+                "cost": {
+                    "currency": "CNY",
+                    "settled_micros": 0,
+                    "pending_estimate_micros": 120,
+                    "pending_count": 1,
+                    "charged_request_count": 0,
+                    "status": "pending",
+                },
+            }
+        ]
+        edit: Final = {"expected_version": 0, "operation_id": "start", "default_start_date": "2024-02-29"}
+        saved: Final = await http.put(settings, json=edit)
+        assert saved.status_code == 200, saved.text
+        assert saved.json() == (await http.get(settings)).json() == (await http.put(settings, json=edit)).json()
+        assert (await http.put(settings, json={**edit, "operation_id": "stale"})).status_code == 409
+        assert (await http.get(usage)).json()["totals"]["total_tokens"] == 20
+        assert (await http.get(usage + "?range=all")).json()["totals"]["total_tokens"] == 30
+        await db.execute_raw("""DELETE FROM "LiteLLM_SpendLogs" WHERE request_id='old'""")
+        await db.execute_raw(
+            """INSERT INTO "LiteLLM_SpendLogs"
+            (organization_id,request_id,api_key,model,call_type,total_tokens,"startTime","endTime")
+            VALUES ('org','retry','retired','demo','chat',5,'2024-02-29 15:59:59',now())"""
+        )
+        await db.execute_raw("""UPDATE "LiteLLM_SpendLogs" SET total_tokens=7 WHERE request_id='retry'""")
+        await db.execute_raw(
+            """UPDATE "AskPepio_GatewayCall" SET status='settled',reserved=0,amount=80 WHERE call_id='bb'"""
+        )
+        await db.execute_raw("""UPDATE "AskPepio_GatewayCall" SET amount=70 WHERE call_id='bb'""")
+        result: Final = (await http.get(usage + day)).json()["totals"]
+        assert result == {
+            "calls": 2,
+            "total_tokens": 27,
+            "input_tokens": None,
+            "output_tokens": None,
+            "cost": {
+                "currency": "CNY",
+                "settled_micros": 70,
+                "pending_estimate_micros": 0,
+                "pending_count": 0,
+                "charged_request_count": 1,
+                "status": "settled",
+            },
+        }
+        assert (await http.get(base + "/costs/daily" + day)).json()["totals"] == {"cost": result["cost"]}
+        full: Final = (await http.get(usage + "?range=all")).json()
+        assert full["from"] == full["earliest_available_date"] == "2024-02-28"
+        assert full["totals"]["total_tokens"] == 37
+        assert full["totals"]["cost"]["settled_micros"] == 110
+        assert (await http.get(usage + day.replace("pc", "absent"))).json()["totals"]["calls"] == 0
+        assert (await http.get(usage + "?from=2024-03-01&to=2024-02-29")).status_code == 422
+        assert (await http.get(usage + "?from=2024-01-01T00:00:00Z")).status_code == 422
+        reset: Final = await http.put(
+            settings, json={"expected_version": 1, "operation_id": "reset", "default_start_date": None}
+        )
+        assert reset.json() == {"version": 2, "payload": {"default_start_date": None}}
+        assert len((await http.get(usage)).json()["days"]) == 30
+
+
+async def test_read_only_calendar_hides_charges_and_cannot_reset_defaults(db: Prisma) -> None:
+    await _enable_daily_reports(db)
+    base: Final = "/management/v1/askpepio/organizations/org"
+    async with await _console_client(db, ("usage.read",)) as http:
+        report: Final = await http.get(base + "/usage/summary?range=90d")
+        assert report.status_code == 200, report.text
+        assert len(report.json()["days"]) == 90
+        assert "cost" not in report.text
+        assert (await http.get(base + "/costs/daily?range=all")).status_code == 403
+        assert (
+            await http.put(
+                base + "/usage/settings",
+                json={"expected_version": 0, "operation_id": "reset", "default_start_date": None},
+            )
+        ).status_code == 403
+        empty: Final = (await http.get(base + "/usage/summary?range=all")).json()
+        assert empty["from"] is None and empty["days"] == [] and empty["totals"]["total_tokens"] == 0
+
+
+async def test_long_report_exceeds_detail_limit_and_separates_cost_only_history(db: Prisma) -> None:
+    await _enable_daily_reports(db)
+    await db.execute_raw(
+        """INSERT INTO "LiteLLM_SpendLogs"
+        (organization_id,request_id,model,call_type,total_tokens,"startTime","endTime")
+        SELECT 'org','call-'||i,'demo','chat',3,'2024-01-01'::timestamp + i%400 * interval '1 day',now()
+        FROM generate_series(1,50001) i"""
+    )
+    await db.execute_raw(
+        """INSERT INTO "AskPepio_GatewayCall"
+        (org_id,member_id,instance_id,request_id,model,status,created_at,reserved,amount,snapshot,audit,call_id)
+        SELECT 'org','alice','pc',request_id,'demo','settled',"startTime",0,25,'{}','{}',request_id
+        FROM "LiteLLM_SpendLogs" WHERE organization_id='org'"""
+    )
+    base: Final = "/management/v1/askpepio/organizations/org"
+    async with await _console_client(db, ("usage.read", "cost.read")) as http:
+        response: Final = await http.get(base + "/usage/summary?from=2024-01-01&to=2025-02-03")
+        assert response.status_code == 200, response.text[:200]
+        data: Final = response.json()
+        assert len(data["days"]) == 400 and data["coverage"] == "available_history"
+        assert data["has_unattributed"] is True and data["totals"]["calls"] == 50001
+        assert sum(d["total_tokens"] for d in data["days"]) == data["totals"]["total_tokens"] == 150003
+        assert (
+            sum(d["cost"]["settled_micros"] for d in data["days"])
+            == data["totals"]["cost"]["settled_micros"]
+            == 1250025
+        )
+        costs: Final = await http.get(base + "/costs/daily?range=all")
+        assert costs.json()["totals"] == {"cost": data["totals"]["cost"]}
+        assert "total_tokens" not in costs.text and "has_unattributed" not in costs.text

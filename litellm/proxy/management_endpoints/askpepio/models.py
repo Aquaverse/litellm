@@ -29,6 +29,7 @@ GATEWAY_SCOPES: Final = frozenset(
         "gateway.models.write",
         "gateway.providers.read",
         "gateway.providers.write",
+        "usage.settings.write",
         "cost.reconcile",
         "cost.read",
         "cost.export",

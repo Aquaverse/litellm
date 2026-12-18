@@ -2780,3 +2780,27 @@ model AskPepio_GatewayCall {
   @@index([org_id, run_id])
   @@index([org_id, status])
 }
+
+model AskPepio_ReportCoverage {
+  org_id      String   @id
+  started_at  DateTime @default(now()) @client.Timestamptz(3)
+}
+
+model AskPepio_DailySummary {
+  org_id          String
+  day             DateTime @client.Date
+  member_id       String
+  instance_id     String
+  model           String
+  calls           BigInt
+  input_tokens    BigInt
+  output_tokens   BigInt
+  total_tokens    BigInt
+  unknown_split   BigInt
+  charged         BigInt
+  pending         BigInt
+  settled_micros  BigInt
+  reserved_micros BigInt
+
+  @@id([org_id, day, member_id, instance_id, model], map: "AskPepio_DailySummary_pkey")
+}
