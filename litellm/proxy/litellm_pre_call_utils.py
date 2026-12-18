@@ -81,6 +81,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     normalize_drop_params,
     require_attributes,
+    without,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
@@ -3548,6 +3549,9 @@ def refresh_proxy_server_request_body_snapshot(
     body: Final = {
         k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
     }
+    catalog_metadata: Final = as_str_mapping(body.get("metadata"))
+    if catalog_metadata is not None and "_catalog_routing_spec" in catalog_metadata:
+        body["metadata"] = without(catalog_metadata, "_catalog_routing_spec")
     proxy_server_request["body"] = body
     if guardrails_applied and isinstance(logging_obj, Logging):
         metadata: Final = data.get(get_metadata_variable_name_from_kwargs(data))
