@@ -1,7 +1,7 @@
 {
   "info": {
-    "name": "AskPepio Gateway · 企业 Token 与费用",
-    "description": "先导入配套环境并填入 org_id 与 management_token。可选用 00 交换新令牌。01 至 03 按北京自然日统计，04 用于明细核对。05 的 PUT 默认跳过。请勿共享填有真实凭据的环境。",
+    "name": "AskPepio Gateway · 企业管理、Token 与费用",
+    "description": "已有管理令牌可直接运行 01–05。00 用外部断言换令牌。06 用独立测试密钥自动签名，每次仅执行 admin_action 指定的一个操作。请勿共享含密钥的环境。",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -21,20 +21,38 @@
         "type": "text/javascript",
         "exec": [
           "const base = pm.variables.get('base_url') || '';",
-          "if (!/^https:\\/\\//i.test(base) && !/^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?(\\/|$)/i.test(base)) {",
-          "    throw new Error('Use HTTPS or a local loopback proxy.');",
-          "}",
-          "if (base.endsWith('/')) throw new Error('Remove the trailing slash from base_url.');",
-          "if (!pm.variables.get('org_id')) throw new Error('Set org_id in the active environment.');",
-          "if (!pm.request.url.getPath().endsWith('/token') && !pm.variables.get('management_token')) {",
-          "    throw new Error('Provide a management_token or exchange fresh signed assertions first.');",
-          "}",
-          "const now = Date.now();",
-          "const dateBJ = ms => new Date(ms + 8 * 3600000).toISOString().slice(0,10);",
-          "pm.variables.set('report_from', pm.environment.get('start_date') || dateBJ(now - 6 * 86400000));",
-          "pm.variables.set('report_to', pm.environment.get('end_date') || dateBJ(now));",
-          "pm.variables.set('window_from', pm.environment.get('from_utc') || new Date(now - 86400000).toISOString());",
-          "pm.variables.set('window_to', pm.environment.get('to_utc') || new Date(now).toISOString());"
+          "const operation = /^\\[([a-z_]+)\\]/.exec(pm.info.requestName);",
+          "if (operation) {",
+          "    if (pm.environment.get('admin_action') !== operation[1]) pm.execution.skipRequest();",
+          "    pm.environment.set('admin_action', '');",
+          "    if (typeof crypto === 'undefined' || !crypto.subtle || typeof TextEncoder === 'undefined') {",
+          "        pm.test('Web Crypto is required for enterprise administration', () => { throw Error('Use a Postman runtime with Web Crypto.'); });",
+          "        pm.execution.skipRequest();",
+          "    }",
+          "    const endpoint = new URL(base);",
+          "    const local = endpoint.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname);",
+          "    if ((!local && endpoint.protocol !== 'https:') || base.endsWith('/') ||",
+          "        base !== pm.environment.get('base_url') || /[?#@\\\\{}\\s]/.test(base)) {",
+          "        pm.test('Trusted control URL', () => { throw Error('Use a local environment base_url without overrides.'); });",
+          "        pm.execution.skipRequest();",
+          "    }",
+          "    pm.variables.set('control_action', operation[1]);",
+          "} else {",
+          "    if (!/^https:\\/\\//i.test(base) && !/^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?(\\/|$)/i.test(base)) {",
+          "        throw new Error('Use HTTPS or a local loopback proxy.');",
+          "    }",
+          "    if (base.endsWith('/')) throw new Error('Remove the trailing slash from base_url.');",
+          "    if (!pm.variables.get('org_id')) throw new Error('Set org_id in the active environment.');",
+          "    if (!pm.request.url.getPath().endsWith('/token') && !pm.variables.get('management_token')) {",
+          "        throw new Error('Provide a management_token or exchange fresh signed assertions first.');",
+          "    }",
+          "    const now = Date.now();",
+          "    const dateBJ = ms => new Date(ms + 8 * 3600000).toISOString().slice(0,10);",
+          "    pm.variables.set('report_from', pm.environment.get('start_date') || dateBJ(now - 6 * 86400000));",
+          "    pm.variables.set('report_to', pm.environment.get('end_date') || dateBJ(now));",
+          "    pm.variables.set('window_from', pm.environment.get('from_utc') || new Date(now - 86400000).toISOString());",
+          "    pm.variables.set('window_to', pm.environment.get('to_utc') || new Date(now).toISOString());",
+          "}"
         ]
       }
     },
@@ -1608,6 +1626,1574 @@
                   "    pm.environment.set('settings_version', String(r.version));",
                   "    pm.environment.set('settings_target', pm.variables.get('base_url') + '/' + pm.variables.get('org_id'));",
                   "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "06 · 企业初始化与管理",
+      "description": "仅用于隔离测试环境。先在本地设置 admin_action 为请求名方括号中的动作。每次只发送一个请求，发送前清空开关。密钥轮换与撤销前请先查询绑定。",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const env = pm.environment;",
+              "const action = pm.variables.get('control_action');",
+              "pm.variables.unset('control_action');",
+              "const required = name => {",
+              "    const value = env.get(name);",
+              "    if (!value || !value.trim()) throw Error('Set ' + name + ' in the local environment.');",
+              "    return value;",
+              "};",
+              "const identifier = name => {",
+              "    const value = required(name);",
+              "    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(value)) throw Error('Invalid ID in ' + name);",
+              "    pm.variables.set(name, value);",
+              "    return value;",
+              "};",
+              "const json = (name, value) => pm.variables.set(name, JSON.stringify(value));",
+              "const hex = bytes => Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, '0')).join('');",
+              "const random = n => hex(crypto.getRandomValues(new Uint8Array(n)));",
+              "const utf8 = s => new TextEncoder().encode(s);",
+              "const b64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))",
+              "    .replace(/=/g, '').replace(/\\+/g, '-').replace(/\\//g, '_');",
+              "async function assertions(role, scope, org_id) {",
+              "    const provision = role === 'provision';",
+              "    const prefix = provision ? 'provision' : 'console';",
+              "    const client_id = required(prefix + '_client_id');",
+              "    const kid = required(prefix + '_kid');",
+              "    const ttl = Number(required('assertion_ttl_seconds'));",
+              "    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 60) throw Error('Set assertion_ttl_seconds between 1 and 60.');",
+              "    const pem = required(prefix + '_private_key').replace(/\\\\n/g, '\\n').trim();",
+              "    const match = /^-----BEGIN PRIVATE KEY-----([\\s\\S]+)-----END PRIVATE KEY-----$/.exec(pem);",
+              "    if (!match) throw Error('Expected unencrypted PKCS#8 PEM for ' + prefix);",
+              "    const der = Uint8Array.from(atob(match[1].replace(/\\s/g, '')), c => c.charCodeAt(0));",
+              "    const key = await crypto.subtle.importKey('pkcs8', der, {name:'RSASSA-PKCS1-v1_5', hash:'SHA-256'}, false, ['sign']);",
+              "    if (key.algorithm.modulusLength < 2048) throw Error('RSA key must be at least 2048 bits.');",
+              "    async function jwt(typ, claims) {",
+              "        const iat = Math.floor(Date.now() / 1000);",
+              "        const head = {alg:'RS256', typ, kid};",
+              "        const payload = {...claims, iat, exp:iat + ttl, jti:random(16)};",
+              "        const input = [head, payload].map(v => b64url(utf8(JSON.stringify(v)))).join('.');",
+              "        const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, utf8(input));",
+              "        return input + '.' + b64url(signature);",
+              "    }",
+              "    const client = {iss:client_id, sub:client_id, aud:required('token_audience')};",
+              "    const form = {client_id, scope, client_assertion_type:'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'};",
+              "    if (provision) {",
+              "        Object.assign(client, {org_id, member_id:identifier('member_id'), scope});",
+              "        if (scope.includes('key.')) client.instance_id = identifier('instance_id');",
+              "        form.grant_type = 'client_credentials';",
+              "    } else {",
+              "        const target = scope === 'org.create' ? {target_type:'platform', target_org_id:org_id} : {org_id};",
+              "        const sub = identifier(role === 'platform' ? 'platform_admin_id' : 'admin_id');",
+              "        form.grant_type = 'urn:ietf:params:oauth:grant-type:token-exchange';",
+              "        form.subject_token_type = 'urn:ietf:params:oauth:token-type:jwt';",
+              "        form.audience = required('management_audience');",
+              "        form.subject_token = await jwt('ap-admin+jwt', {",
+              "            iss:required('trusted_issuer'), aud:required('exchange_audience'), sub, client_id,",
+              "            sid:random(16), scope, ...target",
+              "        });",
+              "    }",
+              "    form.client_assertion = await jwt('ap-client+jwt', client);",
+              "    return form;",
+              "}",
+              "async function prepareKey(api, token, target, team) {",
+              "    const [, org, member, instance] = target;",
+              "    const url = api + '/organizations/' + org + '/members/' + member + '/instances/' + instance + '/key';",
+              "    const current = await pm.sendRequest({method:'GET', url, header:{Authorization:'Bearer ' + token}});",
+              "    const binding = current.json();",
+              "    const absent = current.code === 404 && binding.error === 'instance_key_not_found';",
+              "    if (!absent && current.code !== 200) throw Error('Key lookup failed (HTTP ' + current.code + ').');",
+              "    const owner = JSON.stringify([...target, team, action]);",
+              "    let pending;",
+              "    try {",
+              "        pending = JSON.parse(env.get('pending_device_key') || 'null');",
+              "    } catch {",
+              "        throw Error('Invalid pending_device_key. Check the previous operation before clearing it.');",
+              "    }",
+              "    if (pending && (pending.owner !== owner || !/^sk-[0-9a-f]{64}$/.test(pending.key))) {",
+              "        throw Error('Resolve pending_device_key for the original operation first.');",
+              "    }",
+              "    const key = pending ? pending.key : 'sk-' + random(32);",
+              "    const digest = hex(await crypto.subtle.digest('SHA-256', utf8(key)));",
+              "    if (!pending || binding.key_id !== digest) {",
+              "        if (pending && pending.previous !== (binding.key_id || null)) throw Error('Binding changed during retry. Inspect first.');",
+              "        if (action === 'key_issue' && !absent) throw Error('Device already has a key. Inspect it before explicit rotation.');",
+              "        if (action === 'key_rotate' && (absent || binding.key_id !== env.get('key_id') ||",
+              "            String(binding.binding_version) !== env.get('binding_version'))) throw Error('Binding changed. Inspect again.');",
+              "    }",
+              "    if (!pending) env.set('pending_device_key', JSON.stringify({owner, key, previous:binding.key_id || null}));",
+              "    pm.variables.set('operation', 'device-' + digest);",
+              "    pm.variables.set('new_key', key);",
+              "    pm.variables.set('new_key_id', digest);",
+              "}",
+              "async function prepare() {",
+              "    const api = required('base_url') + '/management/v1/askpepio';",
+              "    if (!action) throw Error('Missing admin_action.');",
+              "    const org = action === 'bootstrap' ? null : identifier('org_id');",
+              "    pm.variables.set('operation', random(16));",
+              "    pm.variables.set('trace_id', random(16));",
+              "    if (action === 'bootstrap') {",
+              "        identifier('platform_admin_id');",
+              "        pm.variables.set('control_token', required('master_key'));",
+              "        return;",
+              "    }",
+              "    const grants = {",
+              "        org_create:['platform','org.create'], org_update:['platform','org.update'],",
+              "        team_put:['platform','team.manage'], admin_assign:['platform','org_admin.assign'],",
+              "        admin_revoke:['platform','org_admin.assign'], report_token:['admin',env.get('scope')],",
+              "        member_put:['provision','member.provision'], member_disable:['admin','member.manage'],",
+              "        member_enable:['admin','member.manage'], key_issue:['provision','key.provision key.inspect'],",
+              "        key_rotate:['provision','key.provision key.inspect'], key_inspect:['provision','key.inspect'],",
+              "        key_pause:['provision','key.status'], key_resume:['provision','key.status'], key_revoke:['admin','instance.manage']",
+              "    };",
+              "    if (!grants[action]) throw Error('Select a supported admin_action.');",
+              "    const [role, scope] = grants[action];",
+              "    if (!scope) throw Error('Set scope for the report token.');",
+              "    if (action.startsWith('admin_')) identifier('admin_id');",
+              "    if (action === 'admin_assign') json('grant_scopes', required('admin_scopes').trim().split(/\\s+/));",
+              "    if (action.startsWith('org_')) json('org_name', required('organization_alias'));",
+              "    if (action === 'team_put') {",
+              "        identifier('team_id');",
+              "        json('team_name', required('team_alias'));",
+              "    }",
+              "    if (['org_create','org_update','team_put','member_put'].includes(action)) {",
+              "        const models = JSON.parse(required('allowed_models'));",
+              "        if (!Array.isArray(models) || !models.length || models.some(m => typeof m !== 'string' || !m.trim())) {",
+              "            throw Error('Set allowed_models to a non-empty JSON array of model aliases.');",
+              "        }",
+              "        json('models_json', models);",
+              "    }",
+              "    if (action.startsWith('member_')) identifier('member_id');",
+              "    if (action === 'member_enable') {",
+              "        const ids = JSON.parse(required('unblock_key_ids'));",
+              "        if (!Array.isArray(ids) || ids.some(id => !/^[a-f0-9]{64}$/.test(id))) throw Error('Invalid unblock_key_ids.');",
+              "        json('unblock_ids', ids);",
+              "    }",
+              "    const usesTeam = ['member_put','key_issue','key_rotate'].includes(action);",
+              "    const team = usesTeam && env.get('team_id') ? identifier('team_id') : null;",
+              "    json('team_json', team);",
+              "    let target;",
+              "    if (action.startsWith('key_')) {",
+              "        target = [required('base_url'), org, identifier('member_id'), identifier('instance_id')];",
+              "        const owner = JSON.stringify(target);",
+              "        pm.variables.set('device_target', owner);",
+              "        if (usesTeam && env.get('device_api_key') && owner !== env.get('device_key_target')) {",
+              "            throw Error('Save the other device key and clear device_api_key before switching devices.');",
+              "        }",
+              "        if (!['key_issue','key_inspect'].includes(action)) {",
+              "            if (owner !== env.get('binding_target') || !/^[a-f0-9]{64}$/.test(required('key_id')) ||",
+              "                !/^[1-9][0-9]*$/.test(required('binding_version'))) throw Error('Run key_inspect for this device first.');",
+              "            pm.variables.set('current_digest', env.get('key_id'));",
+              "            pm.variables.set('current_version', env.get('binding_version'));",
+              "        }",
+              "    }",
+              "    const form = await assertions(role, scope, org);",
+              "    if (action === 'report_token') {",
+              "        for (const [name, value] of Object.entries(form)) pm.variables.set('signed_' + name, value);",
+              "        return;",
+              "    }",
+              "    const response = await pm.sendRequest({method:'POST', url:api + '/token', header:{'Content-Type':'application/x-www-form-urlencoded'},",
+              "        body:{mode:'urlencoded', urlencoded:Object.entries(form).map(([key,value]) => ({key,value}))}});",
+              "    const token = response.json().access_token;",
+              "    if (response.code !== 200 || !token) throw Error('Token exchange failed for ' + scope + ' (HTTP ' + response.code + ').');",
+              "    if (action === 'key_issue' || action === 'key_rotate') await prepareKey(api, token, target, team);",
+              "    pm.variables.set('control_token', token);",
+              "}",
+              "try {",
+              "    await prepare();",
+              "} catch (error) {",
+              "    pm.test('Prepare authenticated request', () => { throw error; });",
+              "    pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "[bootstrap] 初始化平台管理员",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/platform-admins/{{platform_admin_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "platform-admins",
+                "{{platform_admin_id}}"
+              ]
+            },
+            "description": "仅限首次部署。使用 master_key 授予平台管理员四项权限。对已有账号执行会覆盖授权。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"scopes\": [\n    \"org.create\",\n    \"org.update\",\n    \"team.manage\",\n    \"org_admin.assign\"\n  ],\n  \"status\": \"active\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('bootstrap response matches the operation', () => {",
+                  "        pm.expect(r.admin_id).to.eql(env.get('platform_admin_id'));",
+                  "        pm.expect(r.status).to.eql('active');",
+                  "        pm.expect(r.scopes).to.include.members(['org.create','org.update','team.manage','org_admin.assign']);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[org_create] 创建企业",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}"
+              ]
+            },
+            "description": "平台管理员仅申请 org.create，绑定 target_org_id。已有企业返回 409。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"organization_alias\": {{org_name}},\n  \"models\": {{models_json}},\n  \"status\": \"active\",\n  \"auto_provision_enabled\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('org_create response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.organization_alias).to.eql(env.get('organization_alias'));",
+                  "        pm.expect(r.models).to.have.members(JSON.parse(env.get('allowed_models')));",
+                  "        pm.expect(r.version).to.eql(1);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[org_update] 更新企业名称与模型",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}"
+              ]
+            },
+            "description": "平台管理员申请 org.update，绑定已存在的 org_id。将覆盖名称与模型列表。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"organization_alias\": {{org_name}},\n  \"models\": {{models_json}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('org_update response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.organization_alias).to.eql(env.get('organization_alias'));",
+                  "        pm.expect(r.models).to.have.members(JSON.parse(env.get('allowed_models')));",
+                  "        pm.expect(r.version).to.be.above(1);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[team_put] 创建或更新团队",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/teams/{{team_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "teams",
+                "{{team_id}}"
+              ]
+            },
+            "description": "可选。需要 team.manage，团队 ID 和名称由上游指定。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"team_alias\": {{team_name}},\n  \"models\": {{models_json}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('team_put response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.team_id).to.eql(env.get('team_id'));",
+                  "        pm.expect(r.team_alias).to.eql(env.get('team_alias'));",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[admin_assign] 分配企业管理员",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/admins/{{admin_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "admins",
+                "{{admin_id}}"
+              ]
+            },
+            "description": "平台管理员申请 org_admin.assign，目标为 admin_id。撤销后该账号的当前企业会话失效。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"assign\",\n  \"scopes\": {{grant_scopes}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('admin_assign response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.admin_id).to.eql(env.get('admin_id'));",
+                  "        pm.expect(r.active).to.eql(true);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[admin_revoke] 撤销企业管理员",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/admins/{{admin_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "admins",
+                "{{admin_id}}"
+              ]
+            },
+            "description": "平台管理员申请 org_admin.assign，目标为 admin_id。撤销后该账号的当前企业会话失效。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"revoke\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('admin_revoke response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.admin_id).to.eql(env.get('admin_id'));",
+                  "        pm.expect(r.active).to.eql(false);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[report_token] 自动签名并获取企业管理令牌",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/token",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "token"
+              ]
+            },
+            "description": "使用企业管理员 admin_id 和 scope 签名。成功后更新 management_token，供 01–05 使用。",
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "grant_type",
+                  "value": "{{signed_grant_type}}",
+                  "type": "text"
+                },
+                {
+                  "key": "client_id",
+                  "value": "{{signed_client_id}}",
+                  "type": "text"
+                },
+                {
+                  "key": "client_assertion_type",
+                  "value": "{{signed_client_assertion_type}}",
+                  "type": "text"
+                },
+                {
+                  "key": "client_assertion",
+                  "value": "{{signed_client_assertion}}",
+                  "type": "text"
+                },
+                {
+                  "key": "subject_token_type",
+                  "value": "{{signed_subject_token_type}}",
+                  "type": "text"
+                },
+                {
+                  "key": "subject_token",
+                  "value": "{{signed_subject_token}}",
+                  "type": "text"
+                },
+                {
+                  "key": "audience",
+                  "value": "{{signed_audience}}",
+                  "type": "text"
+                },
+                {
+                  "key": "scope",
+                  "value": "{{signed_scope}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('report_token response matches the operation', () => {",
+                  "        pm.expect(r.token_type).to.eql('Bearer');",
+                  "        pm.expect(r.expires_in).to.be.above(0);",
+                  "        pm.expect(typeof r.access_token === 'string' && r.access_token.length > 0).to.be.true;",
+                  "        env.set('management_token', r.access_token);",
+                  "        pm.variables.unset('signed_client_assertion');",
+                  "        pm.variables.unset('signed_subject_token');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[member_put] 创建或更新员工",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}"
+              ]
+            },
+            "description": "开通服务申请 member.provision。team_id 留空表示不指定团队。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"team_id\": {{team_json}},\n  \"models\": {{models_json}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('member_put response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.user_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.team_id).to.eql(env.get('team_id') || null);",
+                  "        pm.expect(r.role).to.eql('internal_user');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[member_disable] 停用员工",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "status"
+              ]
+            },
+            "description": "企业管理员申请 member.manage。停用影响该员工的多台设备，恢复仅解锁指定摘要。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"disabled\",\n  \"reason\": \"Postman test: member disable\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('member_disable response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.member_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.status).to.eql('disabled');",
+                  "        pm.expect(r.affected_key_ids).to.be.an('array');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[member_enable] 恢复员工并按列表解锁",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "status"
+              ]
+            },
+            "description": "企业管理员申请 member.manage。停用影响该员工的多台设备，恢复仅解锁指定摘要。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"active\",\n  \"reason\": \"Postman test: member enable\",\n  \"unblock_key_ids\": {{unblock_ids}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('member_enable response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.member_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.status).to.eql('active');",
+                  "        pm.expect(r.affected_key_ids).to.be.an('array');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_issue] 首次注册设备 Key",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key"
+              ]
+            },
+            "description": "开通服务申请 key.provision 和 key.inspect。自动生成随机 Key 与 SHA-256。首次注册遇到已有绑定会跳过，轮换会撤销旧 Key。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key\": \"{{new_key}}\",\n  \"key_id\": \"{{new_key_id}}\",\n  \"template_ref\": \"open-sol\",\n  \"team_id\": {{team_json}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_issue response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.user_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.key_id).to.eql(pm.variables.get('new_key_id'));",
+                  "        pm.expect(r.active).to.be.true;",
+                  "        env.set('binding_target', pm.variables.get('device_target'));",
+                  "        env.set('key_id', r.key_id);",
+                  "        env.set('binding_version', String(r.binding_version));",
+                  "        env.set('device_api_key', pm.variables.get('new_key'));",
+                  "        env.set('device_key_target', pm.variables.get('device_target'));",
+                  "        env.set('pending_device_key', '');",
+                  "        pm.variables.unset('new_key');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_rotate] 轮换设备 Key",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key"
+              ]
+            },
+            "description": "开通服务申请 key.provision 和 key.inspect。自动生成随机 Key 与 SHA-256。首次注册遇到已有绑定会跳过，轮换会撤销旧 Key。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key\": \"{{new_key}}\",\n  \"key_id\": \"{{new_key_id}}\",\n  \"template_ref\": \"open-sol\",\n  \"team_id\": {{team_json}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_rotate response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.user_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.key_id).to.eql(pm.variables.get('new_key_id'));",
+                  "        pm.expect(r.active).to.be.true;",
+                  "        env.set('binding_target', pm.variables.get('device_target'));",
+                  "        env.set('key_id', r.key_id);",
+                  "        env.set('binding_version', String(r.binding_version));",
+                  "        env.set('device_api_key', pm.variables.get('new_key'));",
+                  "        env.set('device_key_target', pm.variables.get('device_target'));",
+                  "        env.set('pending_device_key', '');",
+                  "        pm.variables.unset('new_key');",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_inspect] 查询设备 Key 绑定",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key"
+              ]
+            },
+            "description": "开通服务申请 key.inspect。保存目标、摘要、绑定版本，不返回明文。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_inspect response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.user_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.status).to.be.oneOf(['active','paused','revoked']);",
+                  "        env.set('binding_target', pm.variables.get('device_target'));",
+                  "        env.set('key_id', r.key_id);",
+                  "        env.set('binding_version', String(r.binding_version));",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_pause] 暂停设备 Key",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key",
+                "status"
+              ]
+            },
+            "description": "开通服务申请 key.status，使用已查询的 key_id 和 binding_version。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key_id\": \"{{current_digest}}\",\n  \"binding_version\": {{current_version}},\n  \"status\": \"paused\",\n  \"reason\": \"Postman test: key pause\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_pause response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.member_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.key_id).to.eql(env.get('key_id'));",
+                  "        pm.expect(r.binding_version).to.eql(Number(env.get('binding_version')));",
+                  "        pm.expect(r.status).to.eql('paused');",
+                  "        pm.expect(r.blocked).to.eql(true);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_resume] 恢复设备 Key",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key",
+                "status"
+              ]
+            },
+            "description": "开通服务申请 key.status，使用已查询的 key_id 和 binding_version。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key_id\": \"{{current_digest}}\",\n  \"binding_version\": {{current_version}},\n  \"status\": \"active\",\n  \"reason\": \"Postman test: key resume\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_resume response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.member_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.key_id).to.eql(env.get('key_id'));",
+                  "        pm.expect(r.binding_version).to.eql(Number(env.get('binding_version')));",
+                  "        pm.expect(r.status).to.eql('active');",
+                  "        pm.expect(r.blocked).to.eql(false);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[key_revoke] 永久撤销设备 Key",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{operation}}"
+              },
+              {
+                "key": "X-Request-ID",
+                "value": "{{trace_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/management/v1/askpepio/organizations/{{org_id}}/members/{{member_id}}/instances/{{instance_id}}/key/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "management",
+                "v1",
+                "askpepio",
+                "organizations",
+                "{{org_id}}",
+                "members",
+                "{{member_id}}",
+                "instances",
+                "{{instance_id}}",
+                "key",
+                "status"
+              ]
+            },
+            "description": "不可恢复。需企业管理员 instance.manage。先用 key_inspect 核对目标。",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{control_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"key_id\": \"{{current_digest}}\",\n  \"binding_version\": {{current_version}},\n  \"status\": \"revoked\",\n  \"reason\": \"Postman test: key revoke\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {
+            "followRedirects": false
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const r = pm.response.json();",
+                  "    const env = pm.environment;",
+                  "    pm.test('key_revoke response matches the operation', () => {",
+                  "        pm.expect(r.organization_id).to.eql(env.get('org_id'));",
+                  "        pm.expect(r.instance_id).to.eql(env.get('instance_id'));",
+                  "        pm.expect(r).not.to.have.property('key');",
+                  "        pm.expect(r.key_id).to.match(/^[a-f0-9]{64}$/);",
+                  "        pm.expect(r.binding_version).to.be.at.least(1);",
+                  "        pm.expect(r.member_id).to.eql(env.get('member_id'));",
+                  "        pm.expect(r.key_id).to.eql(env.get('key_id'));",
+                  "        pm.expect(r.binding_version).to.eql(Number(env.get('binding_version')));",
+                  "        pm.expect(r.status).to.eql('revoked');",
+                  "        pm.expect(r.blocked).to.eql(true);",
+                  "    });",
+                  "}",
+                  "pm.variables.unset('control_token');"
                 ]
               }
             }
