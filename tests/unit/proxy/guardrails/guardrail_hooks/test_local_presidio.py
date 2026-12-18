@@ -297,6 +297,81 @@ def _first_message_text(data: Mapping[str, object]) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "original", "entity_type"),
+    (
+        ("SSN", "321-54-9876", "US_SSN"),
+        ("Passport", "A12345678", "US_PASSPORT"),
+        ("Passport", "123456789", "US_PASSPORT"),
+        ("Driver license", "D1234567", "US_DRIVER_LICENSE"),
+        ("IP", "203.0.113.42", "IP_ADDRESS"),
+        ("IPv6", "2001:db8:abcd::42", "IP_ADDRESS"),
+        ("MAC", "02:11:22:33:44:55", "MAC_ADDRESS"),
+        ("MAC", "0211.2233.4455", "MAC_ADDRESS"),
+        ("URL", "https://example.com/profile", "URL"),
+        ("IBAN", "DE89 3704 0044 0532 0130 00", "IBAN_CODE"),
+    ),
+)
+async def test_structured_pii_is_detected_pseudonymized_and_restored(
+    label: str, original: str, entity_type: str
+) -> None:
+    config: Final = LocalPresidioConfig(pii_replace_enable="true")
+    detector: Final = PiiDetector(config, analyzer=RegexFallbackAnalyzer())
+    prompt: Final = f"{label}: {original}"
+    _, spans, _ = detector.detect_pii_spans(prompt)
+    assert (original, entity_type) in {(prompt[start:end], kind) for start, end, kind, _ in spans}
+
+    guardrail: Final = LocalPresidioGuardrail(
+        config=config,
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    req: Final[dict[str, object]] = {"messages": [{"role": "user", "content": prompt}]}
+    await guardrail.async_pre_call_hook(data=req)
+    outbound: Final = _first_message_text(req)
+    assert original not in outbound
+
+    from litellm.types.utils import ModelResponse
+
+    reply: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": outbound}}])
+    restored: Final = await guardrail.async_post_call_success_hook(
+        data=req, user_api_key_dict=UserAPIKeyAuth(), response=reply
+    )
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == prompt  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+
+
+@pytest.mark.asyncio
+async def test_url_with_execution_secret_preserves_irreversible_redaction() -> None:
+    secret: Final = "signed-" + "value" * 4
+    prompt: Final = f"URL https://example.com/login?token={secret}"
+    guardrail: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    req: Final[dict[str, object]] = {"messages": [{"role": "user", "content": prompt}]}
+    await guardrail.async_pre_call_hook(data=req)
+    outbound: Final = _first_message_text(req)
+    assert secret not in outbound
+    assert "[REDACTED:SECRET]" in outbound
+
+    from litellm.types.utils import ModelResponse
+
+    reply: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": outbound}}])
+    restored: Final = await guardrail.async_post_call_success_hook(
+        data=req, user_api_key_dict=UserAPIKeyAuth(), response=reply
+    )
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == outbound  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices union
+
+
+def test_regex_fallback_does_not_treat_explicit_order_numbers_as_us_documents() -> None:
+    text: Final = "Order 321-54-9876, invoice 123456789, reference A12345678"
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    _, spans, _ = detector.detect_pii_spans(text)
+    assert not any(kind in {"US_SSN", "US_PASSPORT", "US_DRIVER_LICENSE"} for _, _, kind, _ in spans)
+
+
+@pytest.mark.asyncio
 async def test_mandatory_secret_redaction_runs_even_when_pii_opt_in_is_off() -> None:
     guardrail: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable=""),

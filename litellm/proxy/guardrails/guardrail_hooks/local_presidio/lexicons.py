@@ -38,6 +38,7 @@ HIGH_RISK_ENTITY_TYPES: Final[frozenset[str]] = IRREVERSIBLE_ENTITY_TYPES | froz
         "IBAN_CODE",
         "US_BANK_NUMBER",
         "US_SSN",
+        "US_PASSPORT",
         "US_DRIVER_LICENSE",
         "CN_ID_CARD",
         "DE_TAX_ID",
@@ -49,7 +50,7 @@ HIGH_RISK_ENTITY_TYPES: Final[frozenset[str]] = IRREVERSIBLE_ENTITY_TYPES | froz
 MODEL_REPLACEMENT_ENTITY_TYPES: Final[frozenset[str]] = frozenset({"PERSON", "STREET_ADDRESS", "ORGANIZATION"})
 
 FREEFORM_PII_TYPES: Final[frozenset[str]] = frozenset({"PERSON", "ORGANIZATION", "STREET_ADDRESS"})
-IGNORED_ENTITY_TYPES: Final[frozenset[str]] = frozenset({"LOCATION", "ADDRESS", "URL"})
+IGNORED_ENTITY_TYPES: Final[frozenset[str]] = frozenset({"LOCATION", "ADDRESS"})
 FIXED_INSTRUCTION_ROLES: Final[frozenset[str]] = frozenset({"system", "developer"})
 
 BASE_EXCLUDED_WORDS: Final[frozenset[str]] = frozenset(

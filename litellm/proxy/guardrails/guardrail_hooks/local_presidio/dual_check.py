@@ -590,6 +590,15 @@ def _merge_rule_and_semantic_spans(
         if sem_span.score < min_confidence:
             continue
         loc_start, loc_end = _locate_semantic_span(text, sem_span)
+        if (
+            sem_span.source == "local_contextual"
+            and sem_span.entity_type == "PHONE_NUMBER"
+            and any(
+                start <= loc_start and loc_end <= end and entity_type == "IBAN_CODE"
+                for start, end, entity_type, _ in resolved_rules
+            )
+        ):
+            continue
         candidates.append(
             _NormalizedSpan(
                 loc_start,

@@ -529,11 +529,29 @@ def fake_cn_id(n: int) -> str:
     return body + check_codes[sum(int(d) * w for d, w in zip(body, weights)) % 11]
 
 
-def fake_ip(n: int) -> str:
+def fake_ip(n: int, original: str = "") -> str:
+    address, _, prefix = original.partition("/")
+    suffix: Final = f"/{prefix}" if prefix.isdigit() else ""
+    if ":" in address:
+        return f"2001:db8::{n + 1:x}{suffix}"
     block, host = divmod(n, 254)
     if block < len(_DOC_IP_BLOCKS):
-        return f"{_DOC_IP_BLOCKS[block]}.{host + 1}"
+        return f"{_DOC_IP_BLOCKS[block]}.{host + 1}{suffix}"
     return f"[IPV4:{n + 1:06d}]"
+
+
+def fake_mac(n: int, original: str) -> str:
+    compact: Final = f"02{n + 1:010x}"
+    if "." in original:
+        return ".".join(compact[index : index + 4] for index in range(0, 12, 4))
+    separator: Final = "-" if "-" in original else ":"
+    return separator.join(compact[index : index + 2] for index in range(0, 12, 2))
+
+
+def fake_url(n: int, original: str) -> str:
+    scheme, separator, _ = original.partition("://")
+    prefix: Final = f"{scheme.lower()}://" if separator and scheme.lower() in {"http", "https"} else ""
+    return f"{prefix}pii-{n + 1:06d}.invalid/"
 
 
 def stable_changed_digits(seed: str, original: str, hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
@@ -813,7 +831,13 @@ def fake_other_value(
     if entity_type == "EMAIL_ADDRESS":
         return fake_email(n, hmac_key=hmac_key)
     if entity_type == "IP_ADDRESS":
-        return fake_ip(n)
+        return fake_ip(n, original)
+    if entity_type == "MAC_ADDRESS":
+        return fake_mac(n, original)
+    if entity_type == "URL":
+        return fake_url(n, original)
+    if entity_type == "US_PASSPORT":
+        return f"900{n + 1:06d}" if original.isdigit() else f"X{n + 1:08d}"
     if entity_type == "WECHAT_ID":
         return f"wx_contact_{n + 1:06d}"
     if entity_type == "ORGANIZATION":

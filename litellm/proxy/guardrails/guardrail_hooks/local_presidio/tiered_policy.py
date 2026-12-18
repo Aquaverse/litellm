@@ -48,6 +48,8 @@ DEFAULT_ENTITY_LEVELS: Final[Mapping[str, SensitivityLevel]] = MappingProxyType(
         "ORGANIZATION": SensitivityLevel.L2_CONFIDENTIAL,
         "NRP": SensitivityLevel.L2_CONFIDENTIAL,
         "IP_ADDRESS": SensitivityLevel.L2_CONFIDENTIAL,
+        "MAC_ADDRESS": SensitivityLevel.L2_CONFIDENTIAL,
+        "URL": SensitivityLevel.L2_CONFIDENTIAL,
         "STREET_ADDRESS": SensitivityLevel.L3_RESTRICTED,
         "CN_ID_CARD": SensitivityLevel.L3_RESTRICTED,
         "DE_TAX_ID": SensitivityLevel.L3_RESTRICTED,

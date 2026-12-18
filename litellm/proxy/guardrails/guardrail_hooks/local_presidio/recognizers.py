@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -237,6 +238,41 @@ _US_ONLY_ENTITIES: Final[frozenset[str]] = frozenset({"US_DRIVER_LICENSE", "US_S
 _US_DRIVER_LICENSE_CTX_RE: Final = re.compile(r"(?i)\b(?:u\.?s\.?\s+)?driver(?:'s)?\s+licen[cs]e\b")
 _US_SSN_CTX_RE: Final = re.compile(r"(?i)\b(?:ssn|social(?:\s|-)+security(?:(?:\s|-)+number)?)\b")
 _US_ENTITY_CONTEXT_GAP_RE: Final = re.compile(r"^[\s:：#=()\[\]{},;,.\-—–]*$")
+_NON_SSN_CONTEXT_RE: Final = re.compile(
+    r"(?i)(?:\b(?:order|invoice|tracking|reference|account)(?:\s+(?:number|no\.?))?|订单(?:号|编号)?|流水号|账号)"
+    r"[ \t:：#=.-]*$"
+)
+_FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
+    ("US_SSN", _US_SSN_SHAPE_RE, 0),
+    ("US_SSN", re.compile(r"(?i)(?:\bssn\b|social security number|社会安全号码)\s*[:：#]?\s*(\d{9})(?!\d)"), 1),
+    (
+        "US_PASSPORT",
+        re.compile(r"(?i)(?:\bpassport(?:\s+(?:number|no\.?))?|护照(?:号码|号)?)\s*[:：#]?\s*([A-Z]?\d{8,9})(?!\w)"),
+        1,
+    ),
+    (
+        "US_DRIVER_LICENSE",
+        re.compile(
+            r"(?i)(?:\bdriver(?:'s)?\s+licen[cs]e(?:\s+(?:number|no\.?))?|驾照(?:号码|号)?|驾驶证(?:号码|号)?)"
+            r"\s*[:：#]?\s*((?=[A-Z0-9]*\d)[A-Z0-9]{5,18})(?!\w)"
+        ),
+        1,
+    ),
+    ("IP_ADDRESS", re.compile(r"(?<![\w:])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w:])"), 0),
+    (
+        "IP_ADDRESS",
+        re.compile(r"(?<![\w:])(?:[A-Fa-f0-9]{0,4}:){2,7}[A-Fa-f0-9:.]{0,39}(?:/\d{1,3})?(?![\w:])"),
+        0,
+    ),
+    ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}\b"), 0),
+    ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}\b"), 0),
+    ("URL", re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"'，。；、！？）]+"), 0),
+    (
+        "IBAN_CODE",
+        re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?(?![A-Z0-9])"),
+        0,
+    ),
+)
 _DE_DOCUMENT_ENTITIES: Final[frozenset[str]] = frozenset({"DE_TAX_ID"})
 
 _DE_LANGUAGE_HINTS: Final = re.compile(
@@ -577,8 +613,14 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
     spans: Final[list[SpanTuple]] = []  # mutable-ok: local accumulator converted immediately to tuple
     ranges: Final = json_value_ranges(text)
     metadata_ranges: Final = catalog_metadata_ranges(text)
+    irreversible_ranges: Final = (
+        *((res.start, res.end) for res in results if res.entity_type in IRREVERSIBLE_ENTITY_TYPES),
+        *(match.span() for match in re.finditer(r"\[REDACTED:[A-Z_]+\]", text)),
+    )
     for res in results:
         if res.entity_type in IGNORED_ENTITY_TYPES:
+            continue
+        if res.entity_type == "URL" and overlaps_ranges(res.start, res.end, irreversible_ranges):
             continue
         start = res.start
         end = res.end
@@ -729,7 +771,7 @@ def create_configured_analyzer(config_path: str = "") -> AnalyzerProtocol:
     )
     analyzer_inst: Final = presidio_mod.AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=supported_langs)
 
-    removed_names: Final = frozenset({"PhoneRecognizer", "EmailRecognizer", "UrlRecognizer"})
+    removed_names: Final = frozenset({"PhoneRecognizer", "EmailRecognizer"})
     analyzer_inst.registry.recognizers = [
         rec for rec in analyzer_inst.registry.recognizers if type(rec).__name__ not in removed_names
     ]
@@ -795,6 +837,27 @@ def create_configured_analyzer(config_path: str = "") -> AnalyzerProtocol:
     return analyzer_inst
 
 
+def _valid_fallback_structured_value(entity_type: str, value: str) -> bool:
+    if entity_type == "IP_ADDRESS":
+        try:
+            address: Final = ipaddress.ip_interface(value)
+        except ValueError:
+            return False
+        return not address.ip.is_unspecified
+    if entity_type == "IBAN_CODE":
+        compact: Final = re.sub(r"[ -]", "", value).upper()
+        if not 15 <= len(compact) <= 34:
+            return False
+        digits: Final = "".join(str(int(char, 36)) for char in compact[4:] + compact[:4])
+        return int(digits) % 97 == 1
+    if entity_type == "US_SSN":
+        ssn: Final = re.sub(r"\D", "", value)
+        return len(ssn) == 9 and 0 < int(ssn[:3]) < 900 and ssn[:3] != "666" and ssn[3:5] != "00" and ssn[5:] != "0000"
+    if entity_type == "US_PASSPORT":
+        return re.fullmatch(r"(?:[A-Z]\d{8}|\d{9})", value, re.IGNORECASE) is not None
+    return True
+
+
 class RegexFallbackAnalyzer:
     """Pure-Python pattern analyzer used when presidio_analyzer/SpaCy is absent or for deterministic unit tests."""
 
@@ -835,6 +898,18 @@ class RegexFallbackAnalyzer:
                             context_validated=(entity_type == "PERSON"),
                         )
                     )
+        for entity_type, pattern, group in _FALLBACK_STRUCTURED_PATTERNS:
+            if entity_type not in allowed or score_threshold > 0.85:
+                continue
+            for match in pattern.finditer(text):
+                start, raw_end = match.span(group)
+                if entity_type == "US_SSN" and _NON_SSN_CONTEXT_RE.search(text[max(0, start - 40) : start]):
+                    continue
+                raw_value = text[start:raw_end]
+                value = raw_value.rstrip(".,;:!?)]") if entity_type == "URL" else raw_value
+                end = start + len(value)
+                if end > start and _valid_fallback_structured_value(entity_type, value):
+                    found.append(DetectedEntity(start, end, entity_type, 0.85))
         _ = language
         return tuple(found)
 
