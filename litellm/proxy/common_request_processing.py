@@ -4750,6 +4750,13 @@ class ProxyBaseLLMRequestProcessing:
                     raise HTTPException(403, "managed_routing_mismatch")
                 if routed.get("model") != managed.model or logging_obj.litellm_call_id != managed.call_id:
                     raise HTTPException(403, "managed_routing_mismatch")
+            if managed and managed.route:
+                routing_data: Final[object] = getattr(self, "data", None)
+                if not is_str_keyed_dict(routing_data):
+                    raise HTTPException(422, "invalid_chat_request")
+                if any(option in routing_data for option in ("api_key", "api_base", "user_config")):
+                    raise HTTPException(403, "conflicting_provider_route")
+                routing_data.update({"user_config": managed.route.router_config(), "caching": False})
             await _check_dashboard_request_billing(self, user_api_key_dict, llm_router)
         except Exception as pre_adm_exc:
             maybe_record_pre_admission_rejection(

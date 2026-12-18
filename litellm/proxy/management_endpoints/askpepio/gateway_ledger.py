@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from pydantic import Field, TypeAdapter
 
 from .gateway_policy import Budget, Budgets, Catalog, Contract, Identifier, Rate, Revision
+from .gateway_providers import Providers
 from .store import GatewayDB
 
 
@@ -46,6 +47,13 @@ class Snapshot(Contract):
     rate: Rate | None
     model_name: str
     catalog_version: int
+    provider_id: str | None = None
+    provider_name: str | None = None
+    provider_version: int | None = None
+    approval_version: str | None = None
+    upstream_code: str | None = None
+    correction_version: int = 0
+    manual_amount: bool = False
 
 
 class Usage(Contract):
@@ -131,6 +139,16 @@ async def publish(db: GatewayDB, org: str, key: str, actor: str, op: Revision, b
         )
         if len(valid) != len(members):
             raise HTTPException(422, "invalid_member")
+    if isinstance(body, (Providers, Catalog)):
+        routes: Final = await revision(db, org, "providers")
+        catalog: Final = await revision(db, org, "models")
+        configured: Final = body if isinstance(body, Providers) else Providers.model_validate(routes.payload)
+        previous: Final = Catalog.model_validate(catalog.payload) if catalog.version else None
+        configured.verify(org, body if isinstance(body, Catalog) else previous)
+        if isinstance(body, Catalog) and previous:
+            bindings: Final = {m.model: (m.provider_id, m.code) for m in previous.models}
+            if any(m.model in bindings and bindings[m.model] != (m.provider_id, m.code) for m in body.models):
+                raise HTTPException(409, "immutable_provider_binding")
     if isinstance(body, Budgets):
         current: Final = await revision(db, org, "models")
         names: Final[frozenset[str]] = (
@@ -297,6 +315,8 @@ async def can_restore(db: GatewayDB, call_id: str, key: str, preference_key: str
                 =(c.audit->>'version')::int
             AND (SELECT max(version) FROM "AskPepio_GatewayRevision" WHERE org_id=c.org_id AND resource='models')
                 =(c.snapshot->>'catalog_version')::int
+            AND (c.snapshot->>'provider_version' IS NULL OR (SELECT max(version) FROM "AskPepio_GatewayRevision"
+                WHERE org_id=c.org_id AND resource='providers')=(c.snapshot->>'provider_version')::int)
             AND coalesce((SELECT max(version) FROM "AskPepio_GatewayRevision" WHERE org_id=c.org_id AND resource=$3),0)
                 =(c.audit->>'preference_version')::int LIMIT 1""",
         call_id,
@@ -306,8 +326,8 @@ async def can_restore(db: GatewayDB, call_id: str, key: str, preference_key: str
     return bool(rows)
 
 
-async def reconcile(db: GatewayDB, org: str) -> None:
-    await db.query_raw(
+async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -> int:
+    updated: Final = await db.query_raw(
         """WITH attempts AS (
         SELECT c.call_id,s.request_id,s.prompt_tokens,s.completion_tokens,s.total_tokens,
             s.custom_llm_provider,s.model,s.request_duration_ms,s.status,
@@ -317,8 +337,9 @@ async def reconcile(db: GatewayDB, org: str) -> None:
             s.organization_id=c.org_id AND s.litellm_call_id=c.call_id
         JOIN "AskPepio_InstanceKeyBinding" b ON b.org_id=c.org_id AND b.key_id=s.api_key
             AND b.instance_id=c.instance_id AND b.member_id=c.member_id
-        WHERE c.org_id=$1 AND (c.status='pending' OR
-           (c.status IN ('failed','settled','unpriced') AND c.created_at >= (now() AT TIME ZONE 'UTC') - interval '24 hours'))
+        WHERE c.org_id=$1 AND (($2::text IS NOT NULL AND c.request_id=$2
+          AND c.status IN ('pending','failed','settled','unpriced')) OR ($2::text IS NULL AND (c.status='pending' OR
+           (c.status IN ('failed','settled','unpriced') AND c.created_at >= (now() AT TIME ZONE 'UTC') - interval '24 hours'))))
     ), totals AS (
         SELECT call_id, SUM(prompt_tokens) AS input_tokens,SUM(completion_tokens) AS output_tokens,
         SUM(total_tokens) AS total_tokens,count(*) AS attempts FROM attempts GROUP BY call_id
@@ -333,18 +354,22 @@ async def reconcile(db: GatewayDB, org: str) -> None:
         FROM totals t JOIN attempts a ON a.call_id=t.call_id AND a.n=1
     )
     UPDATE "AskPepio_GatewayCall" c SET usage=x.usage,
-        status=CASE WHEN NOT x.success THEN 'failed'
+        status=CASE WHEN c.snapshot->>'manual_amount'='true' THEN 'settled' WHEN NOT x.success THEN 'failed'
             WHEN (c.snapshot->'rate'->>'version') IS NULL OR
             (x.total_tokens>0 AND x.prompt_tokens+x.completion_tokens=0) THEN 'unpriced' ELSE 'settled' END,
-        amount=CASE WHEN x.success AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)
+        amount=CASE WHEN c.snapshot->>'manual_amount'='true' THEN c.amount WHEN x.success AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)
             THEN round(x.prompt_tokens*(c.snapshot->'rate'->>'input_price')::numeric+
                        x.completion_tokens*(c.snapshot->'rate'->>'output_price')::numeric)::bigint END,
         reserved=CASE WHEN x.success AND x.total_tokens>0 AND x.prompt_tokens+x.completion_tokens=0 THEN c.reserved ELSE 0 END
     FROM calc x WHERE c.call_id=x.call_id AND x.success IS NOT NULL AND c.usage IS DISTINCT FROM x.usage
-      AND coalesce((c.usage->>'attempts')::bigint,0)<(x.usage->>'attempts')::bigint
+      AND (coalesce((c.usage->>'attempts')::bigint,0)<(x.usage->>'attempts')::bigint
+           OR ($2::text IS NOT NULL AND (c.usage->>'attempts')::bigint=(x.usage->>'attempts')::bigint
+              AND (c.status='failed' OR c.status='unpriced') AND x.success))
     RETURNING c.call_id""",
         org,
+        request_id,
     )
+    return len(updated)
 
 
 async def balances(db: GatewayDB, org: str) -> tuple[Balance, ...]:

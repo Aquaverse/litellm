@@ -1,0 +1,4 @@
+# Optional offline PDF and image extraction for managed chat.
+# Install alongside the proxy requirements in the worker image.
+pypdfium2==4.30.0
+rapidocr-onnxruntime==1.4.4

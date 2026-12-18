@@ -610,3 +610,173 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
         "status": "settled",
     }
     assert "snapshot" not in str(task("example", rows, False, manifest=manifest))
+
+
+async def test_repairs_lock_price_history_release_only_stale_reservations_and_survive_replay(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_corrections import (
+        Correction,
+        exceptions,
+        history,
+        repair,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import (
+        Entry,
+        Snapshot,
+        Usage,
+        entries,
+        reconcile,
+        record,
+    )
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    conn: Final = store.gateway_reader()
+    pending: Final = Entry(
+        call_id="call",
+        org_id="org",
+        member_id="alice",
+        instance_id="pc",
+        agent_id="agent",
+        run_id="task",
+        request_id="held",
+        model="demo",
+        created_at=_START,
+        status="pending",
+        reserved=3000,
+        amount=None,
+        usage=None,
+        audit={},
+        snapshot=Snapshot(rate=None, model_name="Demo", catalog_version=1),
+    )
+    await record(conn, pending)
+    usage: Final = Usage(
+        input_tokens=20,
+        output_tokens=30,
+        total_tokens=50,
+        attempts=1,
+        billable_tokens=50,
+        billable_input=20,
+        billable_output=30,
+        provider="test",
+        actual_model="demo",
+        duration_ms=10,
+    )
+    await record(conn, pending.model_copy(update={"call_id": "second", "request_id": "unpriced", "status": "unpriced"}))
+    await db.query_raw(
+        'UPDATE "AskPepio_GatewayCall" SET usage=$1::jsonb WHERE call_id=$2 RETURNING call_id',
+        usage.model_dump_json(),
+        "second",
+    )
+
+    async def apply(request_id: str, op: Correction) -> int:
+        async with store.gateway_transaction("org") as tx:
+            return (await repair(tx, "org", request_id, "admin/operator", op)).version
+
+    release: Final = Correction(
+        operation_id="release", expected_version=0, action="release", evidence_id="case1", expected_status="pending"
+    )
+    with pytest.raises(HTTPException, match="reservation_in_flight"):
+        await apply("held", release)
+    await db.query_raw(
+        "UPDATE \"AskPepio_GatewayCall\" SET created_at=$1::timestamptz AT TIME ZONE 'UTC' RETURNING call_id", _START
+    )
+    assert {r.request_id for r in await exceptions(conn, "org", 10, 0)} == {"held", "unpriced"}
+    assert await asyncio.gather(apply("held", release), apply("held", release)) == [1, 1]
+    price: Final = Correction(
+        operation_id="price",
+        expected_version=0,
+        action="price",
+        evidence_id="case2",
+        expected_status="unpriced",
+        rate_version="v1",
+    )
+    monkeypatch.delenv("ASKPEPIO_CNY_RATE_HISTORY", raising=False)
+    with pytest.raises(HTTPException, match="historical_rate_required"):
+        await apply("unpriced", price)
+    monkeypatch.setenv(
+        "ASKPEPIO_CNY_RATE_HISTORY",
+        json.dumps(
+            [
+                {
+                    "org_id": "org",
+                    "model": "demo",
+                    "starts_at": _START.isoformat(),
+                    "ends_at": _CUTOFF.isoformat(),
+                    "rate": {
+                        "version": "v1",
+                        "provider": "demo",
+                        "input_price": 40,
+                        "output_price": 60,
+                        "input_limit": 100,
+                        "output_limit": 100,
+                    },
+                }
+            ]
+        ),
+    )
+    assert await apply("unpriced", price) == 1
+    assert not await exceptions(conn, "org", 10, 0)
+    rows: Final = await entries(conn, "org", runs=("task",))
+    assert {(r.request_id, r.status, r.amount, r.reserved) for r in rows} == {
+        ("held", "failed", None, 0),
+        ("unpriced", "settled", 2600, 0),
+    }
+    adjust: Final = Correction(
+        operation_id="adjust",
+        expected_version=1,
+        action="adjust",
+        evidence_id="case3",
+        expected_status="settled",
+        expected_amount_micros=2600,
+        amount_micros=1000,
+    )
+    assert await apply("unpriced", adjust) == 2
+    assert await apply("unpriced", price) == 1
+    with pytest.raises(HTTPException, match="operation_conflict"):
+        await apply("unpriced", adjust.model_copy(update={"amount_micros": 0}))
+    assert len(await history(conn, "org", "unpriced")) == 2
+    assert not await history(conn, "other", "unpriced")
+    assert (await entries(conn, "org", request_id="unpriced"))[0].amount == 1000
+
+    # A successful receipt arrives after the hold was released and the normal 24h scan has closed.
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "pc",
+            "key_id": "bound",
+            "binding_version": 1,
+            "created_at": _START,
+        }
+    )
+    await db.litellm_spendlogs.create(
+        data={
+            "request_id": uuid4().hex,
+            "litellm_call_id": "call",
+            "organization_id": "org",
+            "api_key": "bound",
+            "total_tokens": 50,
+            "prompt_tokens": 20,
+            "completion_tokens": 30,
+            "status": "success",
+            "model": "demo",
+            "call_type": "completion",
+            "startTime": _START,
+            "endTime": _START,
+        }
+    )
+    assert await reconcile(conn, "other", request_id="held") == 0
+    assert await reconcile(conn, "org", request_id="held") == 1
+    assert await reconcile(conn, "org", request_id="held") == 0
+    late: Final = price.model_copy(update={"operation_id": "late", "expected_version": 1, "evidence_id": "case4"})
+    assert await asyncio.gather(apply("held", late), apply("held", late)) == [2, 2]
+    repaired: Final = await entries(conn, "org", runs=("task",))
+    assert {r.request_id: r.amount for r in repaired} == {"held": 2600, "unpriced": 1000}

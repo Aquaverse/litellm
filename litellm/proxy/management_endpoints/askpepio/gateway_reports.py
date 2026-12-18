@@ -87,8 +87,10 @@ def totals(
 
 def group_key(row: Entry, by: Group) -> str:
     if by == "provider":
-        return (row.usage.provider if row.usage else None) or (
-            row.snapshot.rate.provider if row.snapshot.rate else "unknown"
+        return (
+            row.snapshot.provider_name
+            or (row.usage.provider if row.usage else None)
+            or (row.snapshot.rate.provider if row.snapshot.rate else "unknown")
         )
     if by == "date":
         return row.created_at.astimezone(BJ).date().isoformat()

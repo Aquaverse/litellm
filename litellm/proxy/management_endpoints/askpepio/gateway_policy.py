@@ -81,6 +81,8 @@ class ModelRule(Contract):
     name: str = Field(min_length=1, max_length=180)
     enabled: bool = True
     members: tuple[Identifier, ...] | None = None
+    provider_id: Identifier | None = None
+    code: str | None = Field(default=None, min_length=1, max_length=180, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9._:/-]*$")
     daily_limit: int = Field(default=0, ge=0, le=999999999)
 
     def allows(self, member: str) -> bool:
@@ -97,6 +99,11 @@ class Catalog(Contract):
             m.model == self.default and m.enabled for m in self.models
         ):
             raise ValueError("Expected unique models and one enabled default")
+        if any(bool(m.provider_id) != bool(m.code) for m in self.models):
+            raise ValueError("Provider and code must be supplied together")
+        bindings: Final = tuple((m.provider_id, m.code) for m in self.models if m.provider_id)
+        if len(set(bindings)) != len(bindings):
+            raise ValueError("Duplicate provider model")
         if any(m.members == () for m in self.models):
             raise ValueError("Select at least one member")
         return self

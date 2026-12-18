@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from litellm.proxy.route_metadata import RouteCategory, route_category
 from . import gateway_reports as reports
 from .auth_service import AskPepioAuthService
 from .endpoints import get_askpepio_auth_service
+from .gateway_corrections import Correction, exceptions, history, repair
+from .gateway_files import File, extract
 from .gateway_ledger import (
     Context,
     Entry,
@@ -33,6 +36,7 @@ from .gateway_ledger import (
     revision,
 )
 from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
+from .gateway_providers import Providers
 from .jwt_verifier import AskPepioAuthError
 from .key_projection import RouterModelCatalogProvider
 from .models import AuthenticatedMgmtCaller
@@ -116,6 +120,23 @@ class CatalogEdit(Revision):
     catalog: Catalog
 
 
+class ProviderEdit(Revision):
+    providers: Providers
+
+
+@router.get("/gateway/providers", openapi_extra=_META)
+async def get_providers(admin: _Admin) -> Settings:
+    """Read the organization's supplier names, endpoints, and credential references."""
+    await admin.require("gateway.providers.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "providers")
+
+
+@router.put("/gateway/providers", openapi_extra=_META)
+async def set_providers(admin: _Admin, body: ProviderEdit) -> Settings:
+    """Publish an operator-approved supplier directory for this organization."""
+    return await admin.write("gateway.providers.write", "providers", body, body.providers)
+
+
 class BudgetEdit(Revision):
     budgets: Budgets
 
@@ -125,7 +146,8 @@ class PreferenceEdit(Revision):
 
 
 class Example(Contract):
-    body: str = Field(max_length=50000)
+    body: str = Field(default="", max_length=50000)
+    file: File | None = None
     attachment: str = Field(default="", max_length=102400)
     preferences: Preferences = Preferences()
 
@@ -149,11 +171,14 @@ async def set_privacy(admin: _Admin, body: PrivacyEdit) -> Settings:
 async def preview(admin: _Admin, body: Example) -> _Result:
     """Inspect a synthetic text sample without persistence, routing or billing."""
     await admin.require("gateway.privacy.test")
-    if len(body.attachment.encode()) > 102400 or not (body.body or body.attachment):
+    if body.file and body.attachment:
+        raise HTTPException(422, "ambiguous_attachment")
+    attachment: Final = await asyncio.to_thread(extract, body.file) if body.file else body.attachment
+    if len(body.attachment.encode()) > 102400 or not (body.body or attachment):
         raise HTTPException(422, "invalid_sample")
     setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
     result: Final = protect(
-        (("body", body.body), ("attachment", body.attachment)),
+        (("body", body.body), ("attachment", attachment)),
         Privacy.model_validate(setting.payload),
         body.preferences,
     )
@@ -165,12 +190,17 @@ async def get_catalog(admin: _Admin) -> _Result:
     await admin.require("gateway.models.read")
     db: Final = admin.store.gateway_reader()
     settings: Final = await revision(db, admin.org, "models")
+    directory: Final = Providers.model_validate((await revision(db, admin.org, "providers")).payload)
     prices: Final = rates()
     models: Final = Catalog.model_validate(settings.payload).models if settings.version else ()
     return {
         "version": settings.version,
         "payload": settings.payload,
-        "providers": {m.model: prices[m.model].provider for m in models if m.model in prices},
+        "providers": {
+            m.model: directory.lookup(m.provider_id).name if m.provider_id else prices[m.model].provider
+            for m in models
+            if m.provider_id or m.model in prices
+        },
         "today": await model_counts(db, admin.org),
     }
 
@@ -400,3 +430,44 @@ async def charge_detail(admin: _Admin, request_id: str) -> _Result:
     if not rows or rows[0].status not in ("settled", "unpriced", "pending"):
         raise HTTPException(404, "unknown_transaction")
     return reports.charge(rows[0])
+
+
+@router.get("/costs/exceptions", openapi_extra=_META)
+async def outstanding(admin: _Admin, limit: _Limit = 100, offset: _Offset = 0) -> _Result:
+    """List missing prices and unresolved reservations older than fifteen minutes."""
+    await admin.require("cost.read")
+    rows: Final = await exceptions(admin.store.gateway_reader(), admin.org, limit, offset)
+    return {"rows": tuple(reports.charge(row) for row in rows)}
+
+
+@router.get("/costs/transactions/{request_id}/corrections", openapi_extra=_META)
+async def correction_log(admin: _Admin, request_id: Identifier) -> _Result:
+    """Read the immutable before and after values of prior corrections."""
+    await admin.require("cost.read")
+    return {"rows": await history(admin.store.gateway_reader(), admin.org, request_id)}
+
+
+@router.post("/costs/transactions/{request_id}/corrections", openapi_extra=_META)
+async def correct(admin: _Admin, request_id: Identifier, body: Correction) -> Settings:
+    """Record evidence and atomically update a stale, unpriced, or disputed transaction."""
+    await admin.require("cost.read")
+    caller: Final = await admin.require("cost.reconcile")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        return await repair(db, admin.org, request_id, caller.litellm_user_id, body)
+
+
+class Rescan(Contract):
+    request_id: Identifier
+
+
+@router.post("/costs/reconcile", openapi_extra=_META)
+async def rescan(admin: _Admin, body: Rescan) -> _Result:
+    """Recheck spend receipts by organization and logical request, including old receipts."""
+    await admin.require("cost.read")
+    await admin.require("cost.reconcile")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        changed: Final = await reconcile(db, admin.org, request_id=body.request_id)
+        current: Final = await entries(db, admin.org, request_id=body.request_id)
+        if not current:
+            raise HTTPException(404, "unknown_request")
+        return {"changed": changed, "row": reports.charge(current[0])}

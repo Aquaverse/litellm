@@ -78,3 +78,118 @@ def test_empty_member_list_and_disabled_default_are_not_valid_catalogs() -> None
         Catalog(default="m", models=(ModelRule(model="m", name="test", members=()),))
     with pytest.raises(ValidationError):
         Catalog(default="m", models=(ModelRule(model="m", name="test", enabled=False),))
+
+
+def test_provider_cannot_change_destination_key_org_or_upstream_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import secrets
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import Provider, Providers
+
+    secret: Final = secrets.token_hex(24)
+    monkeypatch.setenv("TENANT_PROVIDER", secret)
+    item: Final = Provider(
+        name="internal",
+        provider_id="p",
+        protocol="openai",
+        endpoint="https://inference.example.org/v1",
+        credential="TENANT_PROVIDER",
+    )
+    monkeypatch.setenv(
+        "ASKPEPIO_PROVIDER_APPROVALS",
+        json.dumps(
+            [
+                {
+                    "org_id": "org",
+                    "protocol": "openai",
+                    "endpoint": item.endpoint,
+                    "credential": item.credential,
+                    "models": {"mini": "private-mini"},
+                    "version": "v1",
+                }
+            ]
+        ),
+    )
+    directory: Final = Providers(items=(item,))
+    model: Final = ModelRule(model="mini", name="Mini", provider_id="p", code="private-mini")
+    route: Final = directory.route("org", model)
+    assert secret not in str(route.router_config())
+    assert "os.environ/TENANT_PROVIDER" in str(route.router_config())
+    assert "openai/private-mini" in str(route.router_config())
+    with pytest.raises(HTTPException, match="not_approved"):
+        directory.route("other", model)
+    with pytest.raises(HTTPException, match="model_not_approved"):
+        directory.route("org", model.model_copy(update={"code": "other"}))
+    with pytest.raises(HTTPException, match="not_approved"):
+        item.model_copy(update={"credential": "ANOTHER_PROVIDER"}).approval("org")
+    with pytest.raises(HTTPException, match="not_approved"):
+        item.model_copy(update={"endpoint": "https://other.example.org"}).approval("org")
+    for url in (
+        "https://name@example.org",
+        "http://example.org",
+        "https://example.org/v1?x",
+        "https://example.org/../x",
+    ):
+        with pytest.raises(ValidationError):
+            Provider.model_validate({**item.model_dump(), "endpoint": url})
+    monkeypatch.delenv("TENANT_PROVIDER")
+    with pytest.raises(HTTPException, match="unavailable"):
+        directory.route("org", model)
+
+
+def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() -> None:
+    import base64
+    import io
+    import json
+    import zipfile
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import File, expand, extract
+
+    buf: Final = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", "<doc><p><r><t>星辰</t></r><r><t> 计划</t></r></p></doc>")
+    encoded: Final = base64.b64encode(buf.getvalue()).decode()
+    payload: Final = {
+        "model": "mini",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "text", "text": "b"},
+                    {"type": "file", "file": {"filename": "info.docx", "file_data": encoded}},
+                ],
+            }
+        ],
+    }
+    expanded, layout = expand(json.dumps(payload).encode())
+    parsed: Final = Chat.model_validate(expanded)
+    assert layout.attachments == {1} and layout.indexes == (0, 0)
+    assert parsed.messages[0].content == "ab"
+    assert parsed.messages[1].content == "info.docx\n星辰 计划"
+    assert encoded not in str(expanded)
+    policy: Final = Privacy(keywords=(Keyword(rule_id="r", term="星辰计划", action="block"),))
+    assert protect((("attachment", parsed.messages[1].content),), policy, Preferences()).blocked
+    sheet: Final = io.BytesIO()
+    with zipfile.ZipFile(sheet, "w") as z:
+        z.writestr("xl/sharedStrings.xml", "<sst><si><t>internal@test.org</t></si></sst>")
+        z.writestr("xl/worksheets/sheet1.xml", '<sheet><row><c t="s"><v>0</v></c></row></sheet>')
+    value: Final = extract(File(filename="data.xlsx", file_data=base64.b64encode(sheet.getvalue()).decode()))
+    assert value == "data.xlsx\ninternal@test.org"
+    protected: Final = protect((("attachment", value),), Privacy(scope="attachments"), Preferences())
+    assert "internal@test.org" not in protected.texts[0] and protected.hits[0].category == "EMAIL"
+
+
+def test_unreadable_or_remote_attachments_never_fall_back_to_original_content() -> None:
+    import base64
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import File, expand, extract
+
+    for name in ("x.docx", "x.xlsm", "x.exe", "x.pdf"):
+        with pytest.raises(HTTPException):
+            extract(File(filename=name, file_data=base64.b64encode(b"invalid").decode()))
+    url: Final = {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}}
+    body: Final = {"messages": [{"role": "user", "content": [url]}]}
+    with pytest.raises(HTTPException, match="inline_image_required"):
+        expand(json.dumps(body).encode())

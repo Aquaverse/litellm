@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,8 +22,10 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
+from .gateway_files import Layout, expand
 from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
 from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source, protect
+from .gateway_providers import ProviderRoute, Providers
 from .store import PrismaAskPepioStore
 
 
@@ -52,7 +55,12 @@ async def allowed_models(auth: UserAPIKeyAuth) -> frozenset[str] | None:
     settings: Final = await revision(db, org, "models")
     if not settings.version:
         return frozenset()
-    return frozenset(m.model for m in Catalog.model_validate(settings.payload).models if m.allows(identity.member_id))
+    providers: Final = Providers.model_validate((await revision(db, org, "providers")).payload)
+    return frozenset(
+        m.model
+        for m in Catalog.model_validate(settings.payload).models
+        if m.allows(identity.member_id) and providers.available(org, m)
+    )
 
 
 class Message(Contract):
@@ -87,6 +95,7 @@ class Managed:
     store: PrismaAskPepioStore = field(repr=False)
     key: str = field(repr=False)
     preference_key: str | None
+    route: ProviderRoute | None
     output_limit: int | None = None
 
     def sanitized(self) -> Mapping[str, object]:
@@ -157,7 +166,11 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
     if current(request):
         raise HTTPException(403, "managed_routing_retry")
     try:
-        chat: Final = Chat.model_validate_json(await request.body())
+        raw: Final = await request.body()
+        if len(raw) > 12_000_000:
+            raise HTTPException(413, "managed_payload_too_large")
+        fields, layout = await asyncio.to_thread(expand, raw)
+        chat: Final = Chat.model_validate(fields)
     except ValidationError as exc:
         raise HTTPException(422, "managed_text_chat_required") from exc
     result: Final = await admit(
@@ -166,12 +179,15 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
         auth.api_key or auth.token or "",
         chat,
         request.headers.get("x-askpepio-context"),
+        layout=layout,
     )
     request.state.enterprise_admission = result  # rebind-ok: retain request-local restore map
     return result
 
 
-async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None) -> Managed:
+async def admit(
+    store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None, *, layout: Layout | None = None
+) -> Managed:
     call_id: Final = str(uuid4())
     async with store.gateway_transaction(org) as db:
         owner, context = await resolve(db, org, key, context_id)
@@ -181,21 +197,34 @@ async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, cont
             raise HTTPException(403, "gateway_not_configured")
         catalog: Final = Catalog.model_validate(model_config.payload)
         model: Final = next((m for m in catalog.models if m.model == chat.model), None)
+        directory: Final = await revision(db, org, "providers") if model and model.provider_id else Settings()
+        route: Final = (
+            Providers.model_validate(directory.payload).route(org, model)
+            if model and model.provider_id and model.allows(owner.member_id)
+            else None
+        )
         privacy: Final = Privacy.model_validate(policy.payload)
         pref_key: Final = context.preference_key() if context else None
         saved: Final = await revision(db, org, pref_key) if pref_key else Settings()
         prefs: Final = Preferences.model_validate(saved.payload)
-        digest: Final = hashlib.sha256(
-            json.dumps(
-                [m.model_dump() for m in chat.messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            ).encode()
-        ).hexdigest()
+        digest: Final = (
+            layout.digest
+            if layout
+            else hashlib.sha256(
+                json.dumps(
+                    [m.model_dump() for m in chat.messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+        )
         if context and context.messages_sha256 and context.messages_sha256 != digest:
             raise HTTPException(403, "source_mismatch")
-        if context and any(i < 0 or i >= len(chat.messages) for i in context.attachments):
+        count: Final = layout.count if layout else len(chat.messages)
+        if context and any(i < 0 or i >= count for i in context.attachments):
             raise HTTPException(422, "invalid_attachment_index")
         sources: Final[tuple[Source, ...]] = tuple(
-            ("attachment" if i in context.attachments else "body")
+            "attachment"
+            if layout and i in layout.attachments
+            else ("attachment" if (layout.indexes[i] if layout else i) in context.attachments else "body")
             if context and context.messages_sha256
             else ("attachment" if privacy.scope == "attachments" or prefs.attachment_opt_in else "body")
             for i in range(len(chat.messages))
@@ -244,7 +273,14 @@ async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, cont
             amount=None,
             usage=None,
             snapshot=Snapshot(
-                rate=rate, model_name=model.name if model else chat.model, catalog_version=model_config.version
+                rate=rate,
+                model_name=model.name if model else chat.model,
+                catalog_version=model_config.version,
+                provider_id=route.provider.provider_id if route else None,
+                provider_name=route.provider.name if route else None,
+                provider_version=directory.version if route else None,
+                approval_version=route.version if route else None,
+                upstream_code=route.code if route else None,
             ),
             audit={
                 "scope": privacy.scope,
@@ -253,6 +289,7 @@ async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, cont
                 "check_ms": elapsed,
                 "effective": effective,
                 "source_verified": bool(context and context.messages_sha256),
+                "inline_attachments": len(layout.attachments) if layout else 0,
                 "reason": reason,
                 "outcome": "blocked" if protected.blocked else outcome,
                 "sources": sorted({hit.source for hit in protected.hits}),
@@ -273,5 +310,6 @@ async def admit(store: PrismaAskPepioStore, org: str, key: str, chat: Chat, cont
         store,
         key,
         pref_key,
+        route,
         rate.output_limit if rate and not bound else None,
     )
