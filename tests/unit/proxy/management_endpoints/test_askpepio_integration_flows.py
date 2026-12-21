@@ -966,13 +966,37 @@ class TestAskPepioFullLifecycleIntegration:
                 return str(resp.json()["access_token"])
 
             m_tok: Final = await _provision_token(instance_id=None, scope="member.provision")
-            assert (
-                await client.put(
-                    f"/management/v1/askpepio/organizations/{ORG_ID}/members/{MEMBER_ID}",
-                    headers={"Authorization": f"Bearer {m_tok}", "Idempotency-Key": "int-mbr", "X-Request-ID": "r5"},
-                    json={"team_id": None},
-                )
-            ).status_code == 200
+            h.store.users[MEMBER_ID] = UserRecord(user_id=MEMBER_ID, user_role="internal_user")
+            member_url: Final = f"/management/v1/askpepio/organizations/{ORG_ID}/members/{MEMBER_ID}"
+            headers: Final = {"Authorization": f"Bearer {m_tok}", "Idempotency-Key": "int-mbr", "X-Request-ID": "r5"}
+            rejected: Final = await client.put(
+                member_url, headers={**headers, "Idempotency-Key": "foreign-key"}, json={"legacy_key_id": tpl_hash}
+            )
+            assert rejected.status_code == 409, rejected.text
+            assert h.store.users[MEMBER_ID].organization_id is None
+            assert (MEMBER_ID, ORG_ID) not in h.store.org_memberships
+            old_key: Final = h.store.tokens[legacy_id]
+            h.store.org_memberships[(MEMBER_ID, ORG_ID)] = OrganizationMembershipRecord(
+                user_id=MEMBER_ID, organization_id=ORG_ID, user_role="org_admin"
+            )
+            protected: Final = await client.put(
+                member_url, headers={**headers, "Idempotency-Key": "admin-role"}, json={"legacy_key_id": legacy_id}
+            )
+            assert protected.status_code == 409, protected.text
+            assert h.store.org_memberships.pop((MEMBER_ID, ORG_ID)).user_role == "org_admin"
+            for _ in range(2):
+                migrated: Final = await client.put(member_url, headers=headers, json={"legacy_key_id": legacy_id})
+                assert migrated.status_code == 200, migrated.text
+                assert migrated.json()["legacy_key_verified"] is True
+            regular: Final = await client.put(
+                member_url, headers={**headers, "Idempotency-Key": "plain-member"}, json={"team_id": None}
+            )
+            assert regular.status_code == 200, regular.text
+            assert regular.json()["legacy_key_verified"] is False
+            assert h.store.users[MEMBER_ID].organization_id == ORG_ID
+            assert h.store.org_memberships[(MEMBER_ID, ORG_ID)].user_role == "internal_user"
+            assert h.store.tokens[legacy_id] == old_key
+            assert not h.store.instance_bindings
 
             raw_a, key_a = _new_sk_key()
             raw_a2, key_a2 = _new_sk_key()
@@ -988,6 +1012,8 @@ class TestAskPepioFullLifecycleIntegration:
                     json={"key": raw_a, "key_id": key_a, "template_ref": "open-sol"},
                 )
             ).status_code == 200
+            assert h.store.tokens[legacy_id] == old_key
+            assert legacy_id not in h.store.instance_bindings
             assert (
                 await client.put(
                     f"/management/v1/askpepio/organizations/{ORG_ID}/members/{MEMBER_ID}/instances/{INST_B}/key",

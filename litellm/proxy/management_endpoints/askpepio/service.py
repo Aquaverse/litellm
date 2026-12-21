@@ -175,6 +175,32 @@ def _master_caller(now: datetime) -> AuthenticatedMgmtCaller:
     )
 
 
+async def _verify_legacy_member(
+    store: AskPepioStore, org_id: str, user: UserRecord | None, body: MemberProvisionRequest, key_id: str
+) -> None:
+    conflict: Final = AskPepioAuthError(
+        status_code=409,
+        error="legacy_key_conflict",
+        description="Cannot verify a standalone shared key for this member",
+    )
+    if user is None or user.user_role not in (None, "internal_user"):
+        raise conflict
+    if body.team_id is not None or body.models is not None:
+        raise conflict
+    if user.metadata.get("askpepio_member_status") == "disabled" or user.metadata.get("askpepio_risk_blocked") is True:
+        raise AskPepioAuthError(status_code=403, error="member_disabled", description="Member disabled")
+    membership: Final = await store.get_organization_membership(user_id=user.user_id, organization_id=org_id)
+    if membership is not None and membership.user_role not in (None, "internal_user"):
+        raise conflict
+    legacy: Final = await store.get_verification_token_by_hash(token=key_id)
+    if legacy is None or legacy.user_id != user.user_id or legacy.organization_id not in (None, org_id):
+        raise conflict
+    if legacy.team_id is not None or legacy.metadata.get("askpepio_instance_id") is not None:
+        raise conflict
+    if await store.get_instance_binding_by_key_id(key_id=key_id) is not None:
+        raise conflict
+
+
 class AskPepioService:
     """Implements all AskPepio control-plane resource, projection, revocation, and usage operations."""
 
@@ -590,15 +616,21 @@ class AskPepioService:
         )
 
         async def _execute() -> MemberProvisionResponse:
-            existing_user: Final = await self._store.get_user(user_id=member_id)
+            async with self._store.member_key_transaction(member_id) as store:
+                return await _provision(store)
+
+        async def _provision(store: AskPepioStore) -> MemberProvisionResponse:
+            existing_user: Final = await store.get_user(user_id=member_id)
             if existing_user is not None and existing_user.organization_id not in (org_id, None):
                 raise AskPepioAuthError(
                     status_code=409,
                     error="member_org_conflict",
                     description="Member belongs to a different organization",
                 )
+            if body.legacy_key_id is not None:
+                await _verify_legacy_member(store, org_id, existing_user, body, body.legacy_key_id)
             if body.team_id is not None:
-                team: Final = await self._store.get_team(team_id=body.team_id)
+                team: Final = await store.get_team(team_id=body.team_id)
                 if team is None:
                     raise AskPepioAuthError(status_code=404, error="team_not_found", description="Team not found")
                 if team.organization_id != org_id:
@@ -607,7 +639,7 @@ class AskPepioService:
                         error="team_org_mismatch",
                         description="Team does not belong to target organization",
                     )
-            await self._store.upsert_user(
+            await store.upsert_user(
                 UserUpsertInput(
                     user_id=member_id,
                     organization_id=org_id,
@@ -616,17 +648,18 @@ class AskPepioService:
                     models=body.models,
                 )
             )
-            await self._store.upsert_organization_membership(
+            await store.upsert_organization_membership(
                 user_id=member_id,
                 organization_id=org_id,
                 user_role="internal_user",
             )
             if body.team_id is not None:
-                await self._store.upsert_team_membership(user_id=member_id, team_id=body.team_id)
+                await store.upsert_team_membership(user_id=member_id, team_id=body.team_id)
             return MemberProvisionResponse(
                 organization_id=org_id,
                 user_id=member_id,
                 role="internal_user",
+                legacy_key_verified=body.legacy_key_id is not None,
                 team_id=body.team_id,
             )
 
@@ -636,7 +669,7 @@ class AskPepioService:
             action=f"member.provision:{member_id}",
             idempotency_key=idempotency_key,
             x_request_id=x_request_id,
-            payload=body,
+            payload=body if body.legacy_key_id else {"team_id": body.team_id, "models": body.models},
             response_model=MemberProvisionResponse,
             work=_execute,
         )

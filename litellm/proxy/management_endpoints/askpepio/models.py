@@ -736,6 +736,7 @@ class MemberProvisionRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    legacy_key_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", repr=False)
     team_id: str | None = None
     models: tuple[str, ...] | None = None
 
@@ -748,6 +749,7 @@ class MemberProvisionResponse(BaseModel):
     organization_id: str
     user_id: str
     role: str
+    legacy_key_verified: bool = False
     team_id: str | None = None
 
 
