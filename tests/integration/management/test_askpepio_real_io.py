@@ -1091,6 +1091,12 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
         "model": "demo",
         "store": False,
         "stream": True,
+        "metadata": {
+            "session_id": "private-session",
+            "user_api_key_user_id": "bob",
+            "turn_off_message_logging": False,
+            "context": {"contact": text},
+        },
         "tool_choice": "auto",
         "tools": [
             {"type": "function", "function": {"name": "lookup", "description": text, "parameters": {"type": "object"}}}
@@ -1109,6 +1115,7 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
         await admit(store, "org", "wrong", chat, None, layout=layout)
     managed: Final = await admit(store, "org", "bound", chat, None, layout=layout)
     outbound: Final = {**body, **managed.sanitized()}
+    assert outbound["metadata"] == {"turn_off_message_logging": True}
     assert text not in json.dumps(outbound)
     assert outbound["tool_choice"] == "auto"
     assert managed.messages[-1].tool_call_id == "call_1"
@@ -1119,4 +1126,5 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
     assert json.loads(managed.messages[1].tool_calls[0].function.arguments) == {"q": alias}
     audit: Final = await db.query_raw('SELECT audit FROM "AskPepio_GatewayCall" WHERE call_id=$1', managed.call_id)
     assert audit[0]["audit"]["count"] == 4
+    assert "private-session" not in json.dumps(audit)
     assert text not in json.dumps(audit)

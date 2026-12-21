@@ -195,7 +195,10 @@ def test_unreadable_or_remote_attachments_never_fall_back_to_original_content() 
         expand(json.dumps(body).encode())
 
 
-def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion() -> None:
+@pytest.mark.parametrize("metadata", [None, {}, {"session_id": "private-session", "context": {"turn": 1}}])
+def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion(
+    metadata: dict[str, object] | None,
+) -> None:
     import json
 
     from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
@@ -208,6 +211,7 @@ def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion(
         "model": "demo",
         "stream": True,
         "store": False,
+        "metadata": metadata,
         "reasoning_effort": "low",
         "stream_options": {"include_usage": True},
         "tools": [
@@ -229,13 +233,16 @@ def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion(
     assert chat.messages[2].tool_call_id == "call_2"
     assert chat.messages[3].content == "first"
     assert chat.model_dump(mode="json", exclude_none=True)["tools"] == body["tools"]
+    assert "metadata" not in chat.model_dump()
+    assert "private-session" not in repr(chat)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("extra", "diagnostic"),
     [
-        ({"metadata": {"private-name": "private-value"}}, "path=metadata reason=extra_forbidden"),
+        ({"prompt_cache_key": "private-value"}, "path=prompt_cache_key reason=extra_forbidden"),
+        ({"metadata": "private-value"}, "path=metadata reason=dict_type"),
         ({"private-name\nforged": "private-value"}, "path=? reason=extra_forbidden"),
         ({"messages": [{"role": "assistant", "content": None}]}, "path=messages.0 reason=missing_content"),
         (
@@ -278,6 +285,9 @@ async def test_managed_rejection_logs_only_safe_fields(
     "extra",
     [
         {"store": True},
+        {"metadata": ["invalid"]},
+        {"metadata": {}, "litellm_metadata": {"turn_off_message_logging": False}},
+        {"metadata": {}, "api_base": "override"},
         {"api_key": "override"},
         {"user_config": {}},
         {"tools": [{"type": "web_search"}]},

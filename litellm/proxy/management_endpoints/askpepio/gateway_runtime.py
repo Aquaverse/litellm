@@ -71,6 +71,7 @@ class Chat(Contract):
     model: str = Field(min_length=1, max_length=256)
     stream: bool = False
     store: Literal[False] = False
+    metadata: Mapping[str, object] | None = Field(default=None, exclude=True, repr=False)
     frequency_penalty: float | None = None
     presence_penalty: float | None = None
     seed: int | None = None
@@ -197,7 +198,7 @@ _LOG_FIELDS: Final = (
     | frozenset(
         """
     type function arguments parameters description strict id text image_url url detail file filename file_data
-    include_usage include_obfuscation metadata prompt_cache_key prompt_cache_retention stop response_format
+    include_usage include_obfuscation prompt_cache_key prompt_cache_retention stop response_format
     user service_tier priority reasoning reasoning_details thinking enable_thinking chat_template_kwargs
     cache_control tool_stream extra_body extra_content safety_identifier api_base api_key
     """.split()
