@@ -1,146 +1,132 @@
-"""Organization-owned provider bindings constrained by an operator's route approvals."""
+"""Public catalog and price snapshots from the active LiteLLM router."""
 
 from __future__ import annotations
 
 import hashlib
 import os
-import re
-from collections.abc import Mapping
-from functools import lru_cache
-from typing import Final, Literal, Self
-from urllib.parse import urlsplit
+from decimal import ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, TypeAdapter, ValidationError
 
-from .gateway_policy import Catalog, Contract, Identifier, ModelRule
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
 
+from .gateway_policy import Contract, ModelRule, Rate
 
-class Destination(Contract):
-    protocol: Literal["openai", "anthropic", "gemini"]
-    endpoint: str = Field(min_length=9, max_length=512)
-    credential: str = Field(pattern=r"^[A-Z_][A-Z_0-9]{0,79}$")
+if TYPE_CHECKING:
+    from litellm.router import Router
 
-    @model_validator(mode="after")
-    def https(self) -> Self:
-        if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._~-]+)*/?", self.endpoint):
-            raise ValueError("Expected an HTTPS base URL without credentials, query, or fragment")
-        url: Final = urlsplit(self.endpoint)
-        if not url.hostname or url.port == 0 or set(url.path.split("/")) & {".", ".."}:
-            raise ValueError("Invalid provider URL")
-        return self
+_FX: Final[TypeAdapter[Decimal]] = TypeAdapter(
+    Annotated[Decimal, Field(gt=0, le=1000, decimal_places=6, allow_inf_nan=False)]
+)
 
 
-class Approval(Destination):
-    org_id: str
-    version: Identifier
-    models: Mapping[str, str]
-
-
-@lru_cache(maxsize=1)
-def _approvals(raw: str) -> tuple[Approval, ...]:
+def usd_cny_rate() -> Decimal:
     try:
-        return TypeAdapter(tuple[Approval, ...]).validate_json(raw)
+        return _FX.validate_python(os.getenv("ASKPEPIO_USD_CNY_RATE", "7.2"))
     except ValidationError:
-        raise HTTPException(503, "invalid_provider_approvals") from None
+        raise HTTPException(503, "invalid_usd_cny_rate") from None
 
 
-def approvals_for(org: str) -> tuple[Approval, ...]:
-    return tuple(a for a in _approvals(os.getenv("ASKPEPIO_PROVIDER_APPROVALS", "[]")) if a.org_id == org)
+def live_router() -> Router | None:
+    from litellm.proxy import proxy_server
+
+    return proxy_server.llm_router
 
 
-class Provider(Destination):
-    provider_id: Identifier
-    name: str = Field(min_length=1, max_length=180)
+class Provider(Contract):
+    provider_id: str
+    name: str
+    protocol: str
+    endpoint: str
+    credential: str = Field(repr=False)
     enabled: bool = True
-
-    def approval(self, org: str) -> Approval:
-        rules: Final = approvals_for(org)
-        matches: Final = tuple(
-            rule
-            for rule in rules
-            if (rule.org_id, rule.protocol, rule.endpoint, rule.credential)
-            == (org, self.protocol, self.endpoint, self.credential)
-        )
-        if len(matches) != 1:
-            raise HTTPException(403, "provider_not_approved")
-        if not os.getenv(self.credential, "").strip():
-            raise HTTPException(503, "provider_credential_unavailable")
-        return matches[0]
 
 
 class Providers(Contract):
-    items: tuple[Provider, ...] = Field(default=(), max_length=100)
+    """Existing bindings constrain routing until the corresponding LiteLLM deployments match."""
 
-    @model_validator(mode="after")
-    def unique(self) -> Self:
-        names: Final = frozenset(p.name.strip().casefold() for p in self.items)
-        if "" in names or len(names) != len(self.items) or len({p.provider_id for p in self.items}) != len(self.items):
-            raise ValueError("Expected distinct provider IDs and names")
-        return self
+    items: tuple[Provider, ...] = ()
 
-    def lookup(self, key: str) -> Provider:
-        for item in self.items:
-            if item.provider_id == key:
-                return item
-        raise HTTPException(422, "unknown_provider")
-
-    def verify(self, org: str, catalog: Catalog | None) -> None:
-        for item in self.items:
-            if item.enabled:
-                item.approval(org)
-        if catalog:
-            for model in catalog.models:
-                if model.provider_id and self.lookup(model.provider_id).enabled:
-                    self.route(org, model)
-
-    def available(self, org: str, model: ModelRule) -> bool:
+    def available(self, model: ModelRule) -> bool:
         if not model.provider_id:
             return True
-        try:
-            self.route(org, model)
-        except HTTPException:
+        supplier: Final = next((p for p in self.items if p.provider_id == model.provider_id), None)
+        router: Final = live_router()
+        if not router or not model.code:
             return False
-        return True
+        if not supplier or not supplier.enabled:
+            return False
+        deployments: Final = router.registry().deployments(model.model, source="routable")
+        return bool(deployments) and all(self._matches(supplier, model.code, d["litellm_params"]) for d in deployments)
 
-    def route(self, org: str, model: ModelRule) -> ProviderRoute:
-        item: Final = self.lookup(model.provider_id or "")
-        if not item.enabled:
-            raise HTTPException(403, "provider_disabled")
-        approval: Final = item.approval(org)
-        if not model.code or approval.models.get(model.model) != model.code:
-            raise HTTPException(403, "provider_model_not_approved")
-        identity: Final = (org, item.provider_id, approval.version, model.model, model.code)
-        return ProviderRoute(
-            provider=item,
-            version=approval.version,
-            code=model.code,
-            group=model.model,
-            deployment_id=hashlib.sha256(repr(identity).encode()).hexdigest(),
+    @staticmethod
+    def _matches(supplier: Provider, code: str, params: object) -> bool:
+        values: Final = as_str_mapping(params)
+        if not values:
+            return False
+        endpoint: Final = values.get("api_base") or values.get("base_url")
+        if not isinstance(endpoint, str) or endpoint.rstrip("/") != supplier.endpoint.rstrip("/"):
+            return False
+        return values.get("model") == f"{supplier.protocol}/{code}" and values.get("custom_llm_provider") in (
+            None,
+            supplier.protocol,
         )
 
 
-class ProviderRoute(Contract):
-    provider: Provider
-    version: str
-    code: str
-    group: str
-    deployment_id: str
+class RouterModel(Contract):
+    model: str
+    providers: tuple[str, ...] = ()
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    rate: Rate | None = None
+    variable_price: bool = False
 
-    def router_config(self) -> Mapping[str, object]:
-        # LiteLLM resolves the environment reference inside the private router.
-        return {
-            "model_list": [
-                {
-                    "model_name": self.group,
-                    "model_info": {"id": self.deployment_id},
-                    "litellm_params": {
-                        "model": f"{self.provider.protocol}/{self.code}",
-                        "api_base": self.provider.endpoint,
-                        "api_key": "os.environ/" + self.provider.credential,
-                    },
-                }
-            ],
-            "num_retries": 0,
-            "cache_responses": False,
-        }
+
+def _per_million(cost: float, fx: Decimal) -> Decimal:
+    return (Decimal(str(cost)) * fx * 1_000_000).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+
+
+def router_model(name: str, fx: Decimal) -> RouterModel:
+    router: Final = live_router()
+    if not router:
+        return RouterModel(model=name)
+    registry: Final = router.registry()
+    info: Final = registry.group(name, field="info")
+    if not info:
+        return RouterModel(model=name)
+    model: Final = RouterModel(
+        model=name,
+        providers=tuple(sorted(set(info.providers))),
+        max_input_tokens=coerce_token_limit(info.max_input_tokens),
+        max_output_tokens=coerce_token_limit(info.max_output_tokens),
+    )
+    deployments: Final = registry.group(name, field="deployment_model_info")
+    if not deployments or any(
+        not entry or entry.get("input_cost_per_token") is None or entry.get("output_cost_per_token") is None
+        for entry in deployments
+    ):
+        return model
+    prices: Final = frozenset(
+        (p.costs["input_cost_per_token"], p.costs["output_cost_per_token"])
+        for p in info.deployment_pricing
+        if "input_cost_per_token" in p.costs and "output_cost_per_token" in p.costs
+    )
+    if not prices or any(min(pair) < 0 for pair in prices):
+        return model
+    # The deployment is selected after admission. Reserve the highest base price and settle from the receipt.
+    prompt: Final = _per_million(max(pair[0] for pair in prices), fx)
+    completion: Final = _per_million(max(pair[1] for pair in prices), fx)
+    if max(prompt, completion) > 1_000_000:
+        return model
+    identity: Final = (name, fx, prompt, completion, model.providers, model.max_input_tokens, model.max_output_tokens)
+    rate: Final = Rate(
+        version="litellm-" + hashlib.sha256(repr(identity).encode()).hexdigest()[:24],
+        provider=", ".join(model.providers)[:180] or "LiteLLM",
+        input_price=prompt,
+        output_price=completion,
+        input_limit=model.max_input_tokens,
+        output_limit=model.max_output_tokens,
+    )
+    return model.model_copy(update={"rate": rate, "variable_price": len(prices) > 1})

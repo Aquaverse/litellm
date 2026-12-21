@@ -11,7 +11,7 @@ from pydantic import Field, field_validator
 from .config import load_askpepio_config
 from .gateway_ledger import revision
 from .gateway_policy import Catalog, Contract, Privacy, Revision
-from .gateway_providers import Providers
+from .gateway_providers import Providers, live_router
 from .jwt_verifier import AskPepioAuthError
 from .key_projection import RouterModelCatalogProvider, intersect_models
 from .models import SETUP_SCOPES, AdminGrantRecord, OrganizationMembershipRecord
@@ -52,9 +52,7 @@ async def membership_for(
 
 
 def router_catalog() -> RouterModelCatalogProvider:
-    from litellm.proxy import proxy_server
-
-    return RouterModelCatalogProvider(proxy_server.llm_router)
+    return RouterModelCatalogProvider(live_router())
 
 
 async def candidates(store: PrismaAskPepioStore, org: str, router: RouterModelCatalogProvider) -> tuple[str, ...]:
@@ -90,7 +88,7 @@ async def readiness(store: PrismaAskPepioStore, org: str, scopes: frozenset[str]
     unavailable: Final = tuple(
         m.model
         for m in (catalog.models if catalog else ())
-        if m.enabled and (m.model not in eligible or not directory.available(org, m))
+        if m.enabled and (m.model not in eligible or not directory.available(m))
     )
     return {
         "enabled": True,

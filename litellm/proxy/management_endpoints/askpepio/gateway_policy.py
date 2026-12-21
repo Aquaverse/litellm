@@ -142,8 +142,8 @@ class Rate(Contract):
     provider: str = Field(min_length=1, max_length=180)
     input_price: Decimal = Field(ge=0, le=1000000, decimal_places=6)
     output_price: Decimal = Field(ge=0, le=1000000, decimal_places=6)
-    input_limit: int = Field(gt=0, le=10000000)
-    output_limit: int = Field(gt=0, le=10000000)
+    input_limit: int | None = Field(gt=0)
+    output_limit: int | None = Field(gt=0)
 
     def price(self, prompt: int, completion: int) -> int:
         return int(

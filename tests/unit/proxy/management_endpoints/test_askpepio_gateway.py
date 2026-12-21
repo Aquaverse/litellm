@@ -80,61 +80,85 @@ def test_empty_member_list_and_disabled_default_are_not_valid_catalogs() -> None
         Catalog(default="m", models=(ModelRule(model="m", name="test", enabled=False),))
 
 
-def test_provider_cannot_change_destination_key_org_or_upstream_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    import json
-    import secrets
-
+def test_legacy_binding_requires_matching_litellm_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.askpepio.gateway_providers import Provider, Providers
 
-    secret: Final = secrets.token_hex(24)
-    monkeypatch.setenv("TENANT_PROVIDER", secret)
     item: Final = Provider(
-        name="internal",
-        provider_id="p",
-        protocol="openai",
-        endpoint="https://inference.example.org/v1",
-        credential="TENANT_PROVIDER",
-    )
-    monkeypatch.setenv(
-        "ASKPEPIO_PROVIDER_APPROVALS",
-        json.dumps(
-            [
-                {
-                    "org_id": "org",
-                    "protocol": "openai",
-                    "endpoint": item.endpoint,
-                    "credential": item.credential,
-                    "models": {"mini": "private-mini"},
-                    "version": "v1",
-                }
-            ]
-        ),
+        name="internal", provider_id="p", protocol="openai", endpoint="https://example.org/v1", credential="OLD_REF"
     )
     directory: Final = Providers(items=(item,))
     model: Final = ModelRule(model="mini", name="Mini", provider_id="p", code="private-mini")
-    route: Final = directory.route("org", model)
-    assert secret not in str(route.router_config())
-    assert "os.environ/TENANT_PROVIDER" in str(route.router_config())
-    assert "openai/private-mini" in str(route.router_config())
-    with pytest.raises(HTTPException, match="not_approved"):
-        directory.route("other", model)
-    with pytest.raises(HTTPException, match="model_not_approved"):
-        directory.route("org", model.model_copy(update={"code": "other"}))
-    with pytest.raises(HTTPException, match="not_approved"):
-        item.model_copy(update={"credential": "ANOTHER_PROVIDER"}).approval("org")
-    with pytest.raises(HTTPException, match="not_approved"):
-        item.model_copy(update={"endpoint": "https://other.example.org"}).approval("org")
-    for url in (
-        "https://name@example.org",
-        "http://example.org",
-        "https://example.org/v1?x",
-        "https://example.org/../x",
-    ):
-        with pytest.raises(ValidationError):
-            Provider.model_validate({**item.model_dump(), "endpoint": url})
-    monkeypatch.delenv("TENANT_PROVIDER")
-    with pytest.raises(HTTPException, match="unavailable"):
-        directory.route("org", model)
+    deployment: Final = {
+        "model_name": "mini",
+        "litellm_params": {"model": "openai/private-mini", "api_base": item.endpoint, "api_key": "local"},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment]))
+    assert directory.available(model)
+    assert not directory.available(model.model_copy(update={"code": "different"}))
+    assert not Providers(items=(item.model_copy(update={"enabled": False}),)).available(model)
+    other: Final = {
+        "model_name": "mini",
+        "litellm_params": {
+            "model": "openai/private-mini",
+            "api_base": "https://other.example.org/v1",
+            "api_key": "local",
+        },
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment, other]))
+    assert not directory.available(model)
+    assert directory.available(ModelRule(model="mini", name="Mini"))
+
+
+def test_router_group_prices_distinguish_free_missing_and_multiple_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import router_model, usd_cny_rate
+
+    monkeypatch.delenv("ASKPEPIO_USD_CNY_RATE", raising=False)
+    fx: Final = usd_cny_rate()
+    assert fx == Decimal("7.2")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": "openai/test-catalog-" + suffix, "api_key": "local"},
+                "model_info": {}
+                if prompt is None
+                else {
+                    "input_cost_per_token": prompt,
+                    "output_cost_per_token": completion,
+                },
+            }
+            for group, suffix, prompt, completion in (
+                ("multi", "one", 2e-6, 3e-6),
+                ("multi", "two", 1e-6, 4e-6),
+                ("free", "three", 0.0, 0.0),
+                ("mixed", "four", 1e-6, 2e-6),
+                ("mixed", "five", None, None),
+            )
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    multi: Final = router_model("multi", fx)
+    assert multi.variable_price and multi.rate
+    assert (multi.rate.input_price, multi.rate.output_price) == (Decimal("14.4"), Decimal("28.8"))
+    free: Final = router_model("free", fx)
+    assert free.rate and free.rate.price(100, 100) == 0
+    assert router_model("mixed", fx).rate is None
+    assert router_model("absent", fx).rate is None
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity", "invalid", "0.0000001"])
+def test_invalid_conversion_is_not_silently_applied(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import usd_cny_rate
+
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", value)
+    with pytest.raises(HTTPException, match="invalid_usd_cny_rate"):
+        usd_cny_rate()
 
 
 def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() -> None:

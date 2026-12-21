@@ -32,13 +32,12 @@ from .gateway_ledger import (
     manifests,
     model_counts,
     publish,
-    rates,
     reconcile,
     register,
     revision,
 )
 from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
-from .gateway_providers import Providers
+from .gateway_providers import router_model, usd_cny_rate
 from .gateway_setup import ExtendedPermissions, SetupEdit, candidates, membership_for, readiness, router_catalog
 from .jwt_verifier import AskPepioAuthError
 from .models import CORE_SETUP_SCOPES, SETUP_SCOPES, AuthenticatedMgmtCaller
@@ -120,10 +119,6 @@ class CatalogEdit(Revision):
     catalog: Catalog
 
 
-class ProviderEdit(Revision):
-    providers: Providers
-
-
 @router.get("/gateway/readiness", openapi_extra=_META)
 async def platform_readiness(admin: _Admin) -> _Result:
     await admin.require("org_admin.assign")
@@ -185,21 +180,12 @@ async def get_changes(admin: _Admin) -> _Result:
 
 @router.get("/gateway/providers", openapi_extra=_META)
 async def get_providers(admin: _Admin) -> _Result:
-    """Read the organization's supplier names, endpoints, and credential references."""
+    """Read the eligible LiteLLM model groups, providers, and prices without deployment credentials."""
     await admin.require("gateway.providers.read")
-    db: Final = admin.store.gateway_reader()
-    settings: Final = await revision(db, admin.org, "providers")
-    if settings.version:
-        async with admin.store.gateway_transaction(admin.org) as tx:
-            await reconcile(tx, admin.org)
     eligible: Final = await candidates(admin.store, admin.org, router_catalog())
-    return await provider_details(db, admin.org, settings, eligible)
-
-
-@router.put("/gateway/providers", openapi_extra=_META)
-async def set_providers(admin: _Admin, body: ProviderEdit) -> Settings:
-    """Publish an operator-approved supplier directory for this organization."""
-    return await admin.write("gateway.providers.write", "providers", body, body.providers)
+    async with admin.store.gateway_transaction(admin.org) as tx:
+        await reconcile(tx, admin.org)
+    return await provider_details(admin.store.gateway_reader(), admin.org, eligible)
 
 
 class BudgetEdit(Revision):
@@ -255,27 +241,15 @@ async def get_catalog(admin: _Admin) -> _Result:
     await admin.require("gateway.models.read")
     db: Final = admin.store.gateway_reader()
     settings: Final = await revision(db, admin.org, "models")
-    directory: Final = Providers.model_validate((await revision(db, admin.org, "providers")).payload)
-    prices: Final = rates()
-    models: Final = Catalog.model_validate(settings.payload).models if settings.version else ()
-    router: Final = router_catalog()
-    available: Final = await candidates(admin.store, admin.org, router)
+    fx: Final = usd_cny_rate()
+    available: Final = await candidates(admin.store, admin.org, router_catalog())
+    details: Final = tuple(router_model(name, fx) for name in available)
     return {
-        "candidates": [
-            {
-                "model": name,
-                "max_input_tokens": router.get_max_input_tokens(name),
-                "max_output_tokens": router.get_max_output_tokens(name),
-            }
-            for name in available
-        ],
+        "candidates": details,
+        "usd_cny_rate": fx,
         "version": settings.version,
         "payload": settings.payload,
-        "providers": {
-            m.model: directory.lookup(m.provider_id).name if m.provider_id else prices[m.model].provider
-            for m in models
-            if m.provider_id or m.model in prices
-        },
+        "providers": {m.model: ", ".join(m.providers) for m in details},
         "today": await model_counts(db, admin.org),
     }
 
@@ -297,12 +271,22 @@ async def get_budgets(admin: _Admin, request: Request) -> _Result:
             return {"version": saved.version, "rules": tuple(r for r in amounts if r.alert)}
         models: Final = await revision(db, admin.org, "models")
         catalog: Final = Catalog.model_validate(models.payload).models if models.version else ()
-        prices: Final = rates()
+        fx: Final = usd_cny_rate()
+        prices: Final = {m.model: router_model(m.model, fx) for m in catalog}
         return {
             "version": saved.version,
             "payload": saved.payload,
             "currency": "CNY",
-            "targets": tuple({"model": m.model, "enabled": m.enabled, "priced": m.model in prices} for m in catalog),
+            "usd_cny_rate": fx,
+            "targets": tuple(
+                {
+                    "model": m.model,
+                    "enabled": m.enabled,
+                    "priced": prices[m.model].rate is not None,
+                    "max_output_tokens": prices[m.model].max_output_tokens,
+                }
+                for m in catalog
+            ),
             "rules": amounts,
         }
 

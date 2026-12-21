@@ -20,15 +20,16 @@ from pydantic_core import PydanticCustomError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import Layout, expand
-from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
+from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, record, resolve, revision
 from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source
-from .gateway_providers import ProviderRoute, Providers
+from .gateway_providers import Providers, router_model, usd_cny_rate
 from .gateway_tools import MAX_CHAT_CHARS, Message, Tool, ToolChoice, protect_chat
 from .store import PrismaAskPepioStore
 
@@ -64,7 +65,7 @@ async def allowed_models(auth: UserAPIKeyAuth) -> Mapping[str, int] | None:
     return {
         m.model: 0 if m.model == catalog.default else 1
         for m in catalog.models
-        if m.allows(identity.member_id) and providers.available(org, m)
+        if m.allows(identity.member_id) and providers.available(m)
     }
 
 
@@ -122,9 +123,8 @@ class Managed:
     store: PrismaAskPepioStore = field(repr=False)
     key: str = field(repr=False)
     preference_key: str | None
-    route: ProviderRoute | None
-    output_limit: int | None = None
     tools: tuple[Tool, ...] | None = field(default=None, repr=False)
+    legacy_binding: bool = False
 
     def sanitized(self) -> Mapping[str, object]:
         return {
@@ -135,7 +135,7 @@ class Managed:
                 else {}
             ),
             "disable_fallbacks": True,
-            **({"max_tokens": self.output_limit} if self.output_limit else {}),
+            **({"caching": False} if self.legacy_binding else {}),
             "metadata": {"turn_off_message_logging": True},
         }
 
@@ -296,11 +296,8 @@ async def admit(
         catalog: Final = Catalog.model_validate(model_config.payload)
         model: Final = next((m for m in catalog.models if m.model == chat.model), None)
         directory: Final = await revision(db, org, "providers") if model and model.provider_id else Settings()
-        route: Final = (
-            Providers.model_validate(directory.payload).route(org, model)
-            if model and model.provider_id and model.allows(owner.member_id)
-            else None
-        )
+        if model and model.allows(owner.member_id) and not Providers.model_validate(directory.payload).available(model):
+            raise HTTPException(403, "legacy_provider_mismatch")
         privacy: Final = Privacy.model_validate(policy.payload)
         pref_key: Final = context.preference_key() if context else None
         saved: Final = await revision(db, org, pref_key) if pref_key else Settings()
@@ -335,16 +332,27 @@ async def admit(
         options: Final[tuple[Source, ...]] = ("body", "attachment")
         effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
         outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
-        rate: Final = rates().get(chat.model)
+        fx: Final = usd_cny_rate()
+        details: Final = router_model(chat.model, fx) if model and model.allows(owner.member_id) else None
+        rate: Final = details.rate if details else None
         bound: Final = chat.max_completion_tokens or chat.max_tokens
         if chat.max_tokens and chat.max_completion_tokens:
             raise HTTPException(422, "conflicting_output_limits")
-        if rate and bound and bound > rate.output_limit:
+        maximum: Final = details.max_output_tokens if details else None
+        if maximum and bound and bound > maximum:
             raise HTTPException(422, "output_limit")
-        # Bound the rewritten UTF-8 payload, including a framing allowance.
-        # Provider-specific token ceilings must also be enforced on the approved route.
-        input_bound: Final = 8 + sum(len(text.encode()) + 12 for text in protected.texts)
-        reserve: Final = rate.price(rate.input_limit, bound or rate.output_limit) if rate else None
+        limit: Final = details.max_input_tokens if details else None
+        input_bound: Final = (
+            8
+            + 12 * len(protected.texts)
+            + await asyncio.to_thread(token_counter, model=chat.model, text="\n".join(protected.texts))
+            if rate or limit
+            else 0
+        )
+        output_bound: Final = bound or (rate.output_limit if rate else None)
+        reserve: Final = (
+            rate.price(input_bound, output_bound or 0) if rate and (output_bound or not rate.output_price) else None
+        )
         reason: Final = (
             "model_disabled"
             if not model or not model.enabled
@@ -353,8 +361,16 @@ async def admit(
             else "privacy_blocked"
             if protected.blocked
             else "input_limit"
-            if rate and input_bound > rate.input_limit
-            else await denial(db, org, owner.member_id, chat.model, model.daily_limit, reserve)
+            if limit and input_bound > limit
+            else await denial(
+                db,
+                org,
+                owner.member_id,
+                chat.model,
+                model.daily_limit,
+                reserve,
+                missing_limit=rate is not None and output_bound is None,
+            )
         )
         entry: Final = Entry(
             call_id=call_id,
@@ -374,11 +390,11 @@ async def admit(
                 rate=rate,
                 model_name=model.name if model else chat.model,
                 catalog_version=model_config.version,
-                provider_id=route.provider.provider_id if route else None,
-                provider_name=route.provider.name if route else None,
-                provider_version=directory.version if route else None,
-                approval_version=route.version if route else None,
-                upstream_code=route.code if route else None,
+                usd_cny_rate=fx,
+                provider_id=model.provider_id if model else None,
+                provider_name=", ".join(details.providers) if details and details.providers else None,
+                provider_version=directory.version or None,
+                upstream_code=model.code if model else None,
             ),
             audit={
                 "scope": privacy.scope,
@@ -408,7 +424,6 @@ async def admit(
         store,
         key,
         pref_key,
-        route,
-        rate.output_limit if rate and not bound else None,
         tools,
+        legacy_binding=entry.snapshot.provider_id is not None,
     )

@@ -284,10 +284,10 @@ async def test_rolling_report_with_boundaries_filters_and_unknown_split(db: Pris
 async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     db: Prisma, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import json
-
     from fastapi import HTTPException
 
+    from litellm import Router
+    from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.askpepio.gateway_ledger import (
         Context,
         Manifest,
@@ -309,21 +309,23 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     from litellm.proxy.management_endpoints.askpepio.gateway_reports import export, task
     from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, Managed, Message, admit
 
-    monkeypatch.setenv(
-        "ASKPEPIO_CNY_RATES",
-        json.dumps(
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "5")
+    router: Final = Router(
+        model_list=[
             {
-                "demo": {
-                    "version": "v1",
-                    "provider": "demo",
-                    "input_price": 40,
-                    "output_price": 60,
-                    "input_limit": 100,
-                    "output_limit": 100,
-                }
+                "model_name": name,
+                "litellm_params": {"model": "openai/managed-" + name, "api_key": "local"},
+                "model_info": {
+                    "input_cost_per_token": p / 1_000_000,
+                    "output_cost_per_token": c / 1_000_000,
+                    "max_input_tokens": i,
+                    "max_output_tokens": o,
+                },
             }
-        ),
+            for name, p, c, i, o in (("demo", 8, 12, 100, 100),)
+        ]
     )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
     await store.create_organization_with_budget(
         OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
@@ -376,12 +378,14 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     assert "mail@example.org" not in repr(success)
     await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
     assert await success.display(success.messages[0].content) == success.messages[0].content
-    assert (await balances(conn, "org"))[0].reserved == 10000
+    held: Final = (await balances(conn, "org"))[0].reserved
+    assert 6000 < held < 10000
     for state, prompt, completion in (("failure", 10, 0), ("success", 20, 30)):
         await db.litellm_spendlogs.create(
             data={
                 "request_id": uuid4().hex,
                 "litellm_call_id": success.call_id,
+                "spend": 0.00042 if state == "success" else 0,
                 "organization_id": "org",
                 "api_key": "bound",
                 "total_tokens": prompt + completion,
@@ -411,16 +415,16 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     assert summary["total_tokens"] == 60 and summary["attempt_count"] == 2 and summary["denied_count"] == 1
     assert summary["cost"] == {
         "currency": "CNY",
-        "settled_micros": 2600,
+        "settled_micros": 2100,
         "pending_estimate_micros": 0,
         "pending_count": 0,
         "charged_request_count": 1,
         "billable_tokens": 50,
         "status": "settled",
     }
-    assert "0.002600" in export(rows)
+    assert "0.002100" in export(rows)
     balance: Final = (await balances(conn, "org"))[0]
-    assert (balance.spent, balance.reserved, balance.available) == (2600, 0, 7400)
+    assert (balance.spent, balance.reserved, balance.available) == (2100, 0, 7900)
 
 
 async def _console_client(db: Prisma, scopes: tuple[str, ...]) -> AsyncClient:
@@ -503,10 +507,10 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
     db: Prisma, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The design's three-call run pays once per request, even after a price change."""
-    import json
-
     from fastapi import HTTPException
 
+    from litellm import Router
+    from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.askpepio.gateway_ledger import (
         Context,
         Manifest,
@@ -521,25 +525,31 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
         Privacy,
         Revision,
     )
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import Provider, Providers
     from litellm.proxy.management_endpoints.askpepio.gateway_reports import task
     from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, Message, admit
 
-    monkeypatch.setenv(
-        "ASKPEPIO_CNY_RATES",
-        json.dumps(
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "5")
+    router: Final = Router(
+        model_list=[
             {
-                name: {
-                    "version": "v1",
-                    "provider": "demo",
-                    "input_price": p,
-                    "output_price": c,
-                    "input_limit": 4096,
-                    "output_limit": 1024,
-                }
-                for name, p, c in (("full", 20, 80), ("mini", 4, 16))
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/managed-" + name,
+                    "api_key": "local",
+                    "api_base": "https://example.org/v1",
+                },
+                "model_info": {
+                    "input_cost_per_token": p / 1_000_000,
+                    "output_cost_per_token": c / 1_000_000,
+                    "max_input_tokens": i,
+                    "max_output_tokens": o,
+                },
             }
-        ),
+            for name, p, c, i, o in (("full", 4, 16, 4096, 1024), ("mini", 0.8, 3.2, 4096, 1024))
+        ]
     )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
     conn: Final = store.gateway_reader()
     await store.create_organization_with_budget(
@@ -572,6 +582,23 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
     await publish(
         conn, "org", "privacy", "admin", Revision(expected_version=0, operation_id="privacy"), Privacy(scope="all")
     )
+    # Existing enterprises may have a provider binding predating the read-only directory.
+    provider: Final = Provider(
+        provider_id="p", name="Legacy", endpoint="https://example.org/v1", protocol="openai", credential="OLD_REF"
+    )
+    await publish(
+        conn,
+        "org",
+        "providers",
+        "admin",
+        Revision(expected_version=0, operation_id="old"),
+        Providers(items=(provider,)),
+    )
+    await db.execute_raw(
+        """UPDATE "AskPepio_GatewayRevision" SET payload=jsonb_set(payload, '{models,1}',
+        (payload #> '{models,1}') || '{"provider_id":"p","code":"managed-mini"}'::jsonb)
+        WHERE org_id='org' AND resource='models'"""
+    )
     messages: Final = (Message(role="user", content="synthetic"),)
     with pytest.raises(HTTPException, match="outside_model_scope"):
         await admit(store, "org", "bound", Chat(model="private", messages=messages), None)
@@ -584,12 +611,21 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
         cid = await register(conn, "org", ctx)
         chat = Chat(model=model, messages=messages)
         accepted = await admit(store, "org", "bound", chat, cid)
+        if model == "mini":
+            assert accepted.sanitized()["caching"] is False
+            assert "user_config" not in accepted.sanitized()
         with pytest.raises(HTTPException, match="request_already_admitted"):
             await admit(store, "org", "bound", chat, cid)
+        # Simulate an in-flight request admitted before FX snapshots existed.
+        if name == "b":
+            await db.execute_raw(
+                """UPDATE "AskPepio_GatewayCall" SET snapshot=snapshot-'usd_cny_rate' WHERE request_id='b'"""
+            )
         await db.litellm_spendlogs.create(
             data={
                 "request_id": uuid4().hex,
                 "litellm_call_id": accepted.call_id,
+                "spend": {"a": 0.022784, "b": 0.0001, "c": 0.00144}[name],
                 "organization_id": "org",
                 "api_key": "bound",
                 "total_tokens": prompt + completion,
@@ -602,7 +638,8 @@ async def test_multimodel_run_reconciles_receipts_with_original_prices(
                 "endTime": _START,
             }
         )
-    monkeypatch.delenv("ASKPEPIO_CNY_RATES")
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "8")
+    monkeypatch.setattr(proxy_server, "llm_router", None)
     manifest: Final = Manifest(member_id="alice", instance_id="pc", agent_id="writer", request_ids=("a", "b", "c"))
     await close_run(conn, "org", "example", manifest, Revision(expected_version=0, operation_id="close"))
     rows: Final = await entries(conn, "org", runs=("example",))
@@ -1315,55 +1352,54 @@ async def test_provider_mappings_and_revision_diagnostics_are_scoped(
     db: Prisma, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
+
     from litellm import Router
     from litellm.proxy import proxy_server
     from litellm.proxy.management_endpoints.askpepio.models import SETUP_SCOPES
 
     monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
     monkeypatch.setenv("ASKPEPIO_TEMPLATE_KEY_ID", "template")
+    secret: Final = secrets.token_urlsafe(32)
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "7.25")
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
-        Router(model_list=[{"model_name": "demo", "litellm_params": {"model": "openai/demo", "api_key": "local"}}]),
-    )
-    secret: Final = secrets.token_urlsafe(32)
-    monkeypatch.setenv("TEST_ROUTE_REFERENCE", secret)
-    destination: Final = {
-        "protocol": "openai",
-        "endpoint": "https://example.org/v1",
-        "credential": "TEST_ROUTE_REFERENCE",
-    }
-    approval: Final = {
-        **destination,
-        "org_id": "org",
-        "version": "approved",
-        "models": {"demo": "upstream", "other": "outside"},
-    }
-    monkeypatch.setenv(
-        "ASKPEPIO_PROVIDER_APPROVALS", json.dumps([approval, {**approval, "org_id": "elsewhere", "version": "hidden"}])
+        Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": "openai/" + name,
+                        "api_key": secret,
+                        "api_base": "https://example.org/v1",
+                    },
+                    "model_info": {"input_cost_per_token": 0.000002, "output_cost_per_token": 0.00001},
+                }
+                for name in ("demo", "outside")
+            ]
+        ),
     )
     base: Final = "/management/v1/askpepio/organizations/org/gateway"
     async with await _console_client(db, ("usage.read", *SETUP_SCOPES)) as http:
         await db.litellm_verificationtoken.create(data={"key_id": "template", "token": "template", "models": ["demo"]})
-        supplier: Final = {**destination, "name": "Supplier", "provider_id": "p"}
-        edit: Final = {"operation_id": "register", "expected_version": 0, "providers": {"items": [supplier]}}
-        assert (await http.put(base + "/providers", json=edit)).status_code == 200
+        assert (await http.put(base + "/providers", json={})).status_code == 405
         listed: Final = await http.get(base + "/providers")
-        assert secret not in listed.text
-        assert listed.json()["approvals"] == [
-            {**destination, "version": "approved", "models": {"demo": "upstream"}, "credential_ready": True}
-        ]
+        assert listed.status_code == 200, listed.text
+        assert all(value not in listed.text for value in (secret, "example.org", "outside", "api_key"))
+        groups: Final = listed.json()["models"]
+        assert len(groups) == 1 and groups[0]["model"] == "demo" and groups[0]["providers"] == ["openai"]
+        assert float(groups[0]["rate"]["input_price"]) == 14.5
+        assert float(groups[0]["rate"]["output_price"]) == 72.5
+        assert (await http.get(base + "/models")).json()["candidates"] == groups
         rule: Final = {"model": "demo", "name": "Demo", "provider_id": "p", "code": "upstream"}
         mapping: Final = {
             "expected_version": 0,
             "operation_id": "map",
             "catalog": {"default": "demo", "models": [rule]},
         }
-        assert (await http.put(base + "/models", json=mapping)).status_code == 200
+        assert (await http.put(base + "/models", json=mapping)).status_code == 409
         changed: Final = {"default": "demo", "models": [{"model": "demo", "name": "Demo"}]}
-        assert (
-            await http.put(base + "/models", json={"operation_id": "rebind", "expected_version": 1, "catalog": changed})
-        ).status_code == 409
+        assert (await http.put(base + "/models", json={**mapping, "catalog": changed})).status_code == 200
         await db.execute_raw(
             """INSERT INTO "AskPepio_GatewayCall"
             (org_id,member_id,instance_id,call_id,request_id,model,status,reserved,snapshot,audit)
@@ -1372,11 +1408,11 @@ async def test_provider_mappings_and_revision_diagnostics_are_scoped(
             json.dumps({"reason": secret, "messages": secret}),
         )
         connections: Final = (await http.get(base + "/providers")).json()["connections"]
-        assert connections[0]["provider_id"] == "p" and connections[0]["status"] == "failed"
+        assert connections[0]["model"] == "demo" and connections[0]["status"] == "failed"
         result: Final = await http.get(base + "/changes")
         assert result.status_code == 200, result.text
         assert secret not in result.text and "TEST_ROUTE_REFERENCE" not in result.text
-        assert {r["resource"] for r in result.json()["changes"]} == {"models", "providers"}
+        assert {r["resource"] for r in result.json()["changes"]} == {"models"}
         assert result.json()["failures"][0]["reason"] == "failed"
         assert (await http.get(base.replace("/org/", "/other/") + "/changes")).status_code == 403
 
@@ -1386,7 +1422,9 @@ async def test_budget_readback_separates_config_from_live_balances(db: Prisma, m
     from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Revision
 
     monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
-    monkeypatch.setenv("ASKPEPIO_CNY_RATES", "{}")
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", None)
     url: Final = "/management/v1/askpepio/organizations/org/budgets"
     async with await _console_client(db, ("budget.read", "budget.write")) as http:
         store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
@@ -1414,7 +1452,9 @@ async def test_budget_readback_separates_config_from_live_balances(db: Prisma, m
         assert result.status_code == 200, result.text
         read: Final = (await http.get(url)).json()
         assert read["payload"] == result.json()["payload"]
-        assert read["currency"] == "CNY" and read["targets"] == [{"model": "demo", "enabled": True, "priced": False}]
+        assert read["currency"] == "CNY" and read["targets"] == [
+            {"model": "demo", "enabled": True, "priced": False, "max_output_tokens": None}
+        ]
         assert len(read["rules"]) == 3 and all(r["available"] == 10000 for r in read["rules"])
         assert (await http.put(url, json=edit)).json() == result.json()
         assert (await http.put(url, json={**edit, "operation_id": "conflict"})).status_code == 409
@@ -1425,7 +1465,9 @@ async def test_setup_failures_are_traceable_without_storing_request_content(
     db: Prisma, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
+
     from fastapi import HTTPException, Request
+
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.management_endpoints.askpepio.gateway_runtime import prepare

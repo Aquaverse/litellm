@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from decimal import Decimal
 from itertools import chain
 from typing import Final, Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 
 from .gateway_policy import Budget, Budgets, Catalog, Contract, Identifier, Rate, Revision
-from .gateway_providers import Providers
 from .store import GatewayDB
 
 
@@ -45,6 +44,7 @@ class Context(Identity):
 
 class Snapshot(Contract):
     rate: Rate | None
+    usd_cny_rate: Decimal | None = None
     model_name: str
     catalog_version: int
     provider_id: str | None = None
@@ -94,10 +94,6 @@ class Balance(Budget):
     alert: bool
 
 
-def rates() -> Mapping[str, Rate]:
-    return TypeAdapter(Mapping[str, Rate]).validate_json(os.environ.get("ASKPEPIO_CNY_RATES", "{}"))
-
-
 async def revision(db: GatewayDB, org: str, key: str) -> Settings:
     rows: Final = await db.query_raw(
         """SELECT version,payload FROM "AskPepio_GatewayRevision"
@@ -139,16 +135,12 @@ async def publish(db: GatewayDB, org: str, key: str, actor: str, op: Revision, b
         )
         if len(valid) != len(members):
             raise HTTPException(422, "invalid_member")
-    if isinstance(body, (Providers, Catalog)):
-        routes: Final = await revision(db, org, "providers")
+    if isinstance(body, Catalog):
         catalog: Final = await revision(db, org, "models")
-        configured: Final = body if isinstance(body, Providers) else Providers.model_validate(routes.payload)
-        previous: Final = Catalog.model_validate(catalog.payload) if catalog.version else None
-        configured.verify(org, body if isinstance(body, Catalog) else previous)
-        if isinstance(body, Catalog) and previous:
-            bindings: Final = {m.model: (m.provider_id, m.code) for m in previous.models}
-            if any(m.model in bindings and bindings[m.model] != (m.provider_id, m.code) for m in body.models):
-                raise HTTPException(409, "immutable_provider_binding")
+        previous: Final = Catalog.model_validate(catalog.payload).models if catalog.version else ()
+        bindings: Final = {m.model: (m.provider_id, m.code) for m in previous}
+        if any(bindings.get(m.model, (None, None)) != (m.provider_id, m.code) for m in body.models):
+            raise HTTPException(409, "immutable_provider_binding")
     if isinstance(body, Budgets):
         current: Final = await revision(db, org, "models")
         names: Final[frozenset[str]] = (
@@ -330,7 +322,7 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
     updated: Final = await db.query_raw(
         """WITH attempts AS (
         SELECT c.call_id,s.request_id,s.prompt_tokens,s.completion_tokens,s.total_tokens,
-            s.custom_llm_provider,s.model,s.request_duration_ms,s.status,
+            s.custom_llm_provider,s.model,s.request_duration_ms,s.status,s.spend,
             row_number() OVER (PARTITION BY c.call_id ORDER BY (s.status='success') DESC NULLS LAST,
               s."endTime" DESC,s.request_id) AS n
         FROM "AskPepio_GatewayCall" c JOIN "LiteLLM_SpendLogs" s ON
@@ -350,17 +342,24 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
             'billable_tokens',CASE WHEN a.status='success' THEN a.total_tokens ELSE 0 END,
             'billable_input',CASE WHEN a.status='success' THEN a.prompt_tokens ELSE 0 END,
             'billable_output',CASE WHEN a.status='success' THEN a.completion_tokens ELSE 0 END) AS usage,
-            a.status='success' AS success, a.prompt_tokens,a.completion_tokens,a.total_tokens
+            a.status='success' AS success, a.prompt_tokens,a.completion_tokens,a.total_tokens,a.spend
         FROM totals t JOIN attempts a ON a.call_id=t.call_id AND a.n=1
     )
     UPDATE "AskPepio_GatewayCall" c SET usage=x.usage,
         status=CASE WHEN c.snapshot->>'manual_amount'='true' THEN 'settled' WHEN NOT x.success THEN 'failed'
+            WHEN c.snapshot->>'usd_cny_rate' IS NOT NULL AND x.spend > 0 THEN 'settled'
             WHEN (c.snapshot->'rate'->>'version') IS NULL OR
             (x.total_tokens>0 AND x.prompt_tokens+x.completion_tokens=0) THEN 'unpriced' ELSE 'settled' END,
-        amount=CASE WHEN c.snapshot->>'manual_amount'='true' THEN c.amount WHEN x.success AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)
+        amount=CASE WHEN c.snapshot->>'manual_amount'='true' THEN c.amount
+            WHEN x.success AND c.snapshot->>'usd_cny_rate' IS NOT NULL
+                AND (x.spend>0 OR (c.snapshot->'rate'->>'version' IS NOT NULL
+                    AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)))
+            THEN round(x.spend::numeric*(c.snapshot->>'usd_cny_rate')::numeric*1000000)::bigint
+            WHEN x.success AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)
             THEN round(x.prompt_tokens*(c.snapshot->'rate'->>'input_price')::numeric+
                        x.completion_tokens*(c.snapshot->'rate'->>'output_price')::numeric)::bigint END,
-        reserved=CASE WHEN x.success AND x.total_tokens>0 AND x.prompt_tokens+x.completion_tokens=0 THEN c.reserved ELSE 0 END
+        reserved=CASE WHEN x.success AND c.snapshot->>'usd_cny_rate' IS NOT NULL AND x.spend>0 THEN 0
+            WHEN x.success AND x.total_tokens>0 AND x.prompt_tokens+x.completion_tokens=0 THEN c.reserved ELSE 0 END
     FROM calc x WHERE c.call_id=x.call_id AND x.success IS NOT NULL AND c.usage IS DISTINCT FROM x.usage
       AND (coalesce((c.usage->>'attempts')::bigint,0)<(x.usage->>'attempts')::bigint
            OR ($2::text IS NOT NULL AND (c.usage->>'attempts')::bigint=(x.usage->>'attempts')::bigint
@@ -410,7 +409,14 @@ def _balance(row: Mapping[str, object]) -> Balance:
 
 
 async def denial(
-    db: GatewayDB, org: str, member: str, model: str, daily_limit: int, estimate: int | None
+    db: GatewayDB,
+    org: str,
+    member: str,
+    model: str,
+    daily_limit: int,
+    estimate: int | None,
+    *,
+    missing_limit: bool = False,
 ) -> str | None:
     await reconcile(db, org)
     if daily_limit:
@@ -426,7 +432,7 @@ async def denial(
     for budget in await balances(db, org):
         if budget.mode == "block" and budget.applies(member, model):
             if estimate is None:
-                return "missing_price"
+                return "missing_output_limit" if missing_limit else "missing_price"
             if estimate + budget.spent + budget.reserved > budget.amount_micros:
                 return "budget_exceeded"
     return None

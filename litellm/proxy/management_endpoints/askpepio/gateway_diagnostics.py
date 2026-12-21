@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from typing import Final
 
-from .gateway_ledger import Settings
-from .gateway_providers import approvals_for
+from .gateway_providers import router_model, usd_cny_rate
 from .store import GatewayDB
 
 EARLY_FAILURES: Final = (
     "gateway_not_configured",
     "managed_text_chat_required",
     "managed_payload_too_large",
-    "provider_not_approved",
+    "legacy_provider_mismatch",
+    "invalid_usd_cny_rate",
     "provider_disabled",
     "provider_model_not_approved",
     "provider_credential_unavailable",
@@ -31,37 +30,29 @@ _FAILURES: Final = EARLY_FAILURES + (
     "input_limit",
     "daily_limit",
     "missing_price",
+    "missing_output_limit",
     "budget_exceeded",
 )
 
 
-async def provider_details(
-    db: GatewayDB, org: str, settings: Settings, candidates: tuple[str, ...]
-) -> Mapping[str, object]:
-    approvals: Final = approvals_for(org)
-    results: Final = await db.query_raw(
-        """SELECT DISTINCT ON (snapshot->>'provider_id',snapshot->>'approval_version')
-        snapshot->>'provider_id' AS provider_id, snapshot->>'approval_version' AS approval_version,
-        status, created_at FROM "AskPepio_GatewayCall"
+async def provider_details(db: GatewayDB, org: str, candidates: tuple[str, ...]) -> Mapping[str, object]:
+    fx: Final = usd_cny_rate()
+    results: Final = (
+        await db.query_raw(
+            """SELECT DISTINCT ON (model) model, status, created_at FROM "AskPepio_GatewayCall"
         WHERE org_id=$1 AND status IN ('settled','unpriced','failed')
-        AND snapshot->>'provider_version'=$2 AND snapshot->>'provider_id' IS NOT NULL
-        ORDER BY snapshot->>'provider_id',snapshot->>'approval_version',created_at DESC""",
-        org,
-        str(settings.version),
+        AND model IN (SELECT jsonb_array_elements_text($2::jsonb))
+        ORDER BY model,created_at DESC""",
+            org,
+            json.dumps(candidates),
+        )
+        if candidates
+        else ()
     )
     return {
-        **settings.model_dump(),
-        "approvals": tuple(
-            {
-                "protocol": rule.protocol,
-                "endpoint": rule.endpoint,
-                "credential": rule.credential,
-                "version": rule.version,
-                "credential_ready": bool(os.getenv(rule.credential, "").strip()),
-                "models": {model: code for model, code in rule.models.items() if model in candidates},
-            }
-            for rule in approvals
-        ),
+        "source": "litellm",
+        "usd_cny_rate": fx,
+        "models": tuple(router_model(name, fx) for name in candidates),
         "connections": results,
     }
 
