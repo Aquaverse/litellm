@@ -19,7 +19,6 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     CLIENT_ASSERTION_TYPE_JWT_BEARER,
     CONSOLE_ALLOWED_SCOPES,
     FORBIDDEN_SCOPES,
-    GATEWAY_SCOPES,
     GRANT_TYPE_CLIENT_CREDENTIALS,
     GRANT_TYPE_TOKEN_EXCHANGE,
     INSTANCE_SCOPED_PROVISION_SCOPES,
@@ -370,15 +369,7 @@ class AskPepioAuthService:
                 error="forbidden",
                 description="Caller lacks org_admin membership for organization",
             )
-        if GATEWAY_SCOPES.intersection(org_admin_requested) - frozenset(grant.scopes):
-            raise AskPepioAuthError(
-                status_code=403, error="insufficient_scope", description="Explicit gateway grant required"
-            )
-        if (
-            grant.role == "org_admin"
-            and grant.scopes
-            and not frozenset(org_admin_requested).issubset(frozenset(grant.scopes))
-        ):
+        if not membership.allowed_scopes(grant).issuperset(org_admin_requested):
             raise AskPepioAuthError(
                 status_code=403,
                 error="insufficient_scope",
@@ -594,11 +585,7 @@ class AskPepioAuthService:
                     error="forbidden",
                     description="Caller lacks live org_admin membership for organization",
                 )
-            if (org_admin_matched & GATEWAY_SCOPES) - frozenset(grant.scopes):
-                raise AskPepioAuthError(
-                    status_code=403, error="insufficient_scope", description="Explicit gateway grant required"
-                )
-            if grant.role == "org_admin" and grant.scopes and not org_admin_matched.issubset(frozenset(grant.scopes)):
+            if not membership.allowed_scopes(grant).issuperset(org_admin_matched):
                 raise AskPepioAuthError(
                     status_code=403,
                     error="insufficient_scope",

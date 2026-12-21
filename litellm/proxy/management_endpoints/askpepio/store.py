@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -1004,7 +1005,18 @@ class PrismaAskPepioStore:
         row: Final = await self._writer_db.litellm_organizationmembership.find_unique(
             where={"user_id_organization_id": {"user_id": user_id, "organization_id": organization_id}}
         )
-        return None if row is None else OrganizationMembershipRecord.model_validate(record_to_dict(row))
+        if row is None:
+            return None
+        member: Final = OrganizationMembershipRecord.model_validate(record_to_dict(row))
+        if member.user_role != "org_admin" or os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+            return member
+        from .gateway_ledger import revision
+
+        permissions: Final = await revision(self.gateway_reader(), organization_id, member.access_resource())
+        if not permissions.version:
+            return member
+        scopes: Final = TypeAdapter(tuple[str, ...]).validate_python(permissions.payload["scopes"])
+        return member.model_copy(update={"setup_scopes": scopes, "setup_version": permissions.version})
 
     async def upsert_organization_membership(
         self, *, user_id: str, organization_id: str, user_role: str

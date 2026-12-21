@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
@@ -19,14 +20,18 @@ ADMIN_SUBJECT_TOKEN_TYP: Final = "ap-admin+jwt"
 REVOKE_CLIENT_ASSERTION_TYP: Final = "ap-revoke+jwt"
 
 PLATFORM_SCOPES: Final = frozenset({"org.create", "org.update", "team.manage", "org_admin.assign"})
-GATEWAY_SCOPES: Final = frozenset(
+SETUP_SCOPES: Final = frozenset(
     {
         "gateway.privacy.read",
         "gateway.privacy.write",
         "gateway.privacy.test",
-        "gateway.audit.read",
         "gateway.models.read",
         "gateway.models.write",
+    }
+)
+GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset(
+    {
+        "gateway.audit.read",
         "gateway.providers.read",
         "gateway.providers.write",
         "usage.settings.write",
@@ -346,6 +351,27 @@ class OrganizationMembershipRecord(BaseModel):
     user_role: str | None = None
     spend: float | None = 0.0
     budget_id: str | None = None
+
+    created_at: datetime | None = None
+    setup_scopes: tuple[str, ...] | None = None
+    setup_version: int = 0
+
+    def assignment_id(self) -> str:
+        # A re-created membership must not inherit an earlier assignment's permissions.
+        identity: Final = f"{self.user_id}/{self.created_at}"
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def access_resource(self) -> str:
+        return "admin-access/" + self.assignment_id()
+
+    def allowed_scopes(self, grant: AdminGrantRecord) -> frozenset[str]:
+        base: Final = ORG_ADMIN_SCOPES - GATEWAY_SCOPES
+        inherited: Final = frozenset(grant.scopes) | (
+            base if grant.role != "org_admin" or not grant.scopes else frozenset[str]()
+        )
+        if self.setup_scopes is None:
+            return inherited
+        return (inherited - SETUP_SCOPES) | (SETUP_SCOPES.intersection(self.setup_scopes))
 
 
 class TeamMembershipRecord(BaseModel):

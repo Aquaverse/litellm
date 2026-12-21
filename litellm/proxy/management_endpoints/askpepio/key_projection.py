@@ -61,6 +61,12 @@ class RouterModelCatalogProvider:
             return router_tokens
         return _lookup_cost_map_max_input_tokens(model_name)
 
+    def get_max_output_tokens(self, model_name: str) -> int | None:
+        if self._llm_router is None:
+            return None
+        group: Final = self._llm_router.registry().group(model_name, field="info")
+        return _as_positive_int(getattr(group, "max_output_tokens", None))
+
     def _lookup_router_max_input_tokens(self, model_name: str, *, team_id: str | None) -> int | None:
         if self._llm_router is None:
             return None

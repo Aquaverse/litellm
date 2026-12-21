@@ -38,9 +38,9 @@ from .gateway_ledger import (
 )
 from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
 from .gateway_providers import Providers
+from .gateway_setup import SetupEdit, candidates, membership_for, readiness, router_catalog
 from .jwt_verifier import AskPepioAuthError
-from .key_projection import RouterModelCatalogProvider
-from .models import AuthenticatedMgmtCaller
+from .models import SETUP_SCOPES, AuthenticatedMgmtCaller
 from .store import PrismaAskPepioStore
 
 router: Final = APIRouter(prefix="/organizations/{org_id}")
@@ -85,9 +85,7 @@ class Access:
         if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
             raise HTTPException(503, "gateway_v2_disabled")
         if isinstance(data, Catalog):
-            from litellm.proxy import proxy_server
-
-            allowed: Final = RouterModelCatalogProvider(proxy_server.llm_router).list_router_models()
+            allowed: Final = await candidates(self.store, self.org, router_catalog())
             if any(model.model not in allowed or "*" in model.model for model in data.models):
                 raise HTTPException(422, "unknown_model")
         async with self.store.gateway_transaction(self.org) as db:
@@ -123,6 +121,52 @@ class CatalogEdit(Revision):
 
 class ProviderEdit(Revision):
     providers: Providers
+
+
+@router.get("/gateway/readiness", openapi_extra=_META)
+async def platform_readiness(admin: _Admin) -> _Result:
+    await admin.require("org_admin.assign")
+    if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        return {"enabled": False}
+    return await readiness(admin.store, admin.org)
+
+
+@router.get("/gateway/setup", openapi_extra=_META)
+async def workspace_setup(admin: _Admin) -> _Result:
+    caller: Final = await admin.require("usage.read")
+    if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        return {"enabled": False}
+    grant, member = await membership_for(admin.store, admin.org, caller.issuer, caller.subject)
+    scopes: Final = member.allowed_scopes(grant) & SETUP_SCOPES
+    return {
+        **await readiness(admin.store, admin.org, scopes),
+        "scopes": sorted(scopes),
+    }
+
+
+@router.get("/gateway/admins/{subject}", openapi_extra=_META)
+async def read_setup_access(admin: _Admin, subject: str) -> _Result:
+    caller: Final = await admin.require("org_admin.assign")
+    if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        return {"enabled": False}
+    grant, member = await membership_for(admin.store, admin.org, caller.issuer, subject)
+    return {
+        "enabled": True,
+        "assignment": member.assignment_id(),
+        "version": member.setup_version,
+        "scopes": sorted(member.allowed_scopes(grant) & SETUP_SCOPES),
+    }
+
+
+@router.put("/gateway/admins/{subject}", openapi_extra=_META)
+async def change_setup_access(admin: _Admin, subject: str, body: SetupEdit) -> Settings:
+    caller: Final = await admin.require("org_admin.assign")
+    grant, member = await membership_for(admin.store, admin.org, caller.issuer, subject)
+    if grant.role != "org_admin" or caller.subject == subject:
+        raise HTTPException(403, "org_admin_required")
+    if body.assignment != member.assignment_id():
+        raise HTTPException(409, "assignment_changed")
+    return await admin.write("org_admin.assign", member.access_resource(), body, body.permissions)
 
 
 @router.get("/gateway/providers", openapi_extra=_META)
@@ -194,7 +238,17 @@ async def get_catalog(admin: _Admin) -> _Result:
     directory: Final = Providers.model_validate((await revision(db, admin.org, "providers")).payload)
     prices: Final = rates()
     models: Final = Catalog.model_validate(settings.payload).models if settings.version else ()
+    router: Final = router_catalog()
+    available: Final = await candidates(admin.store, admin.org, router)
     return {
+        "candidates": [
+            {
+                "model": name,
+                "max_input_tokens": router.get_max_input_tokens(name),
+                "max_output_tokens": router.get_max_output_tokens(name),
+            }
+            for name in available
+        ],
         "version": settings.version,
         "payload": settings.payload,
         "providers": {

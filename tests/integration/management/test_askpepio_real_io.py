@@ -1131,3 +1131,166 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
     assert audit[0]["audit"]["count"] == 4
     assert "private-session" not in json.dumps(audit)
     assert text not in json.dumps(audit)
+
+
+async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.management_endpoints.askpepio.models import SETUP_SCOPES
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    root: Final = "/management/v1/askpepio/organizations/org/gateway"
+    url: Final = root + "/admins/admin"
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    async with await _console_client(db, ("usage.read", "gateway.privacy.read")) as http:
+        await store.create_organization_with_budget(
+            OrganizationCreateInput(organization_id="other", organization_alias="other", actor="setup")
+        )
+        await store.upsert_organization_membership(
+            user_id="admin/operator", organization_id="other", user_role="org_admin"
+        )
+        assert (await http.get(url)).status_code == 403
+        assert (await http.get(root + "/setup")).json()["scopes"] == ["gateway.privacy.read"]
+        await store.upsert_platform_admin_grant(
+            issuer="issuer",
+            subject="operator",
+            litellm_user_id="admin/platform",
+            scopes=("org_admin.assign",),
+            status="active",
+        )
+        platform: Final = secrets.token_urlsafe(32)
+        await store.create_mgmt_session(
+            MgmtSessionCreate(
+                token_hash=sha256_hex(platform),
+                jti="operator",
+                client_id=load_askpepio_config({}).console_client_id,
+                issuer="issuer",
+                subject="operator",
+                litellm_user_id="admin/platform",
+                sid="platform",
+                org_id="org",
+                scopes=("org_admin.assign",),
+                expires_at=_CUTOFF,
+            )
+        )
+        headers: Final = {"Authorization": f"Bearer {platform}"}
+        assert (await http.get(root + "/readiness", headers=headers)).json()["configured"] is False
+        assert (await http.get(root + "/privacy", headers=headers)).status_code == 403
+        assignment: Final = (await http.get(url, headers=headers)).json()["assignment"]
+        edit: Final = {
+            "assignment": assignment,
+            "operation_id": "setup",
+            "expected_version": 0,
+            "permissions": {"scopes": sorted(SETUP_SCOPES)},
+        }
+        assert (await http.put(url.replace("/org/", "/other/"), headers=headers, json=edit)).status_code == 403
+        assert (
+            await http.put(url, headers=headers, json={**edit, "permissions": {"scopes": ["org.create"]}})
+        ).status_code == 422
+        result: Final = await http.put(url, headers=headers, json=edit)
+        assert result.status_code == 200, result.text
+        assert (await http.put(url, headers=headers, json=edit)).json() == result.json()
+        assert (await http.get(url, headers=headers)).json()["version"] == 1
+        assert (await http.get(root + "/setup")).json()["scopes"] == sorted(SETUP_SCOPES)
+        other: Final = await store.get_organization_membership(user_id="admin/operator", organization_id="other")
+        assert other and other.setup_scopes is None
+        assert (await http.get(root + "/privacy")).status_code == 200
+        revoke: Final = {**edit, "operation_id": "remove", "expected_version": 1, "permissions": {"scopes": []}}
+        assert (await http.put(url, headers=headers, json=revoke)).status_code == 200
+        assert (await http.get(root + "/privacy")).status_code == 403
+        assert (await http.get(root + "/setup")).json()["scopes"] == []
+        await store.delete_organization_membership(user_id="admin/operator", organization_id="org")
+        assert (await http.get(url, headers=headers)).status_code == 404
+        await store.upsert_organization_membership(
+            user_id="admin/operator", organization_id="org", user_role="org_admin"
+        )
+        fresh: Final = (await http.get(url, headers=headers)).json()
+        assert fresh["assignment"] != assignment and fresh["version"] == 0
+        assert fresh["scopes"] == ["gateway.privacy.read"]
+        assert (await http.put(url, headers=headers, json=edit)).status_code == 409
+
+
+async def test_setup_readiness_checks_template_router_catalog_and_privacy(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.models import SETUP_SCOPES
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    monkeypatch.setenv("ASKPEPIO_TEMPLATE_KEY_ID", "test-template")
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/demo", "api_key": "local"}}
+            for name in ("demo", "other")
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    root: Final = "/management/v1/askpepio/organizations/org/gateway"
+    async with await _console_client(db, ("usage.read", *SETUP_SCOPES)) as http:
+        await db.litellm_verificationtoken.create(
+            data={"key_id": "test-template", "token": "template", "models": ["demo", "absent"], "blocked": True}
+        )
+        available: Final = await http.get(root + "/models")
+        assert available.status_code == 200, available.text
+        assert [row["model"] for row in available.json()["candidates"]] == ["demo"]
+        for name, expected in (("other", 422), ("demo", 200)):
+            body = {
+                "operation_id": name,
+                "expected_version": 0,
+                "catalog": {"default": name, "models": [{"model": name, "name": name}]},
+            }
+            assert (await http.put(root + "/models", json=body)).status_code == expected
+        partial: Final = (await http.get(root + "/setup")).json()
+        assert not partial["configured"] and partial["models_version"] == 1 and partial["privacy_version"] == 0
+        policy: Final = {"operation_id": "privacy", "expected_version": 0, "privacy": {"scope": "all"}}
+        assert (await http.put(root + "/privacy", json=policy)).status_code == 200
+        assert (await http.get(root + "/setup")).json()["configured"] is True
+        monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "0")
+        assert (await http.get(root + "/setup")).json() == {"enabled": False}
+
+
+async def test_device_catalog_prioritizes_visible_default(db: Prisma, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Revision
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    names: Final = ("alpha", "hidden", "zulu")
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/demo", "api_key": "local"}} for name in names
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db))
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    await store.upsert_organization_membership(user_id="bob", organization_id="org", user_role="internal_user")
+    await db.litellm_verificationtoken.create(
+        data={"token": "bound", "user_id": "alice", "organization_id": "org", "models": list(names)}
+    )
+    await db.askpepio_instancekeybinding.create(
+        data={"org_id": "org", "member_id": "alice", "instance_id": "device", "key_id": "bound", "binding_version": 1}
+    )
+    catalog: Final = Catalog(
+        default="zulu",
+        models=tuple(ModelRule(model=n, name=n, members=("bob",) if n == "hidden" else None) for n in names),
+    )
+    await publish(
+        store.gateway_reader(),
+        "org",
+        "models",
+        "operator",
+        Revision(expected_version=0, operation_id="models"),
+        catalog,
+    )
+    auth: Final = UserAPIKeyAuth(
+        token="bound", org_id="org", models=list(names), metadata={"askpepio_instance_id": "device"}
+    )
+    result: Final = await proxy_server._key_model_listing(auth, proxy_server.GLOBAL_ALIASES_ONLY, frozenset())
+    assert [row["id"] for row in result.rows] == ["zulu", "alpha"]

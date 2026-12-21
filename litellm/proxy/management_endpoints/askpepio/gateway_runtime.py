@@ -49,7 +49,7 @@ def check_route(auth: UserAPIKeyAuth, route: str, method: str) -> None:
         raise HTTPException(403, "unsupported_managed_route")
 
 
-async def allowed_models(auth: UserAPIKeyAuth) -> frozenset[str] | None:
+async def allowed_models(auth: UserAPIKeyAuth) -> Mapping[str, int] | None:
     if not enabled(auth):
         return None
     db: Final = runtime_store().gateway_reader()
@@ -57,13 +57,14 @@ async def allowed_models(auth: UserAPIKeyAuth) -> frozenset[str] | None:
     identity, _ = await resolve(db, org, auth.api_key or auth.token or "", None)
     settings: Final = await revision(db, org, "models")
     if not settings.version:
-        return frozenset()
+        return {}
     providers: Final = Providers.model_validate((await revision(db, org, "providers")).payload)
-    return frozenset(
-        m.model
-        for m in Catalog.model_validate(settings.payload).models
+    catalog: Final = Catalog.model_validate(settings.payload)
+    return {
+        m.model: 0 if m.model == catalog.default else 1
+        for m in catalog.models
         if m.allows(identity.member_id) and providers.available(org, m)
-    )
+    }
 
 
 class Chat(Contract):

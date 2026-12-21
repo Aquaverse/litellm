@@ -12954,7 +12954,7 @@ async def _key_model_listing(
         for entry in translated_entries
         if entry[0] not in verdict.hidden and (enterprise is None or entry[0] in enterprise)
     )
-    entries: Final = tuple(
+    visible: Final = tuple(
         entry
         for entry in alias_listing_entries(
             listed_entries,
@@ -12964,6 +12964,9 @@ async def _key_model_listing(
             ),
         )
         if entry[0] not in verdict.hid and (enterprise is None or entry[0] in enterprise)
+    )
+    entries: Final = (
+        tuple(sorted(visible, key=lambda entry: enterprise[entry[0]])) if enterprise is not None else visible
     )
     return _KeyModelListing(
         rows=tuple(
