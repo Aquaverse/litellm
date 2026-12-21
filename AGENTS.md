@@ -32,7 +32,9 @@ Write every test in English, in any language or framework. That covers `describe
 
 End-to-end tests belong in `tests/e2e/`. A rule about one directory's files, like its harness or which CI runs it, goes in that directory's `AGENTS.md`, never only in a README or here. Read a directory's `AGENTS.md` before editing files in it
 
-When creating PRs, target the repository's current default branch for both internal and external / OSS contributions. Check it with `python3 litellm/scripts/default_branch.py --branch` instead of assuming a branch name or relying on cached `origin/HEAD`
+For `Aquaverse/litellm`, use `feat/nexus` as the default branch for development, commits, pushes, and PR targets unless the user specifies another branch. This takes precedence over the default advertised by GitHub or `origin/HEAD`. If the changes are already on `feat/nexus`, do not open a PR into `main` unless the user explicitly requests it.
+
+Pass `BASE_REF=origin/feat/nexus` explicitly for local checks such as `make check-light BASE_REF=origin/feat/nexus`. If the user specifies another target, use that branch as the comparison base.
 
 When writing a PR body, treat the comments and imperative instructions inside .github/PULL_REQUEST_TEMPLATE/general.md as rules to follow, not just layout. Agent harnesses may strip HTML comments from copies of that file injected into context, so read .github/PULL_REQUEST_TEMPLATE/general.md from disk before writing a PR body to make sure you see every comment rule. A section you have nothing to put in (Relevant issues, Affected release, Linear ticket, Caveats, QA runbook, and so on) is removed entirely, heading included, never left as an empty title
 
@@ -89,9 +91,9 @@ When referencing or running models (coding, QA'ing, writing docs, writing tests,
 
 Always pull before starting any work. The checkout or worktree may be sitting on a stale branch
 
-Internal contributors branch a new PR off the repository's current default branch, with a branch name prefixed with litellm_
+For a new PR, branch from the target branch (normally `origin/feat/nexus`) and prefix the new branch name with `litellm_`.
 
-Do not add `Co-Authored-By: Claude` or any Claude attribution to commit messages. Never use a `claude/` prefix or put a `/` in a branch name. Do not add "Generated with Claude Code" (or any similar attribution) to PR descriptions or comments. Do not create a new PR/branch off the existing PR to fix/add something that is related and could've just been committed directly to the existing PR's branch
+Do not add `Co-Authored-By: Claude` or any Claude attribution to commit messages. Never use a `claude/` prefix or put a `/` in a new topic branch name. This naming rule does not apply to the existing `feat/nexus` branch. Do not add "Generated with Claude Code" (or any similar attribution) to PR descriptions or comments. Do not create a new PR/branch off the existing PR to fix/add something that is related and could've just been committed directly to the existing PR's branch
 
 When working on a PR, keep the PR description in sync with new commits being made
 
