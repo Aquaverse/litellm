@@ -193,3 +193,198 @@ def test_unreadable_or_remote_attachments_never_fall_back_to_original_content() 
     body: Final = {"messages": [{"role": "user", "content": [url]}]}
     with pytest.raises(HTTPException, match="inline_image_required"):
         expand(json.dumps(body).encode())
+
+
+def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+
+    calls: Final = [
+        {"id": key, "type": "function", "function": {"name": "lookup", "arguments": '{"item":"a"}'}}
+        for key in ("call_1", "call_2")
+    ]
+    body: Final = {
+        "model": "demo",
+        "stream": True,
+        "store": False,
+        "reasoning_effort": "low",
+        "stream_options": {"include_usage": True},
+        "tools": [
+            {"type": "function", "function": {"name": "lookup", "strict": False, "parameters": {"type": "object"}}}
+        ],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "messages": [
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "call_2", "name": "lookup", "content": "second"},
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "first"}]},
+        ],
+    }
+    fields, layout = expand(json.dumps(body).encode())
+    chat: Final = Chat.model_validate(fields)
+    assert layout.indexes == (0, 1, 2, 3)
+    assert chat.messages[1].model_dump(mode="json", exclude_none=True)["tool_calls"] == calls
+    assert chat.messages[2].tool_call_id == "call_2"
+    assert chat.messages[3].content == "first"
+    assert chat.model_dump(mode="json", exclude_none=True)["tools"] == body["tools"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"store": True},
+        {"api_key": "override"},
+        {"user_config": {}},
+        {"tools": [{"type": "web_search"}]},
+        {"tools": [{"type": "function", "function": {"name": "lookup", "api_base": "override"}}]},
+        {"messages": [{"role": "tool", "content": "unbound"}]},
+        {"messages": [{"role": "user", "content": "test", "tool_call_id": "call_1"}]},
+        {"messages": [{"role": "assistant", "content": None}]},
+    ],
+)
+def test_managed_chat_rejects_unsafe_options_and_malformed_tool_messages(extra: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": "test"}], **extra})
+
+
+def test_tool_definitions_arguments_and_results_share_aliases_without_breaking_json() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    email: Final = "sample@example.org"
+    args: Final = json.dumps({"nested": [{"address": email, "count": 2}]}).replace("@", r"\u0040")
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": email,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string", "description": email}},
+                        },
+                    },
+                }
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "messages": [
+                {"role": "user", "content": email},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": email,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": args}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": email},
+            ],
+        }
+    )
+    result, messages, tools = protect_chat(
+        chat.messages, chat.tools, ("body", "body", "body"), Privacy(scope="all"), Preferences()
+    )
+    alias: Final = messages[0].content
+    assert result.restore == {alias: email}
+    assert alias != email
+    assert tools and tools[0].function.description == alias
+    assert tools[0].function.parameters == {
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": alias}},
+    }
+    assert messages[1].reasoning_content == messages[2].content == alias
+    assert messages[1].tool_calls and messages[1].tool_calls[0].id == messages[2].tool_call_id
+    assert json.loads(messages[1].tool_calls[0].function.arguments) == {"nested": [{"address": alias, "count": 2}]}
+
+
+@pytest.mark.parametrize("location", ["description", "schema", "arguments", "result"])
+def test_mandatory_privacy_rules_cover_tools_without_user_opt_in(location: str) -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    policy: Final = Privacy(keywords=(Keyword(rule_id="blocked", term="restricted", action="block"),))
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "description": "restricted" if location == "description" else "search",
+                        "parameters": {
+                            "type": "object",
+                            "description": "restricted" if location == "schema" else "input",
+                        },
+                    },
+                }
+            ],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "arguments": json.dumps({"query": "restricted" if location == "arguments" else "ok"}),
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "restricted" if location == "result" else "ok"},
+            ],
+        }
+    )
+    result, messages, tools = protect_chat(chat.messages, chat.tools, ("body", "body"), policy, Preferences())
+    assert result.blocked and not messages and tools is None
+
+
+def test_structured_secret_is_blocked_or_masked_without_shifting_following_values() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    call: Final = {
+        "id": "one",
+        "type": "function",
+        "function": {
+            "name": "demo",
+            "arguments": json.dumps({"params": {"password": "synthetic", "visible": "after"}, "limit": 3}),
+        },
+    }
+    message: Final = Message.model_validate({"role": "assistant", "content": "", "tool_calls": [call]})
+    denied, _, _ = protect_chat((message,), None, ("body",), Privacy(), Preferences())
+    assert denied.blocked
+    masked, messages, _ = protect_chat(
+        (message,), None, ("body",), Privacy(scope="all", rules={"SECRET": "mask"}), Preferences()
+    )
+    assert not masked.restore and messages[0].tool_calls
+    assert json.loads(messages[0].tool_calls[0].function.arguments) == {
+        "params": {"password": "[REDACTED]", "visible": "after"},
+        "limit": 3,
+    }
+
+
+def test_orphan_tool_results_and_undeclared_tool_selection_are_rejected() -> None:
+    with pytest.raises(ValidationError, match="Unmatched tool result"):
+        Chat.model_validate(
+            {"model": "demo", "messages": [{"role": "tool", "tool_call_id": "other", "content": "result"}]}
+        )
+    with pytest.raises(ValidationError, match="declared tool"):
+        Chat.model_validate(
+            {
+                "model": "demo",
+                "messages": [{"role": "user", "content": "test"}],
+                "tool_choice": {"type": "function", "function": {"name": "unknown"}},
+            }
+        )

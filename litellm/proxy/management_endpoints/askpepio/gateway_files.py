@@ -22,6 +22,7 @@ from pydantic import Field, TypeAdapter
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
 from .gateway_policy import Contract
+from .gateway_tools import MessageFields
 
 _MAX_BYTES: Final = 8 * 1024 * 1024
 _MAX_PIXELS: Final = 12_000_000
@@ -68,9 +69,8 @@ class Text(Contract):
 _Part: TypeAlias = Annotated[Text | Inline | Picture, Field(discriminator="type")]
 
 
-class Incoming(Contract):
-    role: Literal["user", "assistant", "system", "developer"]
-    content: str | tuple[_Part, ...] = Field(repr=False)
+class Incoming(MessageFields):
+    content: str | tuple[_Part, ...] | None = Field(default=None, repr=False)
 
 
 class _OCR(Protocol):
@@ -281,7 +281,6 @@ def extract(file: File) -> str:
 @dataclass(frozen=True, slots=True)
 class Segment:
     index: int
-    role: str
     text: str
     attachment: bool
 
@@ -295,8 +294,13 @@ class Layout:
 
 
 def _parts(index: int, message: Incoming) -> Iterator[Segment]:
+    if message.content is None:
+        if not message.tool_calls:
+            raise HTTPException(422, "managed_text_chat_required")
+        yield Segment(index, "", False)
+        return
     if isinstance(message.content, str):
-        yield Segment(index, message.role, message.content, False)
+        yield Segment(index, message.content, False)
         return
     if not 1 <= len(message.content) <= 64:
         raise HTTPException(422, "invalid_parts")
@@ -308,19 +312,17 @@ def _parts(index: int, message: Incoming) -> Iterator[Segment]:
         if message.role != "user":
             raise HTTPException(422, "attachment_requires_user_message")
         if adjacent:
-            yield Segment(index, message.role, "".join(adjacent), False)
+            yield Segment(index, "".join(adjacent), False)
             adjacent.clear()
         if isinstance(item, Picture):
             suffix = ".png" if item.image_url.url.startswith("data:image/png;base64,") else ".jpg"
             if not item.image_url.url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
                 raise HTTPException(422, "inline_image_required")
-            yield Segment(
-                index, message.role, extract(File(filename="image" + suffix, file_data=item.image_url.url)), True
-            )
+            yield Segment(index, extract(File(filename="image" + suffix, file_data=item.image_url.url)), True)
         else:
-            yield Segment(index, message.role, extract(item.file), True)
+            yield Segment(index, extract(item.file), True)
     if adjacent:
-        yield Segment(index, message.role, "".join(adjacent), False)
+        yield Segment(index, "".join(adjacent), False)
 
 
 def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
@@ -340,4 +342,7 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
     layout: Final = Layout(
         digest, tuple(p.index for p in parts), frozenset(i for i, p in enumerate(parts) if p.attachment), len(messages)
     )
-    return {**body, "messages": [{"role": p.role, "content": p.text} for p in parts]}, layout
+    expanded: Final = [
+        {**messages[p.index].model_dump(exclude={"content"}, exclude_none=True), "content": p.text} for p in parts
+    ]
+    return {**body, "messages": expanded}, layout

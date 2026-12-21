@@ -1035,3 +1035,88 @@ async def test_long_report_exceeds_detail_limit_and_separates_cost_only_history(
         costs: Final = await http.get(base + "/costs/daily?range=all")
         assert costs.json()["totals"] == {"cost": data["totals"]["cost"]}
         assert "total_tokens" not in costs.text and "has_unattributed" not in costs.text
+
+
+async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma) -> None:
+    import json
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Privacy, Revision
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    await store.upsert_organization_membership(user_id="bob", organization_id="org", user_role="internal_user")
+    await db.litellm_verificationtoken.create(
+        data={"token": "bound", "user_id": "alice", "organization_id": "org", "models": ["demo", "private"]}
+    )
+    await db.askpepio_instancekeybinding.create(
+        data={
+            "org_id": "org",
+            "member_id": "alice",
+            "instance_id": "device",
+            "key_id": "bound",
+            "binding_version": 1,
+        }
+    )
+    catalog: Final = Catalog(
+        default="demo",
+        models=(
+            ModelRule(model="demo", name="Demo"),
+            ModelRule(model="private", name="Private", members=("bob",)),
+        ),
+    )
+    for resource, policy in (("privacy", Privacy(scope="all")), ("models", catalog)):
+        await publish(
+            store.gateway_reader(),
+            "org",
+            resource,
+            "operator",
+            Revision(expected_version=0, operation_id=resource),
+            policy,
+        )
+
+    text: Final = "contact@example.org"
+    call: Final = {
+        "type": "function",
+        "id": "call_1",
+        "function": {"name": "lookup", "arguments": json.dumps({"q": text})},
+    }
+    body: Final = {
+        "model": "demo",
+        "store": False,
+        "stream": True,
+        "tool_choice": "auto",
+        "tools": [
+            {"type": "function", "function": {"name": "lookup", "description": text, "parameters": {"type": "object"}}}
+        ],
+        "messages": [
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": text},
+        ],
+    }
+    fields, layout = expand(json.dumps(body).encode())
+    chat: Final = Chat.model_validate(fields)
+    with pytest.raises(HTTPException, match="outside_model_scope"):
+        await admit(store, "org", "bound", chat.model_copy(update={"model": "private"}), None, layout=layout)
+    with pytest.raises(HTTPException, match="invalid_instance_or_context"):
+        await admit(store, "org", "wrong", chat, None, layout=layout)
+    managed: Final = await admit(store, "org", "bound", chat, None, layout=layout)
+    outbound: Final = {**body, **managed.sanitized()}
+    assert text not in json.dumps(outbound)
+    assert outbound["tool_choice"] == "auto"
+    assert managed.messages[-1].tool_call_id == "call_1"
+    alias: Final = managed.messages[-1].content
+    assert await managed.display(alias) == text
+    assert managed.tools and managed.tools[0].function.description == alias
+    assert managed.messages[1].tool_calls
+    assert json.loads(managed.messages[1].tool_calls[0].function.arguments) == {"q": alias}
+    audit: Final = await db.query_raw('SELECT audit FROM "AskPepio_GatewayCall" WHERE call_id=$1', managed.call_id)
+    assert audit[0]["audit"]["count"] == 4
+    assert text not in json.dumps(audit)

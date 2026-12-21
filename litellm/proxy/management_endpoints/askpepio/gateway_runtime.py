@@ -24,8 +24,9 @@ from litellm.types.utils import ModelResponse
 from .gateway_api import runtime_store
 from .gateway_files import Layout, expand
 from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
-from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source, protect
+from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source
 from .gateway_providers import ProviderRoute, Providers
+from .gateway_tools import Message, Tool, ToolChoice, protect_chat
 from .store import PrismaAskPepioStore
 
 
@@ -63,15 +64,18 @@ async def allowed_models(auth: UserAPIKeyAuth) -> frozenset[str] | None:
     )
 
 
-class Message(Contract):
-    role: Literal["user", "assistant", "system", "developer"]
-    content: str = Field(max_length=150000)
-
-
 class Chat(Contract):
     messages: tuple[Message, ...] = Field(min_length=1, max_length=512)
     model: str = Field(min_length=1, max_length=256)
     stream: bool = False
+    store: Literal[False] = False
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
+    seed: int | None = None
+    tools: tuple[Tool, ...] | None = Field(default=None, max_length=128)
+    tool_choice: Literal["auto", "required", "none"] | ToolChoice | None = None
+    parallel_tool_calls: bool | None = None
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     temperature: float | None = None
     top_p: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
@@ -80,7 +84,25 @@ class Chat(Contract):
     stream_options: Mapping[Literal["include_usage"], bool] | None = None
 
     @model_validator(mode="after")
-    def validate_size(self) -> Self:
+    def validate_chat(self) -> Self:
+        if isinstance(self.tool_choice, ToolChoice) and self.tool_choice.function.name not in {
+            t.function.name for t in self.tools or ()
+        }:
+            raise ValueError("Tool choice must name a declared tool")
+        pending: Final[set[str]] = set()  # mutable-ok: match parallel tool replies in any order
+        for message in self.messages:
+            if message.tool_call_id:
+                if message.tool_call_id not in pending:
+                    raise ValueError("Unmatched tool result")
+                pending.remove(message.tool_call_id)
+            elif pending:
+                raise ValueError("Missing tool result")
+            elif message.tool_calls:
+                pending.update(call.id for call in message.tool_calls)
+                if len(pending) != len(message.tool_calls):
+                    raise ValueError("Duplicate tool call ID")
+        if pending:
+            raise ValueError("Missing tool result")
         if sum(len(m.content) for m in self.messages) > 200000:
             raise ValueError("Text limit exceeded")
         return self
@@ -97,10 +119,16 @@ class Managed:
     preference_key: str | None
     route: ProviderRoute | None
     output_limit: int | None = None
+    tools: tuple[Tool, ...] | None = field(default=None, repr=False)
 
     def sanitized(self) -> Mapping[str, object]:
         return {
-            "messages": [m.model_dump() for m in self.messages],
+            "messages": [m.model_dump(mode="json", exclude_none=True) for m in self.messages],
+            **(
+                {"tools": [t.model_dump(mode="json", exclude_none=True) for t in self.tools]}
+                if self.tools is not None
+                else {}
+            ),
             "disable_fallbacks": True,
             **({"max_tokens": self.output_limit} if self.output_limit else {}),
             "metadata": {"turn_off_message_logging": True},
@@ -230,9 +258,7 @@ async def admit(
             for i in range(len(chat.messages))
         )
         start: Final = time.monotonic()
-        protected: Final = protect(
-            tuple((src, m.content) for src, m in zip(sources, chat.messages, strict=True)), privacy, prefs
-        )
+        protected, messages, tools = protect_chat(chat.messages, chat.tools, sources, privacy, prefs)
         elapsed: Final = round((time.monotonic() - start) * 1000)
         options: Final[tuple[Source, ...]] = ("body", "attachment")
         effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
@@ -305,11 +331,12 @@ async def admit(
     return Managed(
         call_id,
         chat.model,
-        tuple(Message(role=m.role, content=text) for m, text in zip(chat.messages, protected.texts, strict=True)),
+        messages,
         protected.restore,
         store,
         key,
         pref_key,
         route,
         rate.output_limit if rate and not bound else None,
+        tools,
     )
