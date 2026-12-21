@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from .address_rules import find_addresses, trim_address_span
+from .analysis_cache import OnnxAnalysis
 from .config import DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS, LocalPresidioConfig
 from .errors import DetectorExecutionError
 from .lexicons import (
@@ -1339,7 +1340,10 @@ class RemotePresidioOnnxAnalyzer:
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
+        analysis: OnnxAnalysis | None = None,
     ) -> Sequence[RecognizerResultProtocol]:
+        if analysis is not None and analysis.cached is not None:
+            return analysis.cached
         if self._allow_fallback and self._fallback is not None and self._clock() < self._fallback_until:
             return self._analyze_with_fallback(
                 text=text,
@@ -1348,7 +1352,7 @@ class RemotePresidioOnnxAnalyzer:
                 entities=entities,
             )
         try:
-            return self._analyze_remote(
+            remote: Final = self._analyze_remote(
                 text=text,
                 language=language,
                 score_threshold=score_threshold,
@@ -1370,6 +1374,9 @@ class RemotePresidioOnnxAnalyzer:
                     entities=entities,
                 )
             raise
+        if analysis is not None:
+            analysis.record(remote)
+        return remote
 
 
 def _analyzer_entities(
@@ -1658,7 +1665,12 @@ class PiiDetector:
             return None
         return final_cand
 
-    def detect_pii_spans(self, text: str) -> tuple[str, tuple[SpanTuple, ...], bool]:
+    def detect_pii_spans(
+        self, text: str, *, analysis: OnnxAnalysis | None = None, use_local_cache: bool = True
+    ) -> tuple[str, tuple[SpanTuple, ...], bool]:
+        if analysis is not None or not use_local_cache:
+            language, detected = self._detect(text, analysis)
+            return language, detected, analysis is not None and analysis.cached is not None
         cfg: Final = self._config
         cache_key: Final = hashlib.sha1(
             (cfg.fingerprint() + "\x00" + text).encode("utf-8", "surrogatepass")
@@ -1669,6 +1681,15 @@ class PiiDetector:
                 self._cache.move_to_end(cache_key)
                 return cached[0], cached[1], True
 
+        lang, spans = self._detect(text, None)
+        with self._cache_lock:
+            self._cache[cache_key] = (lang, spans)
+            while len(self._cache) > max(cfg.analysis_cache_size, 1):
+                self._cache.popitem(last=False)
+        return lang, spans, False
+
+    def _detect(self, text: str, analysis: OnnxAnalysis | None) -> tuple[str, tuple[SpanTuple, ...]]:
+        cfg: Final = self._config
         detected_lang: Final = detect_language(text)
         german_doc: Final = looks_german_document(text)
         lang: Final = "de" if german_doc and detected_lang == "en" else detected_lang
@@ -1688,7 +1709,13 @@ class PiiDetector:
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:
-                part = engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
+                part = (
+                    engine.analyze(
+                        text=text, language=a_lang, score_threshold=0.35, entities=entities_arg, analysis=analysis
+                    )
+                    if isinstance(engine, RemotePresidioOnnxAnalyzer)
+                    else engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
+                )
             except DetectorExecutionError:
                 raise
             except (httpx.TimeoutException, LiteLLMTimeout) as exc:
@@ -1807,9 +1834,4 @@ class PiiDetector:
             else after_ctx
         )
 
-        spans: Final = normalize_spans(text, final_entities)
-        with self._cache_lock:
-            self._cache[cache_key] = (lang, spans)
-            while len(self._cache) > max(cfg.analysis_cache_size, 1):
-                self._cache.popitem(last=False)
-        return lang, spans, False
+        return lang, normalize_spans(text, final_entities)

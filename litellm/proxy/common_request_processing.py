@@ -4208,12 +4208,15 @@ class ProxyBaseLLMRequestProcessing:
             route=get_request_route(request=request),
             route_type=route_type,
         )
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            skip_guardrails=skip_guardrails,
-        )
+        from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+
+        with gateway_placeholders(admission.restore if admission is not None else ()):
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                skip_guardrails=skip_guardrails,
+            )
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,

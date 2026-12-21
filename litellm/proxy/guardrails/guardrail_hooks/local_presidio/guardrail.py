@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import (
@@ -29,6 +30,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
 )
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
 
+from .analysis_cache import AnalysisCache
 from .config import LocalPresidioConfig
 from .dual_check import (
     DualCheckEngine,
@@ -367,6 +369,10 @@ class LocalPresidioGuardrail(CustomGuardrail):
             if isinstance(raw_provider, _UnsetModelProvider)
             else raw_provider
         )
+        self._local_analysis_cache: Final = DualCache(
+            in_memory_cache=InMemoryCache(max_size_in_memory=resolved_cfg.analysis_cache_size)
+        )
+        self._shared_analysis_cache: Final = deps.dual_cache
         self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
         self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
         self._pdf_renderer: Final[PdfRendererProtocol | None] = deps.pdf_renderer
@@ -912,6 +918,22 @@ class LocalPresidioGuardrail(CustomGuardrail):
             no_retention=base.no_retention or policy.no_retention,
         )
 
+    def _analysis_history(
+        self,
+        data: Mapping[str, object],
+        auth: UserAPIKeyAuth | None,
+        cache: DualCache | None,
+        constraints: RequestPrivacyConstraints,
+    ) -> AnalysisCache | None:
+        cfg: Final = self._config
+        if constraints.no_retention or cfg.session_map_ttl_seconds <= 0:
+            return None
+        scope: Final = self._state_store.session_key(data, auth, for_analysis=True)
+        if not scope and auth is not None:
+            return None
+        shared: Final = (cache or self._shared_analysis_cache) if scope and not constraints.local_only else None
+        return AnalysisCache(shared or self._local_analysis_cache, cfg, scope)
+
     async def _collect_image_segments(
         self,
         messages: Sequence[object],
@@ -1021,7 +1043,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
         data: dict[str, object] | None = None,  # mutable-ok: LiteLLM pre_call_hook contract mutates data dict
         call_type: CallTypesLiteral = "completion",
     ) -> Exception | str | dict[str, object] | None:  # mutable-ok: matches CustomLogger return signature
-        _ = cache
         if data is None:
             return None
         if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
@@ -1095,11 +1116,17 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if not analyze_segments and not pending_tool_notice and not has_policy_work:
             return data
 
+        history: Final = (
+            self._analysis_history(data, user_api_key_dict, cache, constraints)
+            if analyze_segments and cfg.remote_analyzer_url
+            else None
+        )
         rule_cnt, sem_cnt, cache_hits, char_len = (
             await self._dual_check.inspect_segments(
                 segments=analyze_segments,
                 payload_version=payload_version,
                 is_internal_call=is_internal_call,
+                history=history,
             )
             if analyze_segments
             else (0, 0, 0, 0)

@@ -133,7 +133,7 @@ class PresidioStateStore:
     def _excluded_words(self) -> AbstractSet[str]:
         return BASE_EXCLUDED_WORDS | self._config.extra_excluded_words
 
-    def session_key(self, data: object, auth_context: object = None) -> str:
+    def session_key(self, data: object, auth_context: object = None, *, for_analysis: bool = False) -> str:
         payload: Final = as_str_mapping(data)
         if payload is None:
             return ""
@@ -155,10 +155,12 @@ class PresidioStateStore:
         runtime_session: Final = stable_session or openclaw_runtime_session(
             payload.get("messages") or payload.get("input")
         )
-        session_val: Final = runtime_session or _first_nonempty(
-            (payload.get("litellm_trace_id"), metadata.get("trace_id"), req_meta.get("trace_id"))
+        session_val: Final = runtime_session or (
+            ""
+            if for_analysis
+            else _first_nonempty((payload.get("litellm_trace_id"), metadata.get("trace_id"), req_meta.get("trace_id")))
         )
-        if not session_val:
+        if not session_val and not for_analysis:
             return ""
 
         auth_pairs: Final = (
@@ -169,6 +171,9 @@ class PresidioStateStore:
         )
         auth_tenant: Final = next((f"{ns}:{ident}" for ns, ident in auth_pairs if ident), "")
         if auth_context is not None and not auth_tenant:
+            return ""
+
+        if for_analysis and not session_val and not any(ident for ns, ident in auth_pairs if ns in ("user", "key")):
             return ""
 
         scope: Final = {
@@ -197,6 +202,8 @@ class PresidioStateStore:
                 )
             ),
         }
+        if for_analysis:
+            scope.update(auth_pairs)
         if not any(scope.values()):
             return f"session:{session_val}"
         material: Final = json.dumps(

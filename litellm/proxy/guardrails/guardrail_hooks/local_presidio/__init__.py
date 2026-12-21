@@ -57,6 +57,8 @@ _CONFIG_FIELDS: Final[tuple[str, ...]] = (
     "replace_model_base_url",
     "replace_model_name",
     "analyzer_config_path",
+    "analysis_cache_size",
+    "session_map_ttl_seconds",
     "remote_analyzer_url",
     "remote_analyzer_api_key",
     "remote_analyzer_timeout_seconds",

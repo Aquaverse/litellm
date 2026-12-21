@@ -9,6 +9,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
 
+from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .config import LocalPresidioConfig
 from .errors import (
     DetectorExecutionError,
@@ -657,29 +659,40 @@ class DualCheckEngine:
         self._config: Final = config
         self._detector: Final = detector
         self._classifier: Final = classifier or build_semantic_classifier(config)
+        self._history_locks: Final[WeakValueDictionary[str, asyncio.Lock]] = WeakValueDictionary()
 
     async def _detect_unique_texts(
         self,
         segments: Sequence[TextSegment],
+        history: AnalysisCache | None,
     ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: maps unique segment text to detector output
         unique_texts: Final = tuple(dict.fromkeys(seg.text for seg in segments if seg.analyze and seg.text.strip()))
         if not unique_texts:
             return {}
-        if len(unique_texts) == 1:
-            only_text: Final = unique_texts[0]
-            try:
-                single_res: Final = await asyncio.to_thread(self._detector.detect_pii_spans, only_text)
-            except DetectorExecutionError as err:
-                if err.code == "detector_timeout":
-                    raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))
-                raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
-            return {only_text: single_res}
+        if history is None:
+            return await self._detect_batch(unique_texts, None)
+        lock: Final = self._history_locks.setdefault(history.cache_key(unique_texts[0]), asyncio.Lock())
+        async with lock:
+            return await self._detect_batch(unique_texts, history)
+
+    async def _detect_batch(
+        self, unique_texts: Sequence[str], history: AnalysisCache | None
+    ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: assembled detector output by unique text
+        analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
 
         sem: Final = asyncio.Semaphore(_SEGMENT_INSPECT_CONCURRENCY)
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
             async with sem:
-                res: Final = await asyncio.to_thread(self._detector.detect_pii_spans, txt)
+                analysis: Final = analyses.get(txt) if history is not None else None
+                res: Final = await asyncio.to_thread(
+                    self._detector.detect_pii_spans,
+                    txt,
+                    analysis=analysis,
+                    use_local_cache=not self._config.remote_analyzer_url,
+                )
+                if history is not None and analysis is not None and analysis.completed is not None:
+                    await history.save(txt, analysis.completed)
                 return txt, res
 
         try:
@@ -696,13 +709,14 @@ class DualCheckEngine:
         segments: Sequence[TextSegment],
         payload_version: str,
         is_internal_call: bool,
+        history: AnalysisCache | None = None,
     ) -> tuple[int, int, int, int]:
         cfg: Final = self._config
         rule_span_count = 0  # rebind-ok: counts raw rule spans
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
-        detected_by_text: Final = await self._detect_unique_texts(segments)
+        detected_by_text: Final = await self._detect_unique_texts(segments, history)
         seen_texts: Final[set[str]] = set()  # mutable-ok: marks first vs repeated occurrences in request
 
         for seg in segments:

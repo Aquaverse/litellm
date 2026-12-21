@@ -2277,3 +2277,159 @@ async def test_phone_tail_and_derived_format_restoration_in_batch_and_streaming(
         emitted_parts.append(str(delta_map["content"]))
 
     assert "".join(emitted_parts) == "收到，本次号码以你最新提供的尾号 **8999** 为准，ending in 8999。"
+
+
+@pytest.mark.asyncio
+async def test_onnx_history_reuses_only_unchanged_user_and_tool_segments_across_workers() -> None:
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Preferences, Privacy, protect
+
+    observed: Final[list[str]] = []  # mutable-ok: captures outgoing ONNX requests
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        text: Final = str(json.loads(request.content)["text"])
+        observed.append(text)
+        start: Final = text.find("Alice Woods")
+        rows: Final = (
+            []
+            if start < 0
+            else [{"entity_type": "PERSON", "start": start, "end": start + len("Alice Woods"), "score": 0.98}]
+        )
+        return httpx.Response(200, json=rows)
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.com")
+    cache: Final = DualCache()
+
+    async def turn(team: str, session: str, tool: str, question: str) -> None:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url,
+                    http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+                ),
+                semantic_classifier=_StubSemanticClassifier(),
+            ),
+        )
+        protected: Final = protect(
+            (("body", "Email owner@example.com and contact Alice Woods"),), Privacy(scope="all"), Preferences()
+        )
+        messages: Final = [
+            {"role": "user", "content": protected.texts[0]},
+            {"role": "tool", "tool_call_id": "read", "content": tool},
+            {"role": "user", "content": question},
+        ]
+        with gateway_placeholders(protected.restore):
+            await guard.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(team_id=team),
+                cache=cache,
+                data={"session_id": session, "messages": messages},
+            )
+        assert "Alice Woods" not in messages[0]["content"]
+        assert next(iter(protected.restore)) in messages[0]["content"]
+        assert "Alice Woods" not in messages[1]["content"]
+
+    await turn("a", "one", "Contact Alice Woods", "First question")
+    assert len(observed) == 3
+    observed.clear()
+    await turn("a", "one", "Contact Alice Woods", "Second question")
+    assert observed == ["Second question"]
+    observed.clear()
+    await turn("a", "one", "Updated contact Alice Woods", "Second question")
+    assert observed == ["Updated contact Alice Woods"]
+    observed.clear()
+    await turn("a", "two", "Contact Alice Woods", "First question")
+    await turn("b", "one", "Contact Alice Woods", "First question")
+    assert len(observed) == 6
+
+
+@pytest.mark.asyncio
+async def test_onnx_history_retries_fallback_ignores_trace_and_respects_no_retention() -> None:
+    import asyncio
+
+    observed: Final[list[str]] = []  # mutable-ok: captures outbound analyzer calls
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        observed.append(str(json.loads(request.content)["text"]))
+        return httpx.Response(503 if len(observed) == 1 else 200, json=[])
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.com")
+    guard: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=cfg.remote_analyzer_url,
+                http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+                max_retries=0,
+                allow_fallback=True,
+                fallback=RegexFallbackAnalyzer(),
+                fallback_cooldown_seconds=0,
+            ),
+            semantic_classifier=_StubSemanticClassifier(),
+        ),
+    )
+
+    async def send(trace: str, *, no_retention: bool = False, user: str = "first") -> None:
+        await guard.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team", user_id=user),
+            data={
+                "litellm_trace_id": trace,
+                "metadata": {"no_retention": no_retention},
+                "messages": [{"role": "user", "content": "Read the report"}],
+            },
+        )
+
+    await send("fallback")
+    await asyncio.gather(send("retry"), send("overlap"))
+    assert observed == ["Read the report"] * 2
+    await send("private", no_retention=True)
+    await send("private-again", no_retention=True)
+    await send("new-user", user="second")
+    await send("history")
+    assert observed == ["Read the report"] * 5
+
+
+@pytest.mark.asyncio
+async def test_onnx_history_rechecks_expired_entries_and_user_supplied_placeholders() -> None:
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+
+    observed: Final[list[str]] = []  # mutable-ok: captures outbound analyzer calls
+    now = 100.0  # rebind-ok: controlled clock for expiry
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=lambda: now))
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        observed.append(str(json.loads(request.content)["text"]))
+        return httpx.Response(200, json=[])
+
+    cfg: Final = LocalPresidioConfig(
+        pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.com", session_map_ttl_seconds=10
+    )
+    guard: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=cfg.remote_analyzer_url,
+                http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+            ),
+            semantic_classifier=_StubSemanticClassifier(),
+        ),
+    )
+    placeholder: Final = "[EMAIL_" + "a" * 20 + "_0]"
+    prompt: Final = f"Read {placeholder}"
+
+    async def send() -> None:
+        await guard.async_pre_call_hook(
+            cache=cache,
+            user_api_key_dict=UserAPIKeyAuth(user_id="viewer"),
+            data={"messages": [{"role": "user", "content": prompt}]},
+        )
+
+    with gateway_placeholders((placeholder,)):
+        await send()
+    await send()
+    await send()
+    assert observed == [prompt, prompt]
+    now += 11
+    await send()
+    assert observed == [prompt, prompt, prompt]
