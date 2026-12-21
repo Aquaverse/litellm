@@ -1226,6 +1226,27 @@ def _patch_logging_flags(monkeypatch, needs_wrap=False, needs_per_chunk=False):
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_encodes_a_guardrail_tail_dict_as_json_before_done() -> None:
+    tail: Final = {"choices": [{"index": 0, "delta": {"content": 'it\'s "ready"\n完成'}}]}
+    _, _, frames = await _served(_async_iter((_simple_chunk(), tail)), {"model": "m"})
+
+    assert len(frames) == 3
+    assert json.loads(frames[1].removeprefix("data: ")) == {**tail, "model": "m"}
+    assert frames[2] == "data: [DONE]"
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_reports_unencodable_choices_without_exposing_masked_values() -> None:
+    tail: Final = {"choices": [{"index": 0, "delta": {"content": _MaskedReprString("hook-canary")}}]}
+    _, _, frames = await _served(_async_iter((_simple_chunk(), tail)))
+
+    assert len(frames) == 3
+    assert _error_of(frames[1])["code"] == "500"
+    assert "hook-canary" not in frames[1]
+    assert frames[2] == "data: [DONE]"
+
+
+@pytest.mark.asyncio
 async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
     _patch_logging_flags(monkeypatch)
 
@@ -1954,7 +1975,7 @@ async def _blocked_after(chunks: int, detail: dict[str, object]) -> AsyncIterato
 
 
 async def _served(
-    upstream: AsyncIterator[ModelResponseStream], request_data: dict[str, object] | None = None
+    upstream: AsyncIterator[object], request_data: dict[str, object] | None = None
 ) -> tuple[int, str | None, tuple[str, ...]]:
     response: Final = await create_response(
         generator=async_data_generator(

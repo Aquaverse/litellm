@@ -151,11 +151,24 @@ def _carries_a_type(chunk: object) -> bool:
     return _is_dict(chunk) and type(chunk) is dict and "type" in chunk
 
 
-def responses_chunk_data(chunk: object) -> str | None:
+def _plain_json_chunk_data(chunk: object) -> str | None:
     try:
-        return json.dumps(chunk, allow_nan=False) if _carries_a_type(chunk) and _is_plain_json(chunk) else None
+        return json.dumps(chunk, allow_nan=False) if _is_plain_json(chunk) else None
     except (ValueError, RecursionError):
         return None
+
+
+def responses_chunk_data(chunk: object) -> str | None:
+    return _plain_json_chunk_data(chunk) if _carries_a_type(chunk) else None
+
+
+def chat_chunk_data(chunk: object) -> str | None:
+    if not _is_dict(chunk) or "choices" not in chunk:
+        return None
+    encoded: Final = _plain_json_chunk_data(chunk)
+    if encoded is None:
+        raise ValueError("Cannot encode chat stream chunk as JSON")
+    return encoded
 
 
 def sse_error_object(data: str | bytes) -> Mapping[str, object] | None:
