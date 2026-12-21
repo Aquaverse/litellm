@@ -13,11 +13,12 @@ import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Annotated, Final, Literal, Protocol, TypeAlias
+from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 from xml.etree import ElementTree
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, model_validator
+from pydantic_core import PydanticCustomError
 
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
@@ -71,6 +72,12 @@ _Part: TypeAlias = Annotated[Text | Inline | Picture, Field(discriminator="type"
 
 class Incoming(MessageFields):
     content: str | tuple[_Part, ...] | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def check_content(self) -> Self:
+        if self.content is None and not self.tool_calls:
+            raise PydanticCustomError("missing_content", "Expected message content or tool calls")
+        return self
 
 
 class _OCR(Protocol):
@@ -295,8 +302,6 @@ class Layout:
 
 def _parts(index: int, message: Incoming) -> Iterator[Segment]:
     if message.content is None:
-        if not message.tool_calls:
-            raise HTTPException(422, "managed_text_chat_required")
         yield Segment(index, "", False)
         return
     if isinstance(message.content, str):

@@ -10,6 +10,7 @@ from typing import Annotated, Final, Literal, Self, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
+from pydantic_core import PydanticCustomError
 
 from .gateway_policy import Contract, Preferences, Privacy, Protection, Source, protect
 
@@ -58,9 +59,9 @@ class MessageFields(Contract):
     @model_validator(mode="after")
     def check_role(self) -> Self:
         if (self.role == "tool") != (self.tool_call_id is not None):
-            raise ValueError("Only tool messages require a tool call ID")
+            raise PydanticCustomError("invalid_tool_call_id_role", "Only tool messages require a tool call ID")
         if self.role != "assistant" and (self.tool_calls or self.reasoning_content is not None):
-            raise ValueError("Expected assistant tool calls or reasoning")
+            raise PydanticCustomError("invalid_assistant_fields", "Expected assistant tool calls or reasoning")
         return self
 
 

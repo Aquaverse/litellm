@@ -16,7 +16,9 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
 
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse
@@ -88,23 +90,23 @@ class Chat(Contract):
         if isinstance(self.tool_choice, ToolChoice) and self.tool_choice.function.name not in {
             t.function.name for t in self.tools or ()
         }:
-            raise ValueError("Tool choice must name a declared tool")
+            raise PydanticCustomError("undeclared_tool_choice", "Tool choice must name a declared tool")
         pending: Final[set[str]] = set()  # mutable-ok: match parallel tool replies in any order
         for message in self.messages:
             if message.tool_call_id:
                 if message.tool_call_id not in pending:
-                    raise ValueError("Unmatched tool result")
+                    raise PydanticCustomError("unmatched_tool_result", "Unmatched tool result")
                 pending.remove(message.tool_call_id)
             elif pending:
-                raise ValueError("Missing tool result")
+                raise PydanticCustomError("missing_tool_result", "Missing tool result")
             elif message.tool_calls:
                 pending.update(call.id for call in message.tool_calls)
                 if len(pending) != len(message.tool_calls):
-                    raise ValueError("Duplicate tool call ID")
+                    raise PydanticCustomError("duplicate_tool_call_id", "Duplicate tool call ID")
         if pending:
-            raise ValueError("Missing tool result")
+            raise PydanticCustomError("missing_tool_result", "Missing tool result")
         if sum(len(m.content) for m in self.messages) > 200000:
-            raise ValueError("Text limit exceeded")
+            raise PydanticCustomError("chat_text_limit", "Text limit exceeded")
         return self
 
 
@@ -188,6 +190,30 @@ def current(request: Request) -> Managed | None:
     return item if isinstance(item, Managed) else None
 
 
+# Pydantic locations can contain arbitrary user-supplied keys, including secrets.
+_LOG_FIELDS: Final = (
+    frozenset(Chat.model_fields)
+    | frozenset(Message.model_fields)
+    | frozenset(
+        """
+    type function arguments parameters description strict id text image_url url detail file filename file_data
+    include_usage include_obfuscation metadata prompt_cache_key prompt_cache_retention stop response_format
+    user service_tier priority reasoning reasoning_details thinking enable_thinking chat_template_kwargs
+    cache_control tool_stream extra_body extra_content safety_identifier api_base api_key
+    """.split()
+    )
+)
+
+
+def _log_rejection(exc: ValidationError) -> None:
+    errors: Final = exc.errors(include_input=False, include_context=False, include_url=False)
+    for error in errors[:3]:
+        loc = error["loc"]
+        prefix = ("messages",) if loc and isinstance(loc[0], int) else ()
+        path = ".".join(str(part) if isinstance(part, int) or part in _LOG_FIELDS else "?" for part in prefix + loc)
+        verbose_proxy_logger.warning("event=managed_chat_rejected path=%s reason=%s", path or "chat", error["type"])
+
+
 async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
     if not enabled(auth):
         return None
@@ -200,7 +226,8 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
         fields, layout = await asyncio.to_thread(expand, raw)
         chat: Final = Chat.model_validate(fields)
     except ValidationError as exc:
-        raise HTTPException(422, "managed_text_chat_required") from exc
+        _log_rejection(exc)
+        raise HTTPException(422, "managed_text_chat_required") from None
     result: Final = await admit(
         runtime_store(),
         auth.org_id or "",

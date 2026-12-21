@@ -231,6 +231,49 @@ def test_openclaw_streaming_request_and_parallel_tool_history_survive_expansion(
     assert chat.model_dump(mode="json", exclude_none=True)["tools"] == body["tools"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "diagnostic"),
+    [
+        ({"metadata": {"private-name": "private-value"}}, "path=metadata reason=extra_forbidden"),
+        ({"private-name\nforged": "private-value"}, "path=? reason=extra_forbidden"),
+        ({"messages": [{"role": "assistant", "content": None}]}, "path=messages.0 reason=missing_content"),
+        (
+            {"messages": [{"role": "tool", "tool_call_id": "private-id", "content": "private-value"}]},
+            "path=chat reason=unmatched_tool_result",
+        ),
+        (
+            {"tools": [{"type": "function", "function": {"name": "private-name!"}}]},
+            "path=tools.0.function.name reason=string_pattern_mismatch",
+        ),
+    ],
+)
+async def test_managed_rejection_logs_only_safe_fields(
+    extra: dict[str, object], diagnostic: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+
+    from fastapi import Request
+
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import prepare
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    auth: Final = UserAPIKeyAuth(metadata={"askpepio_instance_id": "private-device"})
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "private-content"}], **extra}
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": json.dumps(body).encode()}
+
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions"}, receive)
+    with caplog.at_level("WARNING", logger=verbose_proxy_logger.name), pytest.raises(HTTPException) as error:
+        await prepare(request, auth)
+    assert (error.value.status_code, error.value.detail) == (422, "managed_text_chat_required")
+    assert f"event=managed_chat_rejected {diagnostic}" in caplog.messages
+    assert "private-" not in caplog.text and "forged" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "extra",
     [
