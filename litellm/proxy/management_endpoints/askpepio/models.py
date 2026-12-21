@@ -20,7 +20,7 @@ ADMIN_SUBJECT_TOKEN_TYP: Final = "ap-admin+jwt"
 REVOKE_CLIENT_ASSERTION_TYP: Final = "ap-revoke+jwt"
 
 PLATFORM_SCOPES: Final = frozenset({"org.create", "org.update", "team.manage", "org_admin.assign"})
-SETUP_SCOPES: Final = frozenset(
+CORE_SETUP_SCOPES: Final = frozenset(
     {
         "gateway.privacy.read",
         "gateway.privacy.write",
@@ -29,19 +29,16 @@ SETUP_SCOPES: Final = frozenset(
         "gateway.models.write",
     }
 )
-GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset(
+SETUP_SCOPES: Final = CORE_SETUP_SCOPES | frozenset(
     {
         "gateway.audit.read",
         "gateway.providers.read",
         "gateway.providers.write",
-        "usage.settings.write",
-        "cost.reconcile",
-        "cost.read",
-        "cost.export",
         "budget.read",
         "budget.write",
     }
 )
+GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset({"usage.settings.write", "cost.reconcile", "cost.read", "cost.export"})
 ORG_ADMIN_SCOPES: Final = frozenset({"usage.read", "member.manage", "instance.manage"}) | GATEWAY_SCOPES
 CONSOLE_ALLOWED_SCOPES: Final = PLATFORM_SCOPES | ORG_ADMIN_SCOPES
 PROVISION_ALLOWED_SCOPES: Final = frozenset(
@@ -355,6 +352,7 @@ class OrganizationMembershipRecord(BaseModel):
     created_at: datetime | None = None
     setup_scopes: tuple[str, ...] | None = None
     setup_version: int = 0
+    setup_extended: bool = False
 
     def assignment_id(self) -> str:
         # A re-created membership must not inherit an earlier assignment's permissions.
@@ -371,7 +369,8 @@ class OrganizationMembershipRecord(BaseModel):
         )
         if self.setup_scopes is None:
             return inherited
-        return (inherited - SETUP_SCOPES) | (SETUP_SCOPES.intersection(self.setup_scopes))
+        managed: Final = SETUP_SCOPES if self.setup_extended else CORE_SETUP_SCOPES
+        return (inherited - managed) | managed.intersection(self.setup_scopes)
 
 
 class TeamMembershipRecord(BaseModel):

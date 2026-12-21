@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 
 from fastapi import HTTPException
 from pydantic import Field, field_validator
@@ -29,7 +29,12 @@ class SetupPermissions(Contract):
         return tuple(sorted(scopes))
 
 
+class ExtendedPermissions(SetupPermissions):
+    extended: Literal[True] = True
+
+
 class SetupEdit(Revision):
+    extended: bool = False
     assignment: str = Field(pattern=r"^[0-9a-f]{64}$")
     permissions: SetupPermissions
 
@@ -77,6 +82,7 @@ async def readiness(store: PrismaAskPepioStore, org: str, scopes: frozenset[str]
     models: Final = await revision(db, org, "models")
     privacy: Final = await revision(db, org, "privacy")
     providers: Final = await revision(db, org, "providers")
+    budgets: Final = await revision(db, org, "budgets") if "budget.read" in scopes else None
     catalog: Final = Catalog.model_validate(models.payload) if models.version else None
     policy: Final = Privacy.model_validate(privacy.payload) if privacy.version else None
     directory: Final = Providers.model_validate(providers.payload)
@@ -91,6 +97,7 @@ async def readiness(store: PrismaAskPepioStore, org: str, scopes: frozenset[str]
         "models_version": models.version,
         "privacy_version": privacy.version,
         "providers_version": providers.version,
+        "budgets_version": budgets.version if budgets else None,
         "default": catalog.default if catalog and "gateway.models.read" in scopes else None,
         "scope": policy.scope if policy and "gateway.privacy.read" in scopes else None,
         "unavailable": unavailable if "gateway.models.read" in scopes else (),

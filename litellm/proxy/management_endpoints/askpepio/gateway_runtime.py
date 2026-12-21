@@ -24,6 +24,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
+from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import Layout, expand
 from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
 from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source
@@ -221,6 +222,46 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
         return None
     if current(request):
         raise HTTPException(403, "managed_routing_retry")
+    try:
+        return await _prepare_managed(request, auth)
+    except HTTPException as exc:
+        if exc.detail in EARLY_FAILURES and auth.org_id:
+            trace: Final = str(uuid4())
+            verbose_proxy_logger.warning("event=managed_chat_denied request_id=%s reason=%s", trace, exc.detail)
+            exc.headers = {**(exc.headers or {}), "X-Request-ID": trace}
+            try:
+                await _record_denial(auth.org_id, auth.api_key or auth.token or "", trace, exc.detail)
+            except Exception:  # noqa: BLE001  # Audit storage failures must preserve the original rejection.
+                verbose_proxy_logger.warning("event=managed_denial_audit_failed request_id=%s", trace)
+        raise
+
+
+async def _record_denial(org: str, key: str, trace: str, reason: str) -> None:
+    db: Final = runtime_store().gateway_reader()
+    owner, _ = await resolve(db, org, key, None)
+    await record(
+        db,
+        Entry(
+            call_id=trace,
+            org_id=org,
+            member_id=owner.member_id,
+            instance_id=owner.instance_id,
+            agent_id=None,
+            run_id=None,
+            request_id=trace,
+            model="unknown",
+            created_at=datetime.now(timezone.utc),
+            status="denied",
+            reserved=0,
+            amount=None,
+            usage=None,
+            snapshot=Snapshot(rate=None, model_name="unknown", catalog_version=0),
+            audit={"reason": reason},
+        ),
+    )
+
+
+async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
     try:
         raw: Final = await request.body()
         if len(raw) > 12_000_000:

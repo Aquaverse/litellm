@@ -45,13 +45,17 @@ def _approvals(raw: str) -> tuple[Approval, ...]:
         raise HTTPException(503, "invalid_provider_approvals") from None
 
 
+def approvals_for(org: str) -> tuple[Approval, ...]:
+    return tuple(a for a in _approvals(os.getenv("ASKPEPIO_PROVIDER_APPROVALS", "[]")) if a.org_id == org)
+
+
 class Provider(Destination):
     provider_id: Identifier
     name: str = Field(min_length=1, max_length=180)
     enabled: bool = True
 
     def approval(self, org: str) -> Approval:
-        rules: Final = _approvals(os.getenv("ASKPEPIO_PROVIDER_APPROVALS", "[]"))
+        rules: Final = approvals_for(org)
         matches: Final = tuple(
             rule
             for rule in rules

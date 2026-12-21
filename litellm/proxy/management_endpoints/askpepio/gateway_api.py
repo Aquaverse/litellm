@@ -19,6 +19,7 @@ from . import gateway_reports as reports
 from .auth_service import AskPepioAuthService
 from .endpoints import get_askpepio_auth_service
 from .gateway_corrections import Correction, exceptions, history, repair
+from .gateway_diagnostics import diagnostics, provider_details
 from .gateway_files import File, extract
 from .gateway_ledger import (
     Context,
@@ -38,9 +39,9 @@ from .gateway_ledger import (
 )
 from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
 from .gateway_providers import Providers
-from .gateway_setup import SetupEdit, candidates, membership_for, readiness, router_catalog
+from .gateway_setup import ExtendedPermissions, SetupEdit, candidates, membership_for, readiness, router_catalog
 from .jwt_verifier import AskPepioAuthError
-from .models import SETUP_SCOPES, AuthenticatedMgmtCaller
+from .models import CORE_SETUP_SCOPES, SETUP_SCOPES, AuthenticatedMgmtCaller
 from .store import PrismaAskPepioStore
 
 router: Final = APIRouter(prefix="/organizations/{org_id}")
@@ -166,14 +167,33 @@ async def change_setup_access(admin: _Admin, subject: str, body: SetupEdit) -> S
         raise HTTPException(403, "org_admin_required")
     if body.assignment != member.assignment_id():
         raise HTTPException(409, "assignment_changed")
-    return await admin.write("org_admin.assign", member.access_resource(), body, body.permissions)
+    extended: Final = body.extended or not CORE_SETUP_SCOPES.issuperset(body.permissions.scopes)
+    if member.setup_extended and not extended:
+        raise HTTPException(409, "extended_permissions_required")
+    permissions: Final = ExtendedPermissions(scopes=body.permissions.scopes) if extended else body.permissions
+    return await admin.write("org_admin.assign", member.access_resource(), body, permissions)
+
+
+@router.get("/gateway/changes", openapi_extra=_META)
+async def get_changes(admin: _Admin) -> _Result:
+    """List recent setup revisions and failed requests without including message text or credentials."""
+    await admin.require("gateway.audit.read")
+    async with admin.store.gateway_transaction(admin.org) as db:
+        await reconcile(db, admin.org)
+    return await diagnostics(admin.store.gateway_reader(), admin.org)
 
 
 @router.get("/gateway/providers", openapi_extra=_META)
-async def get_providers(admin: _Admin) -> Settings:
+async def get_providers(admin: _Admin) -> _Result:
     """Read the organization's supplier names, endpoints, and credential references."""
     await admin.require("gateway.providers.read")
-    return await revision(admin.store.gateway_reader(), admin.org, "providers")
+    db: Final = admin.store.gateway_reader()
+    settings: Final = await revision(db, admin.org, "providers")
+    if settings.version:
+        async with admin.store.gateway_transaction(admin.org) as tx:
+            await reconcile(tx, admin.org)
+    eligible: Final = await candidates(admin.store, admin.org, router_catalog())
+    return await provider_details(db, admin.org, settings, eligible)
 
 
 @router.put("/gateway/providers", openapi_extra=_META)
@@ -271,11 +291,19 @@ async def get_budgets(admin: _Admin, request: Request) -> _Result:
     await admin.require("budget.read")
     async with admin.store.gateway_transaction(admin.org) as db:
         await reconcile(db, admin.org)
+        saved: Final = await revision(db, admin.org, "budgets")
+        amounts: Final = await balances(db, admin.org)
+        if request.url.path.endswith("/alerts"):
+            return {"version": saved.version, "rules": tuple(r for r in amounts if r.alert)}
+        models: Final = await revision(db, admin.org, "models")
+        catalog: Final = Catalog.model_validate(models.payload).models if models.version else ()
+        prices: Final = rates()
         return {
-            "version": (await revision(db, admin.org, "budgets")).version,
-            "rules": tuple(
-                r for r in await balances(db, admin.org) if r.alert or not request.url.path.endswith("/alerts")
-            ),
+            "version": saved.version,
+            "payload": saved.payload,
+            "currency": "CNY",
+            "targets": tuple({"model": m.model, "enabled": m.enabled, "priced": m.model in prices} for m in catalog),
+            "rules": amounts,
         }
 
 

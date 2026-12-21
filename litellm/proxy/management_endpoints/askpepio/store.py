@@ -1016,7 +1016,13 @@ class PrismaAskPepioStore:
         if not permissions.version:
             return member
         scopes: Final = TypeAdapter(tuple[str, ...]).validate_python(permissions.payload["scopes"])
-        return member.model_copy(update={"setup_scopes": scopes, "setup_version": permissions.version})
+        return member.model_copy(
+            update={
+                "setup_scopes": scopes,
+                "setup_version": permissions.version,
+                "setup_extended": permissions.payload.get("extended") is True,
+            }
+        )
 
     async def upsert_organization_membership(
         self, *, user_id: str, organization_id: str, user_role: str

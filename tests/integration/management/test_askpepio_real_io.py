@@ -1142,7 +1142,7 @@ async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
     root: Final = "/management/v1/askpepio/organizations/org/gateway"
     url: Final = root + "/admins/admin"
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
-    async with await _console_client(db, ("usage.read", "gateway.privacy.read")) as http:
+    async with await _console_client(db, ("usage.read", "gateway.privacy.read", "budget.read")) as http:
         await store.create_organization_with_budget(
             OrganizationCreateInput(organization_id="other", organization_alias="other", actor="setup")
         )
@@ -1150,7 +1150,7 @@ async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
             user_id="admin/operator", organization_id="other", user_role="org_admin"
         )
         assert (await http.get(url)).status_code == 403
-        assert (await http.get(root + "/setup")).json()["scopes"] == ["gateway.privacy.read"]
+        assert (await http.get(root + "/setup")).json()["scopes"] == ["budget.read", "gateway.privacy.read"]
         await store.upsert_platform_admin_grant(
             issuer="issuer",
             subject="operator",
@@ -1195,7 +1195,13 @@ async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
         other: Final = await store.get_organization_membership(user_id="admin/operator", organization_id="other")
         assert other and other.setup_scopes is None
         assert (await http.get(root + "/privacy")).status_code == 200
-        revoke: Final = {**edit, "operation_id": "remove", "expected_version": 1, "permissions": {"scopes": []}}
+        revoke: Final = {
+            **edit,
+            "extended": True,
+            "operation_id": "remove",
+            "expected_version": 1,
+            "permissions": {"scopes": []},
+        }
         assert (await http.put(url, headers=headers, json=revoke)).status_code == 200
         assert (await http.get(root + "/privacy")).status_code == 403
         assert (await http.get(root + "/setup")).json()["scopes"] == []
@@ -1206,8 +1212,17 @@ async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
         )
         fresh: Final = (await http.get(url, headers=headers)).json()
         assert fresh["assignment"] != assignment and fresh["version"] == 0
-        assert fresh["scopes"] == ["gateway.privacy.read"]
+        assert fresh["scopes"] == ["budget.read", "gateway.privacy.read"]
         assert (await http.put(url, headers=headers, json=edit)).status_code == 409
+        legacy: Final = {
+            **edit,
+            "assignment": fresh["assignment"],
+            "operation_id": "legacy",
+            "permissions": {"scopes": []},
+        }
+        assert (await http.put(url, headers=headers, json=legacy)).status_code == 200
+        assert (await http.get(root + "/setup")).json()["scopes"] == ["budget.read"]
+        assert (await http.get(root + "/changes")).status_code == 403
 
 
 async def test_setup_readiness_checks_template_router_catalog_and_privacy(
@@ -1294,3 +1309,154 @@ async def test_device_catalog_prioritizes_visible_default(db: Prisma, monkeypatc
     )
     result: Final = await proxy_server._key_model_listing(auth, proxy_server.GLOBAL_ALIASES_ONLY, frozenset())
     assert [row["id"] for row in result.rows] == ["zulu", "alpha"]
+
+
+async def test_provider_mappings_and_revision_diagnostics_are_scoped(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.models import SETUP_SCOPES
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    monkeypatch.setenv("ASKPEPIO_TEMPLATE_KEY_ID", "template")
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "demo", "litellm_params": {"model": "openai/demo", "api_key": "local"}}]),
+    )
+    secret: Final = secrets.token_urlsafe(32)
+    monkeypatch.setenv("TEST_ROUTE_REFERENCE", secret)
+    destination: Final = {
+        "protocol": "openai",
+        "endpoint": "https://example.org/v1",
+        "credential": "TEST_ROUTE_REFERENCE",
+    }
+    approval: Final = {
+        **destination,
+        "org_id": "org",
+        "version": "approved",
+        "models": {"demo": "upstream", "other": "outside"},
+    }
+    monkeypatch.setenv(
+        "ASKPEPIO_PROVIDER_APPROVALS", json.dumps([approval, {**approval, "org_id": "elsewhere", "version": "hidden"}])
+    )
+    base: Final = "/management/v1/askpepio/organizations/org/gateway"
+    async with await _console_client(db, ("usage.read", *SETUP_SCOPES)) as http:
+        await db.litellm_verificationtoken.create(data={"key_id": "template", "token": "template", "models": ["demo"]})
+        supplier: Final = {**destination, "name": "Supplier", "provider_id": "p"}
+        edit: Final = {"operation_id": "register", "expected_version": 0, "providers": {"items": [supplier]}}
+        assert (await http.put(base + "/providers", json=edit)).status_code == 200
+        listed: Final = await http.get(base + "/providers")
+        assert secret not in listed.text
+        assert listed.json()["approvals"] == [
+            {**destination, "version": "approved", "models": {"demo": "upstream"}, "credential_ready": True}
+        ]
+        rule: Final = {"model": "demo", "name": "Demo", "provider_id": "p", "code": "upstream"}
+        mapping: Final = {
+            "expected_version": 0,
+            "operation_id": "map",
+            "catalog": {"default": "demo", "models": [rule]},
+        }
+        assert (await http.put(base + "/models", json=mapping)).status_code == 200
+        changed: Final = {"default": "demo", "models": [{"model": "demo", "name": "Demo"}]}
+        assert (
+            await http.put(base + "/models", json={"operation_id": "rebind", "expected_version": 1, "catalog": changed})
+        ).status_code == 409
+        await db.execute_raw(
+            """INSERT INTO "AskPepio_GatewayCall"
+            (org_id,member_id,instance_id,call_id,request_id,model,status,reserved,snapshot,audit)
+            VALUES ('org','a','d','c','r','demo','failed',0,$1::jsonb,$2::jsonb)""",
+            json.dumps({"provider_id": "p", "provider_version": 1, "approval_version": "approved"}),
+            json.dumps({"reason": secret, "messages": secret}),
+        )
+        connections: Final = (await http.get(base + "/providers")).json()["connections"]
+        assert connections[0]["provider_id"] == "p" and connections[0]["status"] == "failed"
+        result: Final = await http.get(base + "/changes")
+        assert result.status_code == 200, result.text
+        assert secret not in result.text and "TEST_ROUTE_REFERENCE" not in result.text
+        assert {r["resource"] for r in result.json()["changes"]} == {"models", "providers"}
+        assert result.json()["failures"][0]["reason"] == "failed"
+        assert (await http.get(base.replace("/org/", "/other/") + "/changes")).status_code == 403
+
+
+async def test_budget_readback_separates_config_from_live_balances(db: Prisma, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Revision
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    monkeypatch.setenv("ASKPEPIO_CNY_RATES", "{}")
+    url: Final = "/management/v1/askpepio/organizations/org/budgets"
+    async with await _console_client(db, ("budget.read", "budget.write")) as http:
+        store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+        await store.upsert_organization_membership(user_id="alice", organization_id="org", user_role="internal_user")
+        await publish(
+            store.gateway_reader(),
+            "org",
+            "models",
+            "operator",
+            Revision(expected_version=0, operation_id="catalog"),
+            Catalog(default="demo", models=(ModelRule(model="demo", name="Demo"),)),
+        )
+        draft: Final = {
+            "rules": [
+                {"scope": scope, "target": target, "period": period, "mode": "block", "amount_micros": 10000}
+                for scope, target, period in (
+                    ("organization", None, "monthly"),
+                    ("member", "alice", "daily"),
+                    ("model", "demo", "daily"),
+                )
+            ]
+        }
+        edit: Final = {"operation_id": "budget", "expected_version": 0, "budgets": draft}
+        result: Final = await http.put(url, json=edit)
+        assert result.status_code == 200, result.text
+        read: Final = (await http.get(url)).json()
+        assert read["payload"] == result.json()["payload"]
+        assert read["currency"] == "CNY" and read["targets"] == [{"model": "demo", "enabled": True, "priced": False}]
+        assert len(read["rules"]) == 3 and all(r["available"] == 10000 for r in read["rules"])
+        assert (await http.put(url, json=edit)).json() == result.json()
+        assert (await http.put(url, json={**edit, "operation_id": "conflict"})).status_code == 409
+        assert (await http.get(url.replace("/budgets", "/gateway/changes"))).status_code == 403
+
+
+async def test_setup_failures_are_traceable_without_storing_request_content(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from fastapi import HTTPException, Request
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import prepare
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db))
+    auth: Final = UserAPIKeyAuth(token="bound", org_id="org", metadata={"askpepio_instance_id": "pc"})
+    private: Final = secrets.token_urlsafe(24)
+    async with await _console_client(db, ("gateway.audit.read",)) as http:
+        await db.litellm_verificationtoken.create(
+            data={"token": "bound", "user_id": "alice", "organization_id": "org", "models": ["demo"]}
+        )
+        await db.askpepio_instancekeybinding.create(
+            data={"org_id": "org", "instance_id": "pc", "member_id": "alice", "key_id": "bound", "binding_version": 1}
+        )
+        for store, code, reason in ((True, 422, "managed_text_chat_required"), (False, 403, "gateway_not_configured")):
+            body = {"model": "demo", "store": store, "messages": [{"role": "user", "content": private}]}
+
+            async def receive(payload: bytes = json.dumps(body).encode()) -> dict[str, object]:
+                return {"type": "http.request", "body": payload}
+
+            request = Request(
+                {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}, receive
+            )
+            with pytest.raises(HTTPException) as error:
+                await prepare(request, auth)
+            assert error.value.status_code == code
+            assert error.value.headers
+            trace = error.value.headers["X-Request-ID"]
+            response = await http.get("/management/v1/askpepio/organizations/org/gateway/changes")
+            assert any(row["request_id"] == trace and row["reason"] == reason for row in response.json()["failures"])
+        rows: Final = await db.query_raw('SELECT * FROM "AskPepio_GatewayCall"')
+        assert len(rows) == 2 and private not in str(rows)
+        assert all(r["reserved"] == 0 and r["status"] == "denied" for r in rows)
