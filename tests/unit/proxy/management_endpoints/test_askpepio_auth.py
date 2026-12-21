@@ -694,7 +694,7 @@ class TestAskPepioConfigLoader:
         assert config.trusted_issuer == TRUSTED_ISSUER + "/"
         assert config.jwt_algorithm == "RS256"
         assert config.assertion_ttl_seconds == 60
-        assert config.access_token_ttl_seconds == 300
+        assert config.access_token_ttl_seconds == 600
         assert config.clock_skew_seconds == 10
         assert CONSOLE_KID in config.console_public_keys
         assert PROVISION_KID in config.provision_public_keys
@@ -1140,12 +1140,13 @@ class TestAskPepioTokenExchangeAndRevocation:
         )
         assert response.token_type == "Bearer"
         assert response.issued_token_type == ISSUED_TOKEN_TYPE_ACCESS_TOKEN
-        assert response.expires_in == 300
+        assert response.expires_in == 600
         assert response.scope == "org.create"
 
         token_digest: Final = sha256_hex(response.access_token)
         assert response.access_token not in auth_harness.store.sessions
         stored: Final = auth_harness.store.sessions[token_digest]
+        assert stored.expires_at.timestamp() == BASE_NOW + response.expires_in
         assert stored.litellm_user_id == f"admin/{ADMIN_ID}"
         assert stored.target_type == "platform"
         assert stored.target_org_id == ORG_ID
@@ -1186,7 +1187,7 @@ class TestAskPepioTokenExchangeAndRevocation:
                 scope="member.provision key.provision",
             )
         )
-        assert response.expires_in == 300
+        assert response.expires_in == 600
         caller: Final = await auth_harness.service.authenticate_bearer(
             f"Bearer {response.access_token}",
             required_scopes=("key.provision",),
@@ -1565,8 +1566,7 @@ class TestBearerLiveDbAndMasterKeyChecks:
         assert exc_info.value.status_code == 403
         assert exc_info.value.error == "insufficient_scope"
 
-        # Advance clock to exact expiry boundary (300s) -> 401 token_expired
-        auth_harness.clock.advance(300)
+        auth_harness.clock.advance(res.expires_in)
         with pytest.raises(AskPepioAuthError) as exc_info:
             await auth_harness.service.authenticate_bearer(
                 f"Bearer {res.access_token}",
