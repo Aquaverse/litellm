@@ -23,7 +23,7 @@ from pydantic_core import PydanticCustomError
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
 from .gateway_policy import Contract
-from .gateway_tools import MessageFields
+from .gateway_tools import MAX_CHAT_CHARS, MessageFields
 
 _MAX_BYTES: Final = 8 * 1024 * 1024
 _MAX_PIXELS: Final = 12_000_000
@@ -64,7 +64,7 @@ class Picture(Contract):
 
 class Text(Contract):
     type: Literal["text"]
-    text: str = Field(repr=False, max_length=150000)
+    text: str = Field(repr=False, max_length=MAX_CHAT_CHARS)
 
 
 _Part: TypeAlias = Annotated[Text | Inline | Picture, Field(discriminator="type")]

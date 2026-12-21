@@ -302,6 +302,65 @@ def test_managed_chat_rejects_unsafe_options_and_malformed_tool_messages(extra: 
         Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": "test"}], **extra})
 
 
+def test_long_openclaw_history_preserves_and_protects_the_last_tool_result() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    history: Final = "history " * 14000
+    email: Final = "tail@example.org"
+    call: Final = {"id": "one", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    body: Final = {
+        "model": "demo",
+        "stream": True,
+        "metadata": {},
+        "tools": [{"type": "function", "function": {"name": "lookup", "description": email}}],
+        "messages": [
+            {"role": "system", "content": history},
+            {"role": "user", "content": "lookup"},
+            {"role": "assistant", "tool_calls": [call], "content": None},
+            {"role": "tool", "tool_call_id": "one", "content": history + email},
+        ],
+    }
+    fields, _ = expand(json.dumps(body).encode())
+    chat: Final = Chat.model_validate(fields)
+    result, messages, tools = protect_chat(
+        chat.messages, chat.tools, ("body",) * 4, Privacy(scope="all"), Preferences()
+    )
+    assert tools and tools[0].function.description
+    alias: Final = tools[0].function.description
+    assert result.restore[alias] == email
+    assert messages[0].content == history
+    assert messages[-1].tool_call_id == "one" and messages[-1].content == history + alias
+
+
+def test_long_text_part_is_scanned_to_the_end_for_blocked_secrets() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    part: Final = {"type": "text", "text": "context " * 30000 + "password=synthetic"}
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": [part]}]}
+    fields, _ = expand(json.dumps(body).encode())
+    chat: Final = Chat.model_validate(fields)
+    result, messages, _ = protect_chat(chat.messages, None, ("body",), Privacy(), Preferences())
+    assert result.blocked and not messages
+
+
+def test_managed_text_budget_includes_tool_schema_and_rejects_excess_without_truncation() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import MAX_CHAT_CHARS, protect_chat
+
+    message: Final = {"role": "user", "content": "x" * MAX_CHAT_CHARS}
+    with pytest.raises(ValidationError, match="chat_text_limit"):
+        Chat.model_validate({"model": "demo", "messages": [message, {"role": "user", "content": "x"}]})
+    tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    chat: Final = Chat.model_validate({"model": "demo", "messages": [message], "tools": [tool]})
+    with pytest.raises(HTTPException, match="managed_text_limit"):
+        protect_chat(chat.messages, chat.tools, ("body",), Privacy(), Preferences())
+
+
 def test_tool_definitions_arguments_and_results_share_aliases_without_breaking_json() -> None:
     import json
 

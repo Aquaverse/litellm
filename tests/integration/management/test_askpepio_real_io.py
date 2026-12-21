@@ -357,6 +357,9 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
             await publish(
                 conn, "org", resource, "operator", Revision(operation_id=uuid4().hex, expected_version=0), body
             )
+    long_chat: Final = Chat(model="demo", messages=(Message(role="user", content="context " * 30000),))
+    with pytest.raises(HTTPException, match="input_limit"):
+        await admit(store, "org", "bound", long_chat, None)
     context: Final = Context(member_id="alice", instance_id="pc", agent_id="writer", request_id="one", run_id="job")
     one: Final = await register(conn, "org", context)
     two: Final = await register(conn, "org", context.model_copy(update={"request_id": "two"}))

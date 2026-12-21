@@ -14,6 +14,8 @@ from pydantic_core import PydanticCustomError
 
 from .gateway_policy import Contract, Preferences, Privacy, Protection, Source, protect
 
+# Bound the text scanned for privacy independently of model and billing limits.
+MAX_CHAT_CHARS: Final = 1_200_000
 _Name: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 _CallId: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.:-]{1,256}$")]
 _ARGUMENTS: Final = TypeAdapter(dict[str, JsonValue])
@@ -66,7 +68,7 @@ class MessageFields(Contract):
 
 
 class Message(MessageFields):
-    content: str = Field(max_length=150000, repr=False)
+    content: str = Field(max_length=MAX_CHAT_CHARS, repr=False)
 
 
 def _rewrite(value: JsonValue, visit: Callable[[str], str], key: str = "") -> JsonValue:
@@ -160,7 +162,7 @@ def protect_chat(
             _tool(tool, partial(collect, "body"))
     except ValueError as exc:
         raise HTTPException(422, "invalid_tool_arguments") from exc
-    if sum(len(text) for _, text in parts) + sum(len(m.content) for m in messages) > 200000:
+    if sum(len(text) for _, text in parts) + sum(len(m.content) for m in messages) > MAX_CHAT_CHARS:
         raise HTTPException(422, "managed_text_limit")
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg.content) for source, msg in zip(sources, messages, strict=True)

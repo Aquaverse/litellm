@@ -28,7 +28,7 @@ from .gateway_files import Layout, expand
 from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, rates, record, resolve, revision
 from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source
 from .gateway_providers import ProviderRoute, Providers
-from .gateway_tools import Message, Tool, ToolChoice, protect_chat
+from .gateway_tools import MAX_CHAT_CHARS, Message, Tool, ToolChoice, protect_chat
 from .store import PrismaAskPepioStore
 
 
@@ -106,7 +106,7 @@ class Chat(Contract):
                     raise PydanticCustomError("duplicate_tool_call_id", "Duplicate tool call ID")
         if pending:
             raise PydanticCustomError("missing_tool_result", "Missing tool result")
-        if sum(len(m.content) for m in self.messages) > 200000:
+        if sum(len(m.content) for m in self.messages) > MAX_CHAT_CHARS:
             raise PydanticCustomError("chat_text_limit", "Text limit exceeded")
         return self
 
@@ -286,7 +286,9 @@ async def admit(
             for i in range(len(chat.messages))
         )
         start: Final = time.monotonic()
-        protected, messages, tools = protect_chat(chat.messages, chat.tools, sources, privacy, prefs)
+        protected, messages, tools = await asyncio.to_thread(
+            protect_chat, chat.messages, chat.tools, sources, privacy, prefs
+        )
         elapsed: Final = round((time.monotonic() - start) * 1000)
         options: Final[tuple[Source, ...]] = ("body", "attachment")
         effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
