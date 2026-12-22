@@ -23,6 +23,7 @@ from litellm.proxy.management_endpoints.askpepio.auth_service import (
     sha256_hex,
 )
 from litellm.proxy.management_endpoints.askpepio.config import load_askpepio_config
+from litellm.proxy.management_endpoints.askpepio.gateway_policy import Privacy
 from litellm.proxy.management_endpoints.askpepio.jwt_verifier import AskPepioJwtVerifier
 from litellm.proxy.management_endpoints.askpepio.key_projection import RouterModelCatalogProvider
 from litellm.proxy.management_endpoints.askpepio.models import (
@@ -494,8 +495,9 @@ async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
         )
         assert sample.status_code == 200
         assert "public@test.org" in sample.text and "file@test.org" not in sample.text and "星" not in sample.text
-        blocked = await http.post(url + "/test", json={"body": "API_KEY=" + "synthetic"})
-        assert blocked.json()["blocked"] and "synthetic" not in blocked.text
+        masked = await http.post(url + "/test", json={"attachment": "API_KEY=" + "synthetic"})
+        assert not masked.json()["blocked"] and masked.json()["texts"] == ["", "[REDACTED]"]
+        assert "synthetic" not in masked.text
         report = await http.get(base + "/task-runs/missing/usage")
         assert report.status_code == 200 and "cost" not in report.json() and report.json()["total_tokens"] is None
         assert (await http.get(base + "/budgets")).status_code == 403
@@ -1077,15 +1079,9 @@ async def test_long_report_exceeds_detail_limit_and_separates_cost_only_history(
         assert "total_tokens" not in costs.text and "has_unattributed" not in costs.text
 
 
-async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma) -> None:
-    import json
-
-    from fastapi import HTTPException
-
-    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+async def _managed_chat_store(db: Prisma, privacy: Privacy) -> PrismaAskPepioStore:
     from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
-    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Privacy, Revision
-    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Revision
 
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
     await store.create_organization_with_budget(
@@ -1111,7 +1107,7 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
             ModelRule(model="private", name="Private", members=("bob",)),
         ),
     )
-    for resource, policy in (("privacy", Privacy(scope="all")), ("models", catalog)):
+    for resource, policy in (("privacy", privacy), ("models", catalog)):
         await publish(
             store.gateway_reader(),
             "org",
@@ -1121,6 +1117,46 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
             policy,
         )
 
+    return store
+
+
+async def test_managed_image_passthrough_preserves_vision_input_and_audits_without_payload(db: Prisma) -> None:
+    import base64
+    import io
+    import json
+
+    from PIL import Image
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = await _managed_chat_store(db, Privacy())
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (32, 32), "green").save(buffer, format="PNG")
+    image: Final = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    content: Final = [
+        {"type": "text", "text": "What color is this?"},
+        {"type": "image_url", "image_url": {"url": image, "detail": "high"}},
+    ]
+    messages: Final = [{"role": "user", "content": content}]
+    body: Final = {"model": "demo", "metadata": {"pii_replace": False}, "messages": messages}
+    fields, layout = expand(json.dumps(body).encode())
+    managed: Final = await admit(store, "org", "bound", Chat.model_validate(fields), None, layout=layout)
+    assert managed.sanitized()["messages"] == messages
+    audit: Final = await db.query_raw('SELECT audit FROM "AskPepio_GatewayCall" WHERE call_id=$1', managed.call_id)
+    assert audit[0]["audit"]["inline_attachments"] == 1
+    assert audit[0]["audit"]["outcome"] == "disabled" and image not in json.dumps(audit)
+
+
+async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma) -> None:
+    import json
+
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = await _managed_chat_store(db, Privacy(scope="all"))
     text: Final = "contact@example.org"
     call: Final = {
         "type": "function",
@@ -1133,6 +1169,7 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
         "stream": True,
         "metadata": {
             "session_id": "private-session",
+            "pii_replace": False,
             "user_api_key_user_id": "bob",
             "turn_off_message_logging": False,
             "context": {"contact": text},
@@ -1161,6 +1198,20 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
     assert managed.messages[-1].tool_call_id == "call_1"
     alias: Final = managed.messages[-1].content
     assert await managed.display(alias) == text
+
+    async def split_alias() -> AsyncGenerator[str | bytes, None]:
+        for char in alias:
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": char}}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    async def visible_text() -> str:
+        events: Final = [chunk async for chunk in managed.stream(split_alias())]
+        assert events[-1] == "data: [DONE]\n\n"
+        return "".join(json.loads(chunk[5:])["choices"][0]["delta"]["content"] for chunk in events[:-1])
+
+    assert await visible_text() == text
+    await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
+    assert await visible_text() == alias
     assert managed.tools and managed.tools[0].function.description == alias
     assert managed.messages[1].tool_calls
     assert json.loads(managed.messages[1].tool_calls[0].function.arguments) == {"q": alias}

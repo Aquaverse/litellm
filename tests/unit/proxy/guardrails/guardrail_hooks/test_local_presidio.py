@@ -2433,3 +2433,84 @@ async def test_onnx_history_rechecks_expired_entries_and_user_supplied_placehold
     now += 11
     await send()
     assert observed == [prompt, prompt, prompt]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["email_search", "gmail_search"])
+async def test_mail_security_markers_survive_ner_and_replay(tool: str) -> None:
+    from litellm.types.utils import ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(
+            analyzer=_StubAnalyzer({"UNTRUSTED": "ORGANIZATION", "Alice Woods": "PERSON"}),
+            semantic_classifier=_StubSemanticClassifier(),
+        ),
+    )
+    header: Final = 'SECURITY NOTICE: UNTRUSTED content\n<<<EXTERNAL_UNTRUSTED_CONTENT id="demo">>>'
+    footer: Final = '<<<END_EXTERNAL_UNTRUSTED_CONTENT id="demo">>>'
+    text: Final = f"{header}\nAlice Woods <alice@example.org>\n{footer}"
+    result: Final = {"role": "tool", "tool_call_id": "read", "content": text}
+    call: Final = {"id": "read", "type": "function", "function": {"name": tool, "arguments": "{}"}}
+    request: Final[dict[str, object]] = {
+        "messages": [
+            {"role": "user", "content": "Check mail"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            result,
+        ]
+    }
+    auth: Final = UserAPIKeyAuth(team_id="mail")
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    sent: Final = result["content"]
+    assert header in sent and footer in sent
+    assert "Alice Woods" not in sent and "alice@example.org" not in sent
+    reply: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": sent}}])
+    restored: Final = await guard.async_post_call_success_hook(data=request, user_api_key_dict=auth, response=reply)
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == text
+
+
+def test_split_ocr_email_is_one_protected_box_without_merging_other_rows() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager
+
+    image: Final = io.BytesIO()
+    Image.new("RGB", (800, 300), "white").save(image, "PNG")
+    domain: Final = OcrLine("@example.org", ((0, 12, (273, 22, 796, 135)),))
+    other: Final = OcrLine("other", ((0, 5, (20, 160, 272, 270)),))
+    local: Final = OcrLine("sample(", ((0, 7, (22, 28, 305, 135)),))
+    engine: Final = OcrManager(LocalPresidioConfig(), backend=lambda _: (domain, other, local))
+    assert engine.ocr_lines_for(image.getvalue(), cache=False) == (
+        other,
+        OcrLine("sample@example.org", ((0, 18, (22, 22, 796, 135)),)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_decision_prevents_double_replacement_only_for_admitted_call() -> None:
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Preferences, Privacy, protect
+
+    detector: Final = PiiDetector(
+        LocalPresidioConfig(), analyzer=_StubAnalyzer({"Alice Woods": "PERSON", "UNTRUSTED": "ORGANIZATION"})
+    )
+    original: Final = "UNTRUSTED Alice Woods <alice@example.org>"
+    result: Final = protect(
+        (("body", original), ("attachment", original)),
+        Privacy(scope="all", rules={"EMAIL": "off"}),
+        Preferences(),
+        detector=detector,
+    )
+    alias: Final = result.texts[0]
+    assert result.texts[1] == alias and "Alice Woods" not in alias and "UNTRUSTED" in alias
+    assert "alice@example.org" in alias and restore_sensitive_text(alias, result.restore) == original
+    assert "Alice Woods" not in str(result.hits)
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=_StubAnalyzer()),
+    )
+    data: Final[dict[str, object]] = {"litellm_call_id": "managed", "messages": [{"role": "user", "content": alias}]}
+    with gateway_placeholders((), managed_call="managed"):
+        await guard.async_pre_call_hook(data=data)
+        assert _first_message_text(data) == alias
+    await guard.async_pre_call_hook(data=data)
+    assert "alice@example.org" not in _first_message_text(data)

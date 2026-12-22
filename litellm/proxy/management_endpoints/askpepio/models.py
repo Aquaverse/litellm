@@ -35,14 +35,23 @@ SETUP_SCOPES: Final = CORE_SETUP_SCOPES | frozenset(
         "gateway.audit.read",
         "gateway.providers.read",
         "gateway.providers.write",
+        "cost.read",
+        "cost.export",
         "budget.read",
         "budget.write",
     }
 )
 DEFAULT_WORKSPACE_SCOPES: Final = CORE_SETUP_SCOPES | frozenset(
-    {"gateway.providers.read", "budget.read", "budget.write", "gateway.audit.read"}
+    {
+        "gateway.providers.read",
+        "gateway.providers.write",
+        "cost.read",
+        "budget.read",
+        "budget.write",
+        "gateway.audit.read",
+    }
 )
-GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset({"usage.settings.write", "cost.reconcile", "cost.read", "cost.export"})
+GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset({"usage.settings.write", "cost.reconcile"})
 ORG_ADMIN_SCOPES: Final = frozenset({"usage.read", "member.manage", "instance.manage"}) | GATEWAY_SCOPES
 CONSOLE_ALLOWED_SCOPES: Final = PLATFORM_SCOPES | ORG_ADMIN_SCOPES
 PROVISION_ALLOWED_SCOPES: Final = frozenset(

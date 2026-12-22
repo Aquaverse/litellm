@@ -98,6 +98,9 @@ EN_NON_NAME_WORDS: Final[frozenset[str]] = frozenset(
 
 NER_NON_ENTITY_LABELS: Final[frozenset[str]] = frozenset(
     {
+        "untrusted",
+        "external_untrusted_content",
+        "end_external_untrusted_content",
         "node",
         "node.js",
         "pdf",

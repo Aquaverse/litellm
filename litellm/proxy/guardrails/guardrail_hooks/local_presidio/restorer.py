@@ -887,6 +887,10 @@ def _safe_path_component(value: object) -> str:
     return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text) else "<key>"
 
 
+def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
+    return max(longest_fake_prefix_suffix(text, restore_map), _tail_stream_holdback(text, left_context, restore_map))
+
+
 def _restore_streaming_segment(
     text: str,
     restore_map: Mapping[str, str],
@@ -898,14 +902,7 @@ def _restore_streaming_segment(
 ) -> tuple[str, int, bool]:
     combined: Final = buffers.get(field_path, "") + text
     left_ctx: Final = tail_contexts.get(field_path, "") if tail_contexts is not None else ""
-    hold_len: Final = (
-        0
-        if flush
-        else max(
-            longest_fake_prefix_suffix(combined, restore_map),
-            _tail_stream_holdback(combined, left_ctx, restore_map),
-        )
-    )
+    hold_len: Final = 0 if flush else stream_holdback(combined, left_ctx, restore_map)
     safe_text: Final = combined[:-hold_len] if hold_len else combined
     if hold_len:
         buffers[field_path] = combined[-hold_len:]  # rebind-ok: updates per-field stream holdback buffer

@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.gateway_placeholders import managed_privacy_applied
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
     LocalPresidioGuardrailConfigModel,
@@ -376,6 +377,10 @@ class LocalPresidioGuardrail(CustomGuardrail):
         self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
         self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
         self._pdf_renderer: Final[PdfRendererProtocol | None] = deps.pdf_renderer
+
+    @property
+    def managed_detector(self) -> PiiDetector:
+        return self._detector
 
     @staticmethod
     def get_config_model() -> type[LocalPresidioGuardrailConfigModel]:
@@ -1069,7 +1074,9 @@ class LocalPresidioGuardrail(CustomGuardrail):
         call_str: Final = str(call_type) if call_type else None
         redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
 
-        if not self._pii_replace_enabled(data) and not policy.enabled:
+        if not policy.enabled and (
+            managed_privacy_applied(data.get("litellm_call_id")) or not self._pii_replace_enabled(data)
+        ):
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
             extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
             self._state_store.drop_pending_restore_map(data)

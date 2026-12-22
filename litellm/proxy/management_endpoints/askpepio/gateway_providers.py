@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 from decimal import ROUND_HALF_UP, Decimal
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
+from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
 from litellm.proxy.auth.model_checks import run_model_listing
@@ -34,6 +35,47 @@ def live_router() -> Router | None:
     from litellm.proxy import proxy_server
 
     return proxy_server.llm_router
+
+
+class ProviderProfile(Contract):
+    """Organization directory metadata. Never resolve references or route traffic from this record."""
+
+    id: UUID
+    name: str = Field(min_length=1, max_length=180, pattern=r"^[^\x00-\x1f]+$")
+    source: str | None = Field(default=None, min_length=1, max_length=180, pattern=r"^\S+$")
+    protocol: Literal["openai", "anthropic", "gemini"]
+    endpoint: str = Field(max_length=180, pattern=r"^https://[^\s@?#\\]+$")
+    credential: str = Field(pattern=r"^[A-Z_][A-Z0-9_]{0,79}$")
+
+    @field_validator("endpoint")
+    @classmethod
+    def https_base(cls, value: str) -> str:
+        parsed: Final = HttpUrl(value)
+        if not parsed.host or value.startswith("https:///"):
+            raise ValueError("Expected an HTTPS base URL")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def trimmed(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Empty provider name")
+        return value.strip()
+
+
+class ProviderProfiles(Contract):
+    items: tuple[ProviderProfile, ...] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def unique(self) -> Self:
+        sources: Final = tuple(item.source for item in self.items if item.source)
+        if (
+            len({item.id for item in self.items}) != len(self.items)
+            or len({item.name.casefold() for item in self.items}) != len(self.items)
+            or len(set(sources)) != len(sources)
+        ):
+            raise ValueError("Duplicate provider name, ID, or source")
+        return self
 
 
 class Provider(Contract):

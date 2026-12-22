@@ -63,14 +63,15 @@ async def diagnostics(db: GatewayDB, org: str) -> Mapping[str, object]:
         """WITH recent AS (
             SELECT resource,version,created_at,actor,operation_id,payload
             FROM "AskPepio_GatewayRevision"
-            WHERE org_id=$1 AND (resource IN ('models','providers','privacy','budgets')
+            WHERE org_id=$1 AND (resource IN ('models','providers','provider-profiles','privacy','budgets')
                                   OR resource LIKE 'admin-access/%')
             ORDER BY created_at DESC,resource,version DESC LIMIT 100
         )
         SELECT CASE WHEN n.resource LIKE 'admin-access/%' THEN 'permissions' ELSE n.resource END AS resource,
           n.version,n.created_at,n.actor,n.operation_id,
           jsonb_array_length(coalesce(n.payload->(CASE n.resource WHEN 'models' THEN 'models'
-             WHEN 'providers' THEN 'items' WHEN 'privacy' THEN 'keywords' WHEN 'budgets' THEN 'rules'
+             WHEN 'providers' THEN 'items' WHEN 'provider-profiles' THEN 'items'
+             WHEN 'privacy' THEN 'keywords' WHEN 'budgets' THEN 'rules'
              ELSE 'scopes' END),'[]'::jsonb)) AS item_count,
           ARRAY(SELECT key FROM jsonb_each(n.payload)
                 WHERE key IN ('models','default','items','scope','rules','keywords','scopes','members','member_providers')

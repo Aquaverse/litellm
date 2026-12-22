@@ -1,29 +1,59 @@
-"""Text-only enterprise rules and price snapshots for managed chat."""
+"""Enterprise policy applied to extracted content and structured chat fields."""
 
 from __future__ import annotations
 
 import re
-import secrets
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import litellm
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
+    DetectorExecutionError,
+    LocalPresidioConfig,
+    LocalPresidioGuardrail,
+)
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import enforce_local_only_boundaries
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import ReplacementEdit
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
+    CN_ID_PATTERN,
+    PiiDetector,
+    detect_language,
+    find_execution_secrets,
+)
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import ConversationAnonymizer
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
 from litellm.proxy.guardrails.keyword_match import SearchText
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
 Category: TypeAlias = Literal["EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "SECRET", "TERM"]
 Source: TypeAlias = Literal["body", "attachment"]
+_ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
+    {
+        "EMAIL": "EMAIL_ADDRESS",
+        "PHONE": "PHONE_NUMBER",
+        "PERSON": "PERSON",
+        "ID": "CN_ID_CARD",
+        "CARD": "CREDIT_CARD",
+        "ADDRESS": "STREET_ADDRESS",
+        "IP": "IP_ADDRESS",
+        "TERM": "ENTERPRISE_TERM",
+    }
+)
+_CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType({kind: cat for cat, kind in _ENTITIES.items()})
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
         "EMAIL": re.compile(r"[\w.+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,}"),
         "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
         "PERSON": re.compile(r"(?:(?<=联系)|(?<=姓名[：:])|(?<=收件人[：:]))[\u4e00-\u9fff]{2,4}(?=[，,。；;\s]|$)"),
-        "ID": re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"),
+        "ID": re.compile(CN_ID_PATTERN.regex),
         "CARD": re.compile(r"(?<!\d)\d{16,19}(?![\dXx])"),
         "ADDRESS": re.compile(r"(?<=地址[：:])[^\n，,；;。]{3,100}"),
         "IP": re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2}(?![\d.])"),
@@ -83,8 +113,24 @@ class Privacy(PrivacyRules):
             self.scope == "attachments" or prefs.attachment_opt_in if source == "attachment" else prefs.body_opt_in
         )
 
+    def keyword_action(self, keyword: Keyword, enabled: bool) -> Action:
+        if not keyword.enabled:
+            return "off"
+        default: Final = self.mode("TERM")
+        if "block" in (default, keyword.action):
+            return "block"
+        if not (enabled or keyword.mandatory):
+            return "off"
+        return "mask" if "mask" in (default, keyword.action) else keyword.action or default
+
+    def requires_image_scan(self, prefs: Preferences) -> bool:
+        enabled: Final = self.enabled("attachment", prefs)
+        return any(
+            self.mode(category) == "block" or (enabled and self.mode(category) != "off") for category in _PATTERNS
+        ) or any(self.keyword_action(keyword, enabled) != "off" for keyword in self.keywords)
+
     def mode(self, category: Category) -> Action:
-        return self.rules.get(category, "block" if category == "SECRET" else "replace")
+        return self.rules.get(category, "mask" if category == "SECRET" else "replace")
 
 
 class ModelRule(Contract):
@@ -194,6 +240,20 @@ class Protection:
     hits: tuple[Hit, ...]
     restore: Mapping[str, str]
     blocked: bool
+    edits: tuple[tuple[ReplacementEdit, ...], ...] = field(default=(), repr=False)
+
+
+@lru_cache(maxsize=1)
+def _default_detector() -> PiiDetector:
+    return PiiDetector(LocalPresidioConfig.from_env())
+
+
+def gateway_detector() -> PiiDetector:
+    callbacks: Final = litellm.logging_callback_manager.get_custom_loggers_for_type(LocalPresidioGuardrail)
+    active: Final = tuple(c for c in callbacks if isinstance(c, LocalPresidioGuardrail) and c.default_on)
+    if len(active) > 1:
+        raise HTTPException(503, "ambiguous_privacy_detector")
+    return active[0].managed_detector if active else _default_detector()
 
 
 def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
@@ -202,32 +262,28 @@ def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
             action = policy.mode(cat)
             if action != "off" and (enabled or action == "block"):
                 for m in pattern.finditer(text):
+                    if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
+                        continue
                     yield Match(m.start(), m.end(), cat, cat, action)
+        secret: Final = policy.mode("SECRET")
+        if secret == "block" or (enabled and secret != "off"):
+            for item in find_execution_secrets(text):
+                yield Match(item.start, item.end, "SECRET", "SECRET", secret)
         if policy.keywords:
             search: Final = SearchText.from_text(text)
             for k in policy.keywords:
-                if not k.enabled:
-                    continue
-                default: Action = policy.mode("TERM")
-                mode = (
-                    "block"
-                    if "block" in (default, k.action)
-                    else "mask"
-                    if "mask" in (default, k.action)
-                    else k.action or default
-                )
+                mode = policy.keyword_action(k, enabled)
                 if mode == "off":
                     continue
-                if enabled or k.mandatory or mode == "block":
-                    positions = (
-                        search.matches(k.term)
-                        if k.match == "standard"
-                        else (m.span() for m in re.finditer(re.escape(k.term), text))
-                    )
-                    for start, end in positions:
-                        yield Match(start, end, "TERM", k.rule_id, mode)
+                positions = (
+                    search.matches(k.term)
+                    if k.match == "standard"
+                    else (m.span() for m in re.finditer(re.escape(k.term), text))
+                )
+                for start, end in positions:
+                    yield Match(start, end, "TERM", k.rule_id, mode)
 
-    return tuple(candidates())
+    return tuple(dict.fromkeys(candidates()))
 
 
 def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
@@ -235,47 +291,136 @@ def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
     for item in sorted(matches, key=lambda m: (m.start, -m.end)):
         if result and result[-1].end > item.start:
             prev = result[-1]
-            if item.end > prev.end or item.action == "mask" or item.category == "SECRET":
+            if item.end > prev.end or item.action == "mask" or item.category != prev.category:
                 result[-1] = Match(prev.start, max(prev.end, item.end), prev.category, prev.rule, "mask")
         else:
             result.append(item)
     return tuple(result)
 
 
-def protect(parts: tuple[tuple[Source, str], ...], policy: Privacy, prefs: Preferences) -> Protection:
-    spans: Final = tuple(_matches(text, policy, policy.enabled(source, prefs)) for source, text in parts)
+def _detected(text: str, detector: PiiDetector) -> tuple[Match, ...]:
+    # Keep offsets stable without disclosing execution secrets to a configured analyzer.
+    credentials: Final = find_execution_secrets(text)
+    protected: Final = list(text) if credentials else []
+    for item in credentials:
+        protected[item.start : item.end] = " " * (item.end - item.start)
+    sample: Final = _PATTERNS["SECRET"].sub(lambda m: " " * len(m[0]), "".join(protected) if credentials else text)
+    try:
+        spans: Final = detector.detect_managed_spans(sample)
+    except DetectorExecutionError:
+        raise HTTPException(503, "privacy_detector_unavailable") from None
+
+    def mapped() -> Iterator[Match]:
+        for start, end, kind, _ in spans:
+            category = _CATEGORIES.get(kind)
+            if category is None or category == "TERM":
+                continue
+            raw = text[start:end]
+            if category == "IP" and not _PATTERNS["IP"].fullmatch(raw):
+                continue
+            if category in {"ID", "CARD"} and _PATTERNS["ID"].fullmatch(raw):
+                yield Match(start, end, "ID", "ID", "replace")
+            else:
+                yield Match(start, end, category, category, "replace")
+
+    return tuple(mapped())
+
+
+def _scan(
+    parts: tuple[tuple[Source, str], ...], policy: Privacy, prefs: Preferences, detector: PiiDetector
+) -> tuple[tuple[Match, ...], ...]:
+    local: Final = tuple(_matches(text, policy, policy.enabled(src, prefs)) for src, text in parts)
+    if any(any(m.action == "block" for m in matches) for matches in local):
+        return local
+    active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
+    blocking: Final = any(policy.mode(c) == "block" for c in active)
+    if not active or not (blocking or any(policy.enabled(src, prefs) for src, _ in parts)):
+        return local
+    config: Final = detector.config
+    if config.remote_analyzer_url:
+        tier: Final = evaluate_policy_intersection({}, config)
+        enforce_local_only_boundaries(
+            {}, config, local_only=config.local_only or tier.local_only, has_external_model_provider=False
+        )
+    cache: Final[dict[str, tuple[Match, ...]]] = {}  # mutable-ok: deduplicate repeated fields only within this request
+
+    def scan(src: Source, text: str, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
+        enabled: Final = policy.enabled(src, prefs)
+        if not text.strip() or not (enabled or blocking):
+            return baseline
+        if text not in cache:
+            cache[text] = _detected(text, detector)
+        extra: Final = (
+            Match(m.start, m.end, m.category, m.rule, policy.mode(m.category))
+            for m in cache[text]
+            if m.category in active and (enabled or policy.mode(m.category) == "block")
+        )
+        return tuple(dict.fromkeys((*baseline, *extra)))
+
+    return tuple(scan(src, text, baseline) for (src, text), baseline in zip(parts, local, strict=True))
+
+
+def protect(
+    parts: tuple[tuple[Source, str], ...], policy: Privacy, prefs: Preferences, *, detector: PiiDetector | None = None
+) -> Protection:
+    analyzer: Final = detector or gateway_detector()
+    spans: Final = _scan(parts, policy, prefs, analyzer)
 
     def blocks() -> Iterator[Hit]:
         for (src, _), matches in zip(parts, spans, strict=True):
-            for m in matches:
-                if m.action == "block":
-                    yield Hit(source=src, category=m.category, rule_id=m.rule, action="block", placeholder="", count=1)
+            blocked = tuple(m for m in matches if m.action == "block")
+            for m in _merge(blocked):
+                yield Hit(source=src, category=m.category, rule_id=m.rule, action="block", placeholder="", count=1)
 
     rejected: Final = tuple(blocks())
     if rejected:
         return Protection((), rejected, MappingProxyType({}), True)
-    nonce: Final = secrets.token_hex(10)
-    codes: Final[dict[tuple[str, str], str]] = {}  # mutable-ok: request-local aliases
+    merged: Final = tuple(_merge(matches) for matches in spans)
+
+    def originals() -> Iterator[str]:
+        for (_, text), matches in zip(parts, merged, strict=True):
+            yield from (text[m.start : m.end] for m in matches)
+
+    engine: Final = ConversationAnonymizer(blocked_values=originals(), hmac_key=analyzer.config.scope_hash_key)
+    for (_, text), matches in zip(parts, merged, strict=True):
+        replace = tuple(
+            (m.start, m.end, _ENTITIES[m.category], 1.0)
+            for m in matches
+            if m.action == "replace" and m.category != "SECRET"
+        )
+        if replace:
+            engine.register(text, replace, detect_language(text))
+
+    restore: Final[dict[str, str]] = {}  # mutable-ok: only aliases actually emitted may be restored
     counts: Final[dict[tuple[Source, Category, str, str, Action], int]] = {}  # mutable-ok: count hits
+    edits: Final[list[tuple[ReplacementEdit, ...]]] = []  # mutable-ok: offsets for rendering image regions
     output: Final[list[str]] = []  # mutable-ok: collect rewritten parts in input order
-    for (source, text), matches in zip(parts, spans, strict=True):
+    for (source, text), matches in zip(parts, merged, strict=True):
+        changes: list[ReplacementEdit] = []  # mutable-ok: collect one part’s substitutions
         chunks: list[str] = []  # mutable-ok: assemble non-overlapping source slices
         cursor = 0
-        for m in _merge(matches):
+        for m in matches:
             raw = text[m.start : m.end]
-            action: Action = "mask" if m.category == "SECRET" else m.action
-            code = (
-                "[REDACTED]"
-                if action == "mask"
-                else codes.setdefault((m.rule, raw), f"[{m.category}_{nonce}_{len(codes)}]")
+            alias = (
+                engine.entity_map.get(engine.replacement_key(raw))
+                if m.action == "replace" and m.category != "SECRET"
+                else None
             )
-            chunks.extend((text[cursor : m.start], code))
+            if alias and alias != raw and restore.get(alias, raw) == raw:
+                restore[alias] = raw
+                changes.append((m.start, m.end, alias))
+                key = (source, m.category, m.rule, "[REPLACED]", "replace")
+            else:
+                changes.append((m.start, m.end, "[REDACTED]"))
+                key = (source, m.category, m.rule, "[REDACTED]", "mask")
+            chunks.extend((text[cursor : m.start], changes[-1][2]))
             cursor = m.end
-            key = (source, m.category, m.rule, code, action)
             counts[key] = counts.get(key, 0) + 1
+        edits.append(tuple(changes))
         output.append("".join((*chunks, text[cursor:])))
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)
         for (src, cat, rule, code, act), count in counts.items()
     )
-    return Protection(tuple(output), hits, MappingProxyType({code: raw for (_, raw), code in codes.items()}), False)
+    mapping: Final = MappingProxyType(restore if analyzer.config.allow_ui_restore else {})
+    return Protection(tuple(output), hits, mapping, False, tuple(edits))
