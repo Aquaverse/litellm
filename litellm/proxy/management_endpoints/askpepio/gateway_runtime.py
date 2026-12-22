@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field, replace
@@ -19,12 +20,14 @@ from pydantic import Field, TypeAdapter, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text, stream_holdback
 from litellm.types.utils import ModelResponse
 
+from .gateway_analysis import ManagedSession
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import ImagePart, Incoming, Layout, expand
@@ -295,6 +298,8 @@ async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
     except ValidationError as exc:
         _log_rejection(exc)
         raise HTTPException(422, "managed_text_chat_required") from None
+    from litellm.proxy import proxy_server
+
     result: Final = await admit(
         runtime_store(),
         auth.org_id or "",
@@ -302,6 +307,7 @@ async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
         chat,
         request.headers.get("x-askpepio-context"),
         layout=layout,
+        cache=proxy_server.hook_cache if proxy_server.hook_cache.redis_cache is not None else None,
     )
     request.state.enterprise_admission = result  # rebind-ok: retain request-local restore map
     return result
@@ -332,7 +338,43 @@ class _Checked:
     image_tokens: int = 0
 
 
-def _check(chat: Chat, layout: Layout | None, access: _Access) -> _Checked:
+_RUNTIME_SESSION: Final = re.compile(r"(?m)^[ \t]*Runtime:[^\r\n]*?\|[ \t]*session=([^\s|]{1,512})(?=[\s|]|$)")
+
+
+def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | None) -> ManagedSession | None:
+    meta: Final = chat.metadata or {}
+    sources: Final = (meta, as_str_mapping(meta.get("privacy_policy")), as_str_mapping(meta.get("requester_metadata")))
+    if not org or any(m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in sources):
+        return None
+    explicit: Final = next(
+        (v for v in (meta.get("session_id"), meta.get("conversation_id")) if isinstance(v, str) and v.strip()),
+        None,
+    )
+    runtime: Final = next(
+        (
+            m[1]
+            for msg in chat.messages
+            if msg.role in ("system", "developer") and (m := _RUNTIME_SESSION.search(msg.content))
+        ),
+        None,
+    )
+    if not (explicit or runtime):
+        return None
+    scope: Final = (
+        org,
+        access.owner.member_id,
+        access.owner.instance_id,
+        access.context.agent_id if access.context else None,
+        explicit,
+        runtime,
+        access.policy.version,
+    )
+    return ManagedSession(hashlib.sha256(json.dumps(scope).encode()).hexdigest(), cache)
+
+
+def _check(
+    chat: Chat, layout: Layout | None, access: _Access, org: str = "", cache: DualCache | None = None
+) -> _Checked:
     context: Final = access.context
     privacy: Final = Privacy.model_validate(access.policy.payload).for_member(access.owner.member_id)
     prefs: Final = chat.preferences(Preferences.model_validate(access.saved.payload))
@@ -361,7 +403,13 @@ def _check(chat: Chat, layout: Layout | None, access: _Access) -> _Checked:
     images: Final[Mapping[int, ImagePart]] = layout.images if layout else {}
     scans: Final = tuple(image.scan() for image in images.values()) if privacy.requires_image_scan(prefs) else ()
     protected, messages, tools = protect_chat(
-        chat.messages, chat.tools, sources, privacy, prefs, tuple(line.text for line in scans)
+        chat.messages,
+        chat.tools,
+        sources,
+        privacy,
+        prefs,
+        tuple(line.text for line in scans),
+        session=_analysis_session(org, chat, access, cache),
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)
@@ -410,7 +458,14 @@ async def _admission_snapshot(
 
 
 async def admit(
-    store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None, *, layout: Layout | None = None
+    store: PrismaAskPepioStore,
+    org: str,
+    key: str,
+    chat: Chat,
+    context_id: str | None,
+    *,
+    layout: Layout | None = None,
+    cache: DualCache | None = None,
 ) -> Managed:
     call_id: Final = str(uuid4())
     start: Final = time.monotonic()
@@ -418,7 +473,7 @@ async def admit(
     access: Final = snapshot.access
     owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
     catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
-    checked: Final = await asyncio.to_thread(_check, chat, layout, access)
+    checked: Final = await asyncio.to_thread(_check, chat, layout, access, org, cache)
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
     privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
