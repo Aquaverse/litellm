@@ -528,7 +528,7 @@ def overlaps_ranges(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> 
 
 def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     label: Final = value.strip(" \t:：")
-    if label in NER_NON_ENTITY_LABELS:
+    if label.strip("<>") in NER_NON_ENTITY_LABELS:
         return True
     if label == "google" and _GOOGLE_SERVICE_CONTEXT_RE.match(text, end, end + 40):
         return True
@@ -619,6 +619,10 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
         *(match.span() for match in re.finditer(r"\[REDACTED:[A-Z_]+\]", text)),
     )
     for res in results:
+        if res.entity_type in FREEFORM_PII_TYPES and is_non_entity_label(
+            text, res.start, res.end, text[res.start : res.end].lower()
+        ):
+            continue
         if res.entity_type in IGNORED_ENTITY_TYPES:
             continue
         if res.entity_type == "URL" and overlaps_ranges(res.start, res.end, irreversible_ranges):
@@ -857,6 +861,13 @@ def _valid_fallback_structured_value(entity_type: str, value: str) -> bool:
     if entity_type == "US_PASSPORT":
         return re.fullmatch(r"(?:[A-Z]\d{8}|\d{9})", value, re.IGNORECASE) is not None
     return True
+
+
+_NAME_LINE: Final = re.compile(
+    r"^[ \t]*(?:(?:[Nn]ame|[Cc]ontact|[Oo]wner|姓名|联系人)[ \t]*[：:][ \t]*)?"
+    r"([A-Z][a-z]{1,24}[ \t]+[A-Z][a-z]{1,24}|[\u4e00-\u9fff]{3,4})[ \t]*$",
+    re.MULTILINE,
+)
 
 
 class RegexFallbackAnalyzer:
@@ -1408,6 +1419,10 @@ class PiiDetector:
         )
         self._cache_lock: Final = threading.Lock()
 
+    @property
+    def config(self) -> LocalPresidioConfig:
+        return self._config
+
     def _create_default_analyzer(self) -> AnalyzerProtocol:
         if self._config.remote_analyzer_url:
             fallback_engine: Final[AnalyzerProtocol | None] = (
@@ -1688,7 +1703,14 @@ class PiiDetector:
                 self._cache.popitem(last=False)
         return lang, spans, False
 
-    def _detect(self, text: str, analysis: OnnxAnalysis | None) -> tuple[str, tuple[SpanTuple, ...]]:
+    def detect_managed_spans(self, text: str) -> tuple[SpanTuple, ...]:
+        # Managed chat includes extracted document rows, with no process-wide text cache across organizations.
+        _, spans = self._detect(text, None, name_lines=True)
+        return spans
+
+    def _detect(
+        self, text: str, analysis: OnnxAnalysis | None, *, name_lines: bool = False
+    ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
         detected_lang: Final = detect_language(text)
         german_doc: Final = looks_german_document(text)
@@ -1705,6 +1727,8 @@ class PiiDetector:
             else ((primary_lang, "en") if run_en_second else (primary_lang,))
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
+        if name_lines and "PERSON" in cfg.entities:
+            collected.extend(DetectedEntity(*match.span(1), "PERSON", 0.85) for match in _NAME_LINE.finditer(text))
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):

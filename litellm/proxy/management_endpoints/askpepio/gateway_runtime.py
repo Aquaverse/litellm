@@ -1,4 +1,4 @@
-"""Admission and display-only restoration for opt-in managed text chat."""
+"""Admission and display-only restoration for opt-in managed chat."""
 
 from __future__ import annotations
 
@@ -6,10 +6,9 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 import time
 from collections.abc import AsyncGenerator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Final, Literal, Self
 from uuid import uuid4
@@ -20,18 +19,19 @@ from pydantic_core import PydanticCustomError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text, stream_holdback
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
-from .gateway_files import Layout, expand
-from .gateway_ledger import Entry, Settings, Snapshot, can_restore, denial, record, resolve, revision
-from .gateway_policy import Catalog, Contract, Preferences, Privacy, Source
+from .gateway_files import ImagePart, Incoming, Layout, expand
+from .gateway_ledger import Context, Entry, Identity, Settings, Snapshot, can_restore, denial, record, resolve, revision
+from .gateway_policy import Catalog, Contract, Preferences, Privacy, Protection, Source
 from .gateway_providers import Providers, router_model, usd_cny_rate
 from .gateway_tools import MAX_CHAT_CHARS, Message, Tool, ToolChoice, protect_chat
-from .store import PrismaAskPepioStore
+from .store import GatewayDB, PrismaAskPepioStore
 
 
 def enabled(auth: UserAPIKeyAuth) -> bool:
@@ -94,6 +94,12 @@ class Chat(Contract):
     n: Literal[1] = 1
     stream_options: Mapping[Literal["include_usage"], bool] | None = None
 
+    def preferences(self, saved: Preferences) -> Preferences:
+        opted: Final = (self.metadata or {}).get("pii_replace")
+        if isinstance(opted, bool):
+            return Preferences(body_opt_in=opted, attachment_opt_in=opted)
+        return saved
+
     @model_validator(mode="after")
     def validate_chat(self) -> Self:
         if isinstance(self.tool_choice, ToolChoice) and self.tool_choice.function.name not in {
@@ -123,7 +129,7 @@ class Chat(Contract):
 class Managed:
     call_id: str
     model: str
-    messages: tuple[Message, ...] = field(repr=False)
+    messages: tuple[Message | Incoming, ...] = field(repr=False)
     restore: Mapping[str, str] = field(repr=False)
     store: PrismaAskPepioStore = field(repr=False)
     key: str = field(repr=False)
@@ -140,16 +146,19 @@ class Managed:
                 else {}
             ),
             "disable_fallbacks": True,
-            **({"caching": False} if self.legacy_binding else {}),
+            **({"caching": False} if self.legacy_binding or self.restore else {}),
             "metadata": {"turn_off_message_logging": True},
         }
 
-    async def display(self, text: str) -> str:
-        if "[" not in text or not self.restore:
+    async def display(self, text: str, *, left_context: str = "") -> str:
+        if not self.restore or not text:
+            return text
+        restored: Final = restore_sensitive_text(text, self.restore, left_context=left_context)
+        if restored == text:
             return text
         if not await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key):
             return text
-        return re.sub(r"\[[A-Z]+_[0-9a-f]{20}_\d+\]", lambda m: self.restore.get(m[0], m[0]), text)
+        return restored
 
     async def restored(self, response: ModelResponse) -> ModelResponse:
         copy: Final = response.model_copy(deep=True)
@@ -159,11 +168,16 @@ class Managed:
         return copy
 
     async def stream(self, source: AsyncGenerator[str | bytes, None]) -> AsyncGenerator[str | bytes, None]:
-        pending = ""  # rebind-ok: possible split placeholder, one choice only
+        pending = ""  # rebind-ok: partial alias across events for the single managed choice
+        context = ""  # rebind-ok: restore contextual identifier tails
+        last: Mapping[str, object] = {}  # rebind-ok: preserve stream identifiers when flushing without a finish event
         try:
             async for chunk in source:
                 line = chunk.decode() if isinstance(chunk, bytes) else chunk
-                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                if not self.restore or not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                    if pending and line.startswith("data:") and line[5:].strip() == "[DONE]":
+                        yield await self._flush(last, pending, context)
+                        pending = ""
                     yield chunk
                     continue
                 event = TypeAdapter(dict[str, object]).validate_json(line[5:])
@@ -178,19 +192,23 @@ class Managed:
                     yield chunk
                     continue
                 value = pending + (content if isinstance(content, str) else "")
-                i = value.rfind("[")
-                cut = (
-                    i
-                    if i >= 0
-                    and not parts[0].get("finish_reason")
-                    and any(code.startswith(value[i:]) and code != value[i:] for code in self.restore)
-                    else len(value)
-                )
-                pending = value[cut:]
-                updated = {**parts[0], "delta": {**delta, "content": await self.display(value[:cut])}}
+                hold = 0 if parts[0].get("finish_reason") else stream_holdback(value, context, self.restore)
+                ready = value[:-hold] if hold else value
+                pending = value[-hold:] if hold else ""
+                last = event
+                visible = await self.display(ready, left_context=context)
+                context = (context + visible)[-128:]
+                updated = {**parts[0], "delta": {**delta, "content": visible}}
                 yield "data: " + json.dumps({**event, "choices": [updated]}) + "\n\n"
+            if pending:
+                yield await self._flush(last, pending, context)
         finally:
             await source.aclose()
+
+    async def _flush(self, event: Mapping[str, object], pending: str, context: str) -> str:
+        visible: Final = await self.display(pending, left_context=context)
+        choice: Final = {"index": 0, "delta": {"content": visible}, "finish_reason": None}
+        return "data: " + json.dumps({**event, "choices": [choice]}) + "\n\n"
 
 
 def current(request: Request) -> Managed | None:
@@ -288,15 +306,94 @@ async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _Access:
+    owner: Identity
+    context: Context | None
+    policy: Settings
+    saved: Settings
+
+
+async def _access(db: GatewayDB, org: str, key: str, context_id: str | None) -> _Access:
+    owner, context = await resolve(db, org, key, context_id)
+    policy: Final = await revision(db, org, "privacy")
+    if not policy.version:
+        raise HTTPException(403, "gateway_not_configured")
+    saved: Final = await revision(db, org, context.preference_key()) if context else Settings()
+    return _Access(owner, context, policy, saved)
+
+
+@dataclass(frozen=True, slots=True)
+class _Checked:
+    protected: Protection = field(repr=False)
+    messages: tuple[Message | Incoming, ...] = field(repr=False)
+    tools: tuple[Tool, ...] | None = field(repr=False)
+    image_tokens: int = 0
+
+
+def _check(chat: Chat, layout: Layout | None, access: _Access) -> _Checked:
+    context: Final = access.context
+    privacy: Final = Privacy.model_validate(access.policy.payload).for_member(access.owner.member_id)
+    prefs: Final = chat.preferences(Preferences.model_validate(access.saved.payload))
+    digest: Final = (
+        layout.digest
+        if layout
+        else hashlib.sha256(
+            json.dumps(
+                [m.model_dump() for m in chat.messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+    )
+    if context and context.messages_sha256 and context.messages_sha256 != digest:
+        raise HTTPException(403, "source_mismatch")
+    count: Final = layout.count if layout else len(chat.messages)
+    if context and any(i < 0 or i >= count for i in context.attachments):
+        raise HTTPException(422, "invalid_attachment_index")
+    sources: Final[tuple[Source, ...]] = tuple(
+        "attachment"
+        if layout and i in layout.attachments
+        else ("attachment" if (layout.indexes[i] if layout else i) in context.attachments else "body")
+        if context and context.messages_sha256
+        else "body"
+        for i in range(len(chat.messages))
+    )
+    images: Final[Mapping[int, ImagePart]] = layout.images if layout else {}
+    scans: Final = tuple(image.scan() for image in images.values()) if privacy.requires_image_scan(prefs) else ()
+    protected, messages, tools = protect_chat(
+        chat.messages, chat.tools, sources, privacy, prefs, tuple(line.text for line in scans)
+    )
+    if not layout or not images or protected.blocked:
+        return _Checked(protected, messages, tools)
+    pictures: Final = (
+        {
+            i: image.render(line, edits)
+            for (i, image), line, edits in zip(images.items(), scans, protected.edits[-len(scans) :], strict=True)
+        }
+        if scans
+        else {i: image.picture for i, image in images.items()}
+    )
+    tokens: Final = sum(
+        estimate_image_tokens(chat.model, p.image_url.url, p.image_url.detail) for p in pictures.values()
+    )
+    result: Final = replace(protected, texts=protected.texts[: len(protected.texts) - len(scans)], edits=())
+    return _Checked(result, tuple(layout.assemble(messages, pictures)), tools, tokens)
+
+
 async def admit(
     store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None, *, layout: Layout | None = None
 ) -> Managed:
     call_id: Final = str(uuid4())
+    start: Final = time.monotonic()
+    # OCR must not hold the organization budget lock. Revalidate the snapshot before reserving funds.
+    snapshot: Final = await _access(store.gateway_reader(), org, key, context_id) if layout and layout.images else None
+    prepared: Final = await asyncio.to_thread(_check, chat, layout, snapshot) if snapshot else None
     async with store.gateway_transaction(org) as db:
-        owner, context = await resolve(db, org, key, context_id)
+        access: Final = await _access(db, org, key, context_id)
+        if snapshot and snapshot != access:
+            raise HTTPException(409, "managed_policy_changed")
+        owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
         model_config: Final = await revision(db, org, "models")
-        policy: Final = await revision(db, org, "privacy")
-        if not model_config.version or not policy.version:
+        if not model_config.version:
             raise HTTPException(403, "gateway_not_configured")
         catalog: Final = Catalog.model_validate(model_config.payload)
         model: Final = next((m for m in catalog.models if m.model == chat.model), None)
@@ -305,34 +402,9 @@ async def admit(
             raise HTTPException(403, "legacy_provider_mismatch")
         privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
         pref_key: Final = context.preference_key() if context else None
-        saved: Final = await revision(db, org, pref_key) if pref_key else Settings()
-        prefs: Final = Preferences.model_validate(saved.payload)
-        digest: Final = (
-            layout.digest
-            if layout
-            else hashlib.sha256(
-                json.dumps(
-                    [m.model_dump() for m in chat.messages], ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-        )
-        if context and context.messages_sha256 and context.messages_sha256 != digest:
-            raise HTTPException(403, "source_mismatch")
-        count: Final = layout.count if layout else len(chat.messages)
-        if context and any(i < 0 or i >= count for i in context.attachments):
-            raise HTTPException(422, "invalid_attachment_index")
-        sources: Final[tuple[Source, ...]] = tuple(
-            "attachment"
-            if layout and i in layout.attachments
-            else ("attachment" if (layout.indexes[i] if layout else i) in context.attachments else "body")
-            if context and context.messages_sha256
-            else ("attachment" if privacy.scope == "attachments" or prefs.attachment_opt_in else "body")
-            for i in range(len(chat.messages))
-        )
-        start: Final = time.monotonic()
-        protected, messages, tools = await asyncio.to_thread(
-            protect_chat, chat.messages, chat.tools, sources, privacy, prefs
-        )
+        prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
+        checked: Final = prepared or await asyncio.to_thread(_check, chat, layout, access)
+        protected, messages, tools = checked.protected, checked.messages, checked.tools
         elapsed: Final = round((time.monotonic() - start) * 1000)
         options: Final[tuple[Source, ...]] = ("body", "attachment")
         effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
@@ -349,6 +421,7 @@ async def admit(
         limit: Final = details.max_input_tokens if details else None
         input_bound: Final = (
             8
+            + checked.image_tokens
             + 12 * len(protected.texts)
             + await asyncio.to_thread(token_counter, model=chat.model, text="\n".join(protected.texts))
             if rate or limit

@@ -1113,7 +1113,12 @@ class ConversationAnonymizer:
         spans: Sequence[SpanTuple] = (),
     ) -> tuple[ReplacementEdit, ...]:
         candidates: Final[list[SpanTuple]] = [  # mutable-ok: combines NER spans with literal replay matches
-            sp for sp in spans if self.replacement_key(text[sp[0] : sp[1]]) in self.entity_map
+            sp
+            for sp in spans
+            if self.replacement_key(text[sp[0] : sp[1]]) in self.entity_map
+            and not (
+                sp[2] in FREEFORM_PII_TYPES and is_non_entity_label(text, sp[0], sp[1], text[sp[0] : sp[1]].lower())
+            )
         ]
         regex: Final = self._get_literal_regex()
         if regex is not None:
@@ -1130,7 +1135,7 @@ class ConversationAnonymizer:
                     text, match.start(), match.end(), ranges
                 ):
                     continue
-                if entity_type in {"PERSON", "ORGANIZATION"} and is_non_entity_label(
+                if entity_type in FREEFORM_PII_TYPES and is_non_entity_label(
                     text, match.start(), match.end(), key.lower()
                 ):
                     continue

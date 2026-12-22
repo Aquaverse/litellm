@@ -265,7 +265,8 @@ async def preview(admin: _Admin, body: Example) -> _Result:
     if len(body.attachment.encode()) > 102400 or not (body.body or attachment):
         raise HTTPException(422, "invalid_sample")
     setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
-    result: Final = protect(
+    result: Final = await asyncio.to_thread(
+        protect,
         (("body", body.body), ("attachment", attachment)),
         Privacy.model_validate(setting.payload).for_member(body.member_id),
         body.preferences,

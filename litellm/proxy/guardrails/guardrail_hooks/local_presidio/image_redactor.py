@@ -384,6 +384,28 @@ def _build_tesseract_backend(ocr_langs: str) -> OcrBackendProtocol:
     return run_tesseract
 
 
+def _join_split_emails(lines: tuple[OcrLine, ...]) -> tuple[OcrLine, ...]:
+    # RapidOCR can split the @ glyph between two overlapping boxes and return the domain first.
+    merged: Final = list(lines)
+    consumed: Final[set[int]] = set()  # mutable-ok: omit boxes merged into the local part
+    for index, domain in enumerate(lines):
+        if len(domain.words) != 1 or not re.fullmatch(r"@[\w.-]+\.[a-zA-Z]{2,}", domain.text):
+            continue
+        x, y, right, bottom = domain.words[0][2]
+        height = bottom - y
+        for pos, left in enumerate(merged):
+            if len(left.words) != 1 or not re.fullmatch(r"[\w.+-]{1,64}\(?", left.text):
+                continue
+            x0, y0, x1, y1 = left.words[0][2]
+            if not (x0 < x < right and abs(x1 - x) < height / 2 and abs(y0 - y) + abs(y1 - bottom) < height / 2):
+                continue
+            text = left.text.removesuffix("(") + domain.text
+            merged[pos] = OcrLine(text, ((0, len(text), (x0, min(y0, y), max(x1, right), max(y1, bottom))),))
+            consumed.add(index)
+            break
+    return tuple(line for i, line in enumerate(merged) if i not in consumed)
+
+
 class OcrManager:
     def __init__(self, config: LocalPresidioConfig, backend: OcrBackendProtocol | None = None) -> None:
         self._config: Final = config
@@ -440,7 +462,7 @@ class OcrManager:
 
             img: Final = Image.open(io.BytesIO(raw))
             img.load()
-            lines: Final = tuple(backend(img.convert("RGB")))
+            lines: Final = _join_split_emails(tuple(backend(img.convert("RGB"))))
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             verbose_proxy_logger.warning("[LocalPresidio OCR] failed: %s", exc)
             return None

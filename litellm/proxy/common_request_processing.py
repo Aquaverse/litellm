@@ -4210,7 +4210,7 @@ class ProxyBaseLLMRequestProcessing:
         )
         from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
 
-        with gateway_placeholders(admission.restore if admission is not None else ()):
+        with gateway_placeholders((), managed_call=admission.call_id if admission is not None else None):
             self.data = await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict,
                 data=self.data,

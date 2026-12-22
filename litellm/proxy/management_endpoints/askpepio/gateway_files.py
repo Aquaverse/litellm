@@ -1,4 +1,4 @@
-"""Extract local inline attachments. Only derived text can reach the managed model."""
+"""Validate inline images and extract text from document attachments for managed chat."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import re
 import threading
 import zipfile
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import groupby
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 from xml.etree import ElementTree
 
@@ -21,9 +23,16 @@ from pydantic import Field, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager, redact_image_bytes
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import (
+    OcrBackendProtocol,
+    OcrLine,
+    OcrWordBox,
+    ReplacementEdit,
+)
 
-from .gateway_policy import Contract
-from .gateway_tools import MAX_CHAT_CHARS, MessageFields
+from .gateway_policy import Contract, gateway_detector
+from .gateway_tools import MAX_CHAT_CHARS, Message, MessageFields
 
 _MAX_BYTES: Final = 8 * 1024 * 1024
 _MAX_PIXELS: Final = 12_000_000
@@ -80,41 +89,91 @@ class Incoming(MessageFields):
         return self
 
 
-class _OCR(Protocol):
-    def read(self, raw: bytes) -> str: ...
+def _validate_image(raw: bytes, mime: str | None = None) -> None:
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.width * im.height > _MAX_PIXELS or getattr(im, "n_frames", 1) != 1:
+                raise HTTPException(422, "invalid_image_size")
+            if mime and Image.MIME.get(im.format or "") != mime:
+                raise HTTPException(422, "invalid_attachment_type")
+            im.verify()
+    except Image.DecompressionBombError:
+        raise HTTPException(422, "invalid_image_size") from None
+    except (ValueError, OSError, SyntaxError):
+        raise HTTPException(422, "unreadable_attachment") from None
 
 
 class LocalOCR:
-    def __init__(self) -> None:
-        from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
-        from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager
-
-        config: Final = LocalPresidioConfig.from_env({"ocr_cache_size": 1})
-        self.engine: Final = OcrManager(config)
+    def __init__(self, backend: OcrBackendProtocol | None = None) -> None:
+        self.engine: Final = OcrManager(gateway_detector().config, backend)
         self.lock: Final = threading.Lock()
 
-    def read(self, raw: bytes) -> str:
-        # No per-image OCR cache shared between organizations.
-        from PIL import Image
-
-        try:
-            source: Final = Image.open(io.BytesIO(raw))
-        except Image.DecompressionBombError:
-            raise HTTPException(422, "invalid_image_size") from None
-        with source as im:
-            if im.width * im.height > _MAX_PIXELS or getattr(im, "n_frames", 1) != 1:
-                raise HTTPException(422, "invalid_image_size")
-            im.verify()
+    def lines(self, raw: bytes) -> tuple[OcrLine, ...]:
         with self.lock:
             lines: Final = self.engine.ocr_lines_for(raw, cache=False)
         if lines is None:
             raise HTTPException(503, "local_ocr_unavailable")
-        return "\n".join(line.text for line in lines)
+        return lines
+
+    def read(self, raw: bytes) -> str:
+        _validate_image(raw)
+        return "\n".join(line.text for line in self.lines(raw))
 
 
 @lru_cache(maxsize=1)
-def local_ocr() -> _OCR:
+def local_ocr() -> LocalOCR:
     return LocalOCR()
+
+
+@dataclass(frozen=True, slots=True)
+class ImagePart:
+    picture: Picture
+    raw: bytes = field(repr=False)
+
+    def scan(self) -> OcrLine:
+        lines: Final = local_ocr().lines(self.raw)
+        text: Final = "\n".join(line.text for line in lines)
+        if "\x00" in text or len(text) > 100000:
+            raise HTTPException(422, "invalid_image_text")
+
+        def words() -> Iterator[OcrWordBox]:
+            offset = 0  # rebind-ok: account for the separating newline in the joined text
+            for line in lines:
+                for start, end, box in line.words:
+                    yield start + offset, end + offset, box
+                offset += len(line.text) + 1
+
+        return OcrLine(text, tuple(words()))
+
+    def render(self, line: OcrLine, edits: tuple[ReplacementEdit, ...]) -> Picture:
+        if not edits:
+            return self.picture
+        try:
+            raw: Final = redact_image_bytes(self.raw, ((line, edits),), gateway_detector().config.image_font)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            raise HTTPException(503, "image_redaction_failed") from None
+        if raw is None:
+            raise HTTPException(503, "image_redaction_failed")
+        url: Final = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        return Picture(type="image_url", image_url=self.picture.image_url.model_copy(update={"url": url}))
+
+
+def _image(image: ImageURL) -> ImagePart:
+    header, _, encoded = image.url.partition(",")
+    if header not in ("data:image/png;base64", "data:image/jpeg;base64"):
+        raise HTTPException(422, "inline_image_required")
+    try:
+        raw: Final = base64.b64decode(encoded, validate=True)
+        if not 0 < len(raw) <= _MAX_BYTES:
+            raise HTTPException(422, "invalid_attachment_size")
+        _validate_image(raw, header.removeprefix("data:").removesuffix(";base64"))
+    except ImportError:
+        raise HTTPException(503, "attachment_engine_unavailable") from None
+    except ValueError:
+        raise HTTPException(422, "unreadable_attachment") from None
+    return ImagePart(Picture(type="image_url", image_url=image), raw)
 
 
 class _Pixels(Protocol):
@@ -290,6 +349,7 @@ class Segment:
     index: int
     text: str
     attachment: bool
+    image: ImagePart | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +358,22 @@ class Layout:
     indexes: tuple[int, ...]
     attachments: frozenset[int]
     count: int
+    images: Mapping[int, ImagePart] = field(repr=False)
+
+    def assemble(self, messages: tuple[Message, ...], pictures: Mapping[int, Picture]) -> Iterator[Message | Incoming]:
+        for _, positions in groupby(range(len(messages)), self.indexes.__getitem__):
+            indexes = tuple(positions)
+            if not any(i in self.images for i in indexes):
+                yield from (messages[i] for i in indexes)
+                continue
+            first = messages[indexes[0]]
+            parts: list[Text | Picture] = []  # mutable-ok: interleave protected text and images
+            for i in indexes:
+                if messages[i].content:
+                    parts.append(Text(type="text", text=messages[i].content))
+                if i in self.images:
+                    parts.append(pictures[i])
+            yield Incoming(role=first.role, name=first.name, content=tuple(parts))
 
 
 def _parts(index: int, message: Incoming) -> Iterator[Segment]:
@@ -320,10 +396,16 @@ def _parts(index: int, message: Incoming) -> Iterator[Segment]:
             yield Segment(index, "".join(adjacent), False)
             adjacent.clear()
         if isinstance(item, Picture):
-            suffix = ".png" if item.image_url.url.startswith("data:image/png;base64,") else ".jpg"
-            if not item.image_url.url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
-                raise HTTPException(422, "inline_image_required")
-            yield Segment(index, extract(File(filename="image" + suffix, file_data=item.image_url.url)), True)
+            yield Segment(index, "", True, _image(item.image_url))
+            continue
+        mime = _TYPES.get("." + item.file.filename.rsplit(".", 1)[-1].lower())
+        if mime and mime.startswith("image/"):
+            data = item.file.file_data
+            prefix = f"data:{mime};base64,"
+            if "," in data and not data.startswith(prefix):
+                raise HTTPException(422, "invalid_attachment_type")
+            image = _image(ImageURL(url=data if "," in data else prefix + data))
+            yield Segment(index, item.file.filename, True, image)
         else:
             yield Segment(index, extract(item.file), True)
     if adjacent:
@@ -345,7 +427,11 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
             if len(parts) > 512 or sum(p.attachment for p in parts) > 8:
                 raise HTTPException(422, "too_many_parts")
     layout: Final = Layout(
-        digest, tuple(p.index for p in parts), frozenset(i for i, p in enumerate(parts) if p.attachment), len(messages)
+        digest,
+        tuple(p.index for p in parts),
+        frozenset(i for i, p in enumerate(parts) if p.attachment),
+        len(messages),
+        MappingProxyType({i: p.image for i, p in enumerate(parts) if p.image is not None}),
     )
     expanded: Final = [
         {**messages[p.index].model_dump(exclude={"content"}, exclude_none=True), "content": p.text} for p in parts

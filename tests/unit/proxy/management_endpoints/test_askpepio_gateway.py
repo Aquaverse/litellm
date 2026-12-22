@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
     Catalog,
     Keyword,
@@ -61,7 +62,7 @@ def test_mandatory_terms_are_checked_in_every_part_and_block_wins_over_overlap()
 
 def test_per_agent_choice_cannot_weaken_org_mask_or_credential_block() -> None:
     keyword: Final = Keyword(rule_id="term", term="ORION", action="replace")
-    policy: Final = Privacy(scope="user", rules={"TERM": "mask"}, keywords=(keyword,))
+    policy: Final = Privacy(scope="user", rules={"TERM": "mask", "SECRET": "block"}, keywords=(keyword,))
     assert not protect((("body", "ＯＲＩＯＮ"),), policy, Preferences()).hits
     masked: Final = protect((("body", "ＯＲＩＯＮ"),), policy, Preferences(body_opt_in=True))
     assert masked.texts == ("[REDACTED]",) and not masked.restore
@@ -370,7 +371,9 @@ def test_long_text_part_is_scanned_to_the_end_for_blocked_secrets() -> None:
     body: Final = {"model": "demo", "messages": [{"role": "user", "content": [part]}]}
     fields, _ = expand(json.dumps(body).encode())
     chat: Final = Chat.model_validate(fields)
-    result, messages, _ = protect_chat(chat.messages, None, ("body",), Privacy(), Preferences())
+    result, messages, _ = protect_chat(
+        chat.messages, None, ("body",), Privacy(rules={"SECRET": "block"}), Preferences()
+    )
     assert result.blocked and not messages
 
 
@@ -500,11 +503,9 @@ def test_structured_secret_is_blocked_or_masked_without_shifting_following_value
         },
     }
     message: Final = Message.model_validate({"role": "assistant", "content": "", "tool_calls": [call]})
-    denied, _, _ = protect_chat((message,), None, ("body",), Privacy(), Preferences())
+    denied, _, _ = protect_chat((message,), None, ("body",), Privacy(rules={"SECRET": "block"}), Preferences())
     assert denied.blocked
-    masked, messages, _ = protect_chat(
-        (message,), None, ("body",), Privacy(scope="all", rules={"SECRET": "mask"}), Preferences()
-    )
+    masked, messages, _ = protect_chat((message,), None, ("body",), Privacy(scope="all"), Preferences())
     assert not masked.restore and messages[0].tool_calls
     assert json.loads(messages[0].tool_calls[0].function.arguments) == {
         "params": {"password": "[REDACTED]", "visible": "after"},
@@ -699,3 +700,268 @@ def test_request_filter_matches_displayed_redaction_not_configured_policy(
     assert filters(start, end, status=expected).matches(row, audit=True)
     assert filters(start, end, status="replaced").matches(row, audit=True) == (outcome == "replaced")
     assert filters(start, end, status="unmasked").matches(row, audit=True) == (outcome != "replaced")
+
+
+@pytest.mark.parametrize(
+    ("category", "value"),
+    [
+        ("EMAIL", "test@example.org"),
+        ("PHONE", "138 0000 1234"),
+        ("PERSON", "联系王小明"),
+        ("ID", "110101199001011234"),
+        ("CARD", "411111111111111111"),
+        ("ADDRESS", "地址：北京市海淀区测试路123号"),
+        ("IP", "192.168.0.8"),
+        ("TERM", "星辰计划"),
+        ("SECRET", "password=" + "sample"),
+    ],
+)
+def test_published_actions_cover_body_and_attachment(category: str, value: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    def policy(action: str) -> Privacy:
+        return Privacy.model_validate(
+            {
+                "scope": "attachments",
+                "rules": {category: action},
+                "keywords": [{"rule_id": "k", "term": "星辰计划"}],
+            }
+        )
+
+    prefs: Final = Preferences()
+    items: Final = (("body", value), ("attachment", value))
+    assert protect(items, policy("off"), prefs).texts == (value, value)
+    assert protect((("body", value),), policy("block"), prefs).blocked
+    masked: Final = protect(items, policy("mask"), prefs)
+    assert masked.texts[0] == value and "[REDACTED]" in masked.texts[1] and not masked.restore
+    result: Final = protect(items, policy("replace"), prefs)
+    assert result.texts[0] == value and result.texts[1] != value
+    assert [(hit.source, hit.category) for hit in result.hits] == [("attachment", category)]
+    if category == "SECRET":
+        assert result.texts[1] == "[REDACTED]" and not result.restore
+    else:
+        assert "[" not in result.texts[1]
+        assert restore_sensitive_text(result.texts[1], result.restore) == value
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_client_choice_only_controls_optional_parts(on: bool) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import PrivacyRules
+
+    msg: Final = {"role": "user", "content": "sample@example.org"}
+    chat: Final = Chat.model_validate({"model": "m", "messages": [msg], "metadata": {"pii_replace": on}})
+    prefs: Final = chat.preferences(Preferences(body_opt_in=not on, attachment_opt_in=not on))
+    policy: Final = Privacy(scope="user", rules={"EMAIL": "mask"}, members={"m": PrivacyRules(scope="attachments")})
+    email: Final = msg["content"]
+    result: Final = protect((("body", email), ("attachment", email)), policy.for_member("m"), prefs)
+    assert result.texts == ("[REDACTED]" if on else email, "[REDACTED]")
+    assert not result.restore
+    assert protect((("body", email),), Privacy(scope="all"), prefs).texts[0] != email
+    assert protect((("body", email),), Privacy(rules={"EMAIL": "block"}), prefs).blocked
+
+
+def test_overlapping_term_cannot_survive_in_the_domain_of_an_email_alias() -> None:
+    policy: Final = Privacy(scope="all", keywords=(Keyword(term="example.org", rule_id="domain"),))
+    result: Final = protect((("body", "one@example.org"),), policy, Preferences())
+    assert result.texts == ("[REDACTED]",) and not result.restore
+
+
+@pytest.mark.parametrize("name", ["王小明", "Alice Woods"])
+def test_name_only_line_in_attachment_is_detected_without_remote_ner(name: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    sample: Final = "report.txt\n" + name
+    policy: Final = Privacy(scope="attachments", rules={"PERSON": "block"})
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    result: Final = protect((("attachment", sample),), policy, Preferences(), detector=detector)
+    assert result.blocked and result.hits[0].category == "PERSON"
+
+
+def _picture_url(fmt: str = "PNG", text: str = "sample@example.org") -> str:
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw
+
+    image: Final = Image.new("RGB", (320, 100), "white")
+    draw: Final = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 25, 25), "blue")
+    draw.text((40, 55), text, fill="red")
+    buf: Final = io.BytesIO()
+    image.save(buf, format=fmt)
+    return f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bool = False) -> gateway_runtime._Checked:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
+
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": opted},
+        "messages": [{"role": "user", "name": "owner", "content": parts}],
+    }
+    fields, layout = expand(json.dumps(body).encode())
+    access: Final = gateway_runtime._Access(
+        Identity(member_id="alice", instance_id="device"),
+        None,
+        Settings(version=1, payload=policy.model_dump()),
+        Settings(payload={"attachment_opt_in": not opted}),
+    )
+    return gateway_runtime._check(Chat.model_validate(fields), layout, access)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        Privacy(),
+        Privacy(rules={"SECRET": "mask"}),
+        Privacy(
+            rules={"SECRET": "off"},
+            keywords=(Keyword(rule_id="disabled", term="example", action="block", enabled=False),),
+        ),
+    ],
+)
+def test_opt_out_forwards_original_images_in_order_without_ocr(
+    monkeypatch: pytest.MonkeyPatch, policy: Privacy
+) -> None:
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    def unexpected_ocr() -> gateway_files.LocalOCR:
+        pytest.fail("Image passthrough must not initialize OCR")
+
+    monkeypatch.setattr(gateway_files, "local_ocr", unexpected_ocr)
+    parts: Final[list[dict[str, object]]] = [
+        {"type": "image_url", "image_url": {"url": _picture_url(), "detail": "high"}},
+        {"type": "text", "text": "sample@example.org"},
+        {"type": "image_url", "image_url": {"url": _picture_url("JPEG"), "detail": "low"}},
+    ]
+    result: Final = _checked_image(policy, parts)
+    assert [m.model_dump(mode="json", exclude_none=True) for m in result.messages] == [
+        {"role": "user", "name": "owner", "content": parts}
+    ]
+    assert result.image_tokens > 0 and not result.protected.hits and not result.protected.restore
+
+
+@pytest.mark.parametrize(
+    "scope, opted, action", [("user", True, "replace"), ("attachments", False, "mask"), ("all", False, "replace")]
+)
+def test_image_and_body_share_policy_and_only_sensitive_pixels_change(
+    monkeypatch: pytest.MonkeyPatch, scope: str, opted: bool, action: str
+) -> None:
+    import base64
+    import io
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    email: Final = "sample@example.org"
+    lines: Final = (OcrLine("public", [(0, 6, (40, 10, 80, 25))]), OcrLine(email, [(0, len(email), (40, 50, 250, 72))]))
+    ocr: Final = gateway_files.LocalOCR(lambda _: lines)
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"EMAIL": action, "SECRET": "off"}})
+    url: Final = _picture_url()
+    result: Final = _checked_image(
+        policy,
+        [
+            {"type": "text", "text": email},
+            {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+        ],
+        opted=opted,
+    )
+    message: Final = result.messages[0].model_dump(mode="json", exclude_none=True)
+    text, picture = message["content"]
+    assert len(result.messages) == 1 and picture["type"] == "image_url" and picture["image_url"]["detail"] == "high"
+    assert "public" not in str(message)
+    assert ("attachment", action) in {(h.source, h.action) for h in result.protected.hits}
+    if action == "mask":
+        assert text["text"] == email and not result.protected.restore
+    else:
+        assert text["text"] != email and result.protected.restore == {text["text"]: email}
+    with Image.open(io.BytesIO(base64.b64decode(picture["image_url"]["url"].split(",")[1]))) as rendered:
+        assert rendered.size == (320, 100) and rendered.getpixel((10, 10)) == (0, 0, 255)
+        assert not any(r > g for r, g, _ in rendered.convert("RGB").getdata())
+
+
+@pytest.mark.parametrize("rule", ["explicit_secret", "category", "keyword", "mandatory"])
+def test_image_enforcement_when_client_opts_out(monkeypatch: pytest.MonkeyPatch, rule: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    rules: Final = {
+        "explicit_secret": Privacy(rules={"SECRET": "block"}),
+        "category": Privacy(rules={"SECRET": "off", "EMAIL": "block"}),
+        "keyword": Privacy(rules={"SECRET": "off"}, keywords=(Keyword(rule_id="k", term="sample", action="block"),)),
+        "mandatory": Privacy(
+            rules={"SECRET": "off"}, keywords=(Keyword(rule_id="k", term="sample", mandatory=True, action="mask"),)
+        ),
+    }
+    text: Final = "password=demo" if rule == "explicit_secret" else "sample@example.org"
+    ocr: Final = gateway_files.LocalOCR(lambda _: (OcrLine(text, [(0, len(text), (40, 50, 250, 72))]),))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    data: Final = _picture_url().split(",")[1]
+    result: Final = _checked_image(rules[rule], [{"type": "file", "file": {"filename": "pic.png", "file_data": data}}])
+    if rule == "mandatory":
+        assert not result.protected.blocked and result.protected.hits[0].action == "mask"
+        assert result.messages and data not in result.messages[0].model_dump_json()
+    else:
+        assert result.protected.blocked and not result.messages and not result.protected.restore
+
+
+@pytest.mark.parametrize("failure", ["ocr", "bounds"])
+def test_required_image_scan_never_exposes_original_on_failure(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    def backend(_: object) -> tuple[OcrLine, ...]:
+        if failure == "ocr":
+            raise RuntimeError("unavailable")
+        return (OcrLine("sample@example.org", ()),)
+
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: gateway_files.LocalOCR(backend))
+    with pytest.raises(HTTPException, match="local_ocr_unavailable" if failure == "ocr" else "image_redaction_failed"):
+        _checked_image(Privacy(scope="all"), [{"type": "image_url", "image_url": {"url": _picture_url()}}])
+
+
+@pytest.mark.asyncio
+async def test_required_scan_preserves_text_free_image_without_a_second_guardrail_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
+        LocalPresidioConfig,
+        LocalPresidioDependencies,
+        LocalPresidioGuardrail,
+    )
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    scans: Final[list[int]] = []  # mutable-ok: count OCR invocations for this request
+
+    def read(_: object) -> tuple[OcrLine, ...]:
+        scans.append(1)
+        return ()
+
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: gateway_files.LocalOCR(read))
+    picture: Final[dict[str, object]] = {
+        "type": "image_url",
+        "image_url": {"url": _picture_url(text=""), "detail": "auto"},
+    }
+    checked: Final = _checked_image(Privacy(scope="attachments"), [picture])
+    data: Final[dict[str, object]] = {
+        "litellm_call_id": "admitted",
+        "messages": [m.model_dump(mode="json", exclude_none=True) for m in checked.messages],
+    }
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", non_text_policy="redact"),
+        dependencies=LocalPresidioDependencies(ocr_backend=read),
+    )
+    with gateway_placeholders((), managed_call="admitted"):
+        await guard.async_pre_call_hook(data=data)
+    assert scans == [1]
+    assert data["messages"] == [{"role": "user", "name": "owner", "content": [picture]}]

@@ -78,11 +78,12 @@ def _rewrite(value: JsonValue, visit: Callable[[str], str], key: str = "") -> Js
         return [_rewrite(item, visit, key) for item in value]
     if value is None or isinstance(value, bool):
         return value
-    text: Final = visit(str(value))
     if key.casefold() in ("password", "api_key", "api-key", "api key", "apikey", "密码"):
         assignment: Final = f"{key}={value}"
         if visit(assignment) != assignment:
             return "[REDACTED]"
+        return value
+    text: Final = visit(str(value))
     return text if text != str(value) else value
 
 
@@ -145,8 +146,9 @@ def protect_chat(
     sources: tuple[Source, ...],
     privacy: Privacy,
     prefs: Preferences,
+    image_texts: tuple[str, ...] = (),
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
-    # Collect decoded JSON leaves with the message bodies so one request shares one placeholder map.
+    # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
 
     def collect(source: Source, text: str) -> str:
@@ -162,6 +164,8 @@ def protect_chat(
             _tool(tool, partial(collect, "body"))
     except ValueError as exc:
         raise HTTPException(422, "invalid_tool_arguments") from exc
+    for text in image_texts:
+        collect("attachment", text)
     if sum(len(text) for _, text in parts) + sum(len(m.content) for m in messages) > MAX_CHAT_CHARS:
         raise HTTPException(422, "managed_text_limit")
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
