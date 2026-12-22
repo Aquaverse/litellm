@@ -9,6 +9,8 @@ import os
 import re
 import time
 from collections.abc import AsyncGenerator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -457,6 +459,9 @@ async def _admission_snapshot(
     return _AdmissionSnapshot(access, catalog, model_config.version, model, directory.version, fx, details)
 
 
+_PRIVACY_POOL: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="managed-privacy")
+
+
 async def admit(
     store: PrismaAskPepioStore,
     org: str,
@@ -473,14 +478,18 @@ async def admit(
     access: Final = snapshot.access
     owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
     catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
-    checked: Final = await asyncio.to_thread(_check, chat, layout, access, org, cache)
-    protected, messages, tools = checked.protected, checked.messages, checked.tools
-    elapsed: Final = round((time.monotonic() - start) * 1000)
     privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
     pref_key: Final = context.preference_key() if context else None
     prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
     options: Final[tuple[Source, ...]] = ("body", "attachment")
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
+    pool: Final = _PRIVACY_POOL if effective or "block" in privacy.rules.values() else None
+    ctx: Final = copy_context()
+    checked: Final = await asyncio.get_running_loop().run_in_executor(
+        pool, lambda: ctx.run(_check, chat, layout, access, org, cache)
+    )
+    protected, messages, tools = checked.protected, checked.messages, checked.tools
+    elapsed: Final = round((time.monotonic() - start) * 1000)
     outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
     rate: Final = details.rate if details else None
     bound: Final = chat.max_completion_tokens or chat.max_tokens

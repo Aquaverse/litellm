@@ -37,6 +37,7 @@ class OnnxAnalysis:
     cached: tuple[DetectedEntity, ...] | None = None
     completed: tuple[DetectedEntity, ...] | None = None
     chunks: AnalysisCache | None = None
+    excluded: tuple[tuple[int, int], ...] = ()
 
     def record(self, entities: tuple[DetectedEntity, ...]) -> None:
         self.completed = entities

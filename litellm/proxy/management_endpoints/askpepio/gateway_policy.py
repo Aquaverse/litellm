@@ -34,7 +34,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import C
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
 from litellm.proxy.guardrails.keyword_match import SearchText
 
-from .gateway_analysis import ManagedSession, ScanContext, tool_analyses
+from .gateway_analysis import ManagedSession, ScanContext, static_lines, tool_analyses
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
@@ -358,29 +358,50 @@ def _scan(
     detector: PiiDetector,
     context: ScanContext,
 ) -> tuple[tuple[Match, ...], ...]:
-    local: Final = tuple(_matches(text, policy, policy.enabled(src, prefs)) for src, text in parts)
-    if any(any(m.action == "block" for m in matches) for matches in local):
-        return local
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
+    optional: Final = policy.scope == "user" and not blocking
+    trusted: Final = context.trusted if optional else frozenset[int]()
+
+    def baseline(index: int, src: Source, text: str) -> tuple[Match, ...]:
+        matches: Final = _matches(text, policy, policy.enabled(src, prefs))
+        if index not in trusted:
+            return matches
+        return tuple(m for m in matches if m.action == "block" or m.category in ("TERM", "SECRET"))
+
+    local: Final = tuple(baseline(i, src, text) for i, (src, text) in enumerate(parts))
+    if any(any(m.action == "block" for m in matches) for matches in local):
+        return local
     if not active or not (blocking or any(policy.enabled(src, prefs) for src, _ in parts)):
         return local
     history: Final = _remote_history(detector, context.session)
     needed: Final = {
         text: _sample(text)
         for text in dict.fromkeys(
-            text for src, text in parts if text.strip() and (blocking or policy.enabled(src, prefs))
+            text
+            for i, (src, text) in enumerate(parts)
+            if i not in trusted and text.strip() and (blocking or policy.enabled(src, prefs))
         )
     }
     pack: Final = detector.config.remote_analyzer_url and not blocking and policy.scope != "all"
     standalone: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.definitions)
+    dynamic: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.instructions)
+    instructions: Final = frozenset(parts[i][1] for i in context.instructions) - dynamic
     definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
     try:
         prepared: Final[Mapping[str, OnnxAnalysis]] = (
             tool_analyses(definitions, detector, history) if definitions else {}
         )
         cache: Final = {
-            text: _detected(text, sample, detector, prepared.get(text) or OnnxAnalysis(chunks=history))
+            text: _detected(
+                text,
+                sample,
+                detector,
+                prepared.get(text)
+                or OnnxAnalysis(
+                    chunks=history, excluded=static_lines(text) if optional and text in instructions else ()
+                ),
+            )
             for text, sample in needed.items()
         }
     except DetectorExecutionError:
@@ -397,7 +418,10 @@ def _scan(
         )
         return tuple(dict.fromkeys((*baseline, *extra)))
 
-    return tuple(scan(src, text, baseline) for (src, text), baseline in zip(parts, local, strict=True))
+    return tuple(
+        matches if i in trusted else scan(src, text, matches)
+        for i, ((src, text), matches) in enumerate(zip(parts, local, strict=True))
+    )
 
 
 def protect(
