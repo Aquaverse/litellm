@@ -1864,9 +1864,7 @@ async def test_yaml_litellm_params_extracts_fallback_flags_and_502_cooldown_skip
 
 
 @pytest.mark.asyncio
-async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protocols_while_masking_user_and_tools() -> (
-    None
-):
+async def test_openclaw_inspects_user_content_and_reuses_known_replacements_across_protocols() -> None:
     from litellm.types.utils import ModelResponse
 
     analyzed_inputs: list[str] = []  # mutable-ok: records every text inspected by analyzer
@@ -1969,7 +1967,9 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     assert "1380013 8000" not in wrapped_user_out
     assert "张三" not in str(out_msgs[3]["content"])
     assert "1380013 8000" not in str(out_msgs[3]["content"])
-    assert "alice@example.org" not in str(out_msgs[4]["content"])
+    assert out_msgs[4]["content"] == "SMS gateway unavailable for contact alice@example.org"
+    assert all("alice@example.org" not in text and '"to"' not in text for text in analyzed_inputs)
+    assert "1380013 8000" not in str(out_msgs[3]["tool_calls"])
 
     upstream_chat: Final = ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": "短信通道不可用。"}}]
@@ -1981,7 +1981,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     )
     assert "`张三`" in final_chat_text
     assert "`+86 1380013 8000`" in final_chat_text
-    assert "`alice@example.org`" in final_chat_text
+    assert "alice@example.org" not in final_chat_text
     assert "Nexus" not in final_chat_text
 
     analyzed_inputs.clear()
@@ -2055,8 +2055,10 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     resp_input_out: Final = json.dumps(resp_req["input"], ensure_ascii=False)
     assert "org=Nexus" in resp_input_out
     assert "Host: Nexus" in resp_input_out
-    for raw_pii in ("张三", "1380013 8000", "bob@example.org"):
+    for raw_pii in ("张三", "1380013 8000"):
         assert raw_pii not in resp_input_out
+    assert "bob@example.org" in resp_input_out
+    assert all("bob@example.org" not in text for text in analyzed_inputs)
 
 
 @pytest.mark.asyncio
@@ -2433,3 +2435,222 @@ async def test_onnx_history_rechecks_expired_entries_and_user_supplied_placehold
     now += 11
     await send()
     assert observed == [prompt, prompt, prompt]
+
+
+@pytest.mark.asyncio
+async def test_openclaw_stream_replay_inspects_only_new_user_text_files_and_images() -> None:
+    import asyncio
+    from copy import deepcopy
+
+    seen: Final[list[str]] = []  # mutable-ok: records analyzer requests
+    classified: Final[list[str]] = []  # mutable-ok: counts semantic passes
+    images: Final[list[int]] = []  # mutable-ok: records OCR work
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        seen.append(str(json.loads(request.content)["text"]))
+        return httpx.Response(200, json=[])
+
+    class Classifier(_StubSemanticClassifier):
+        async def classify(
+            self, *, text: str, field_path: str, payload_version: str, entities: tuple[str, ...]
+        ) -> SemanticCheckResult:
+            classified.append(text)
+            return await super().classify(
+                text=text, field_path=field_path, payload_version=payload_version, entities=entities
+            )
+
+    def image_url(width: int) -> str:
+        buf: Final = io.BytesIO()
+        Image.new("RGB", (width, 80), color="white").save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    def read_image(image: Image.Image) -> tuple[OcrLine, ...]:
+        images.append(image.width)
+        return (OcrLine("person@example.org", ((0, 18, (10.0, 20.0, 220.0, 55.0)),)),)
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="metadata", remote_analyzer_url="https://analyzer.example.com")
+    guard: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=cfg.remote_analyzer_url,
+                http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+            ),
+            semantic_classifier=Classifier(
+                spans=(SemanticSpan(0, 18, "EMAIL_ADDRESS", 0.99, matched_text="person@example.org"),),
+                use_text_match=True,
+            ),
+            ocr_backend=read_image,
+        ),
+    )
+    secret: Final = _build_runtime_api_secret()
+    upload: Final = image_url(240)
+    tool_image: Final = image_url(260)
+    user_text: Final = 'Review\n<file name="report.txt" mime="text/plain">\nperson@example.org\n</file>'
+    original: Final = [
+        {"role": "system", "content": f"## OpenClaw Control\n{secret}"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": upload}},
+                {"type": "text", "text": "Runtime: name=Demo | agent=main | session=one | host=demo"},
+            ],
+        },
+    ]
+    continued: Final = [
+        *original,
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "read", "function": {"name": "lookup", "arguments": json.dumps({"value": secret})}}],
+        },
+        {"role": "tool", "tool_call_id": "read", "content": f"other@example.org {secret}"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Image(s) from tool result #1 (lookup):"},
+                {"type": "image_url", "image_url": {"url": tool_image}},
+            ],
+        },
+    ]
+    cache: Final = DualCache()
+
+    async def send(messages: Sequence[object]) -> str:
+        data: Final = {"metadata": {"pii_replace": True}, "messages": deepcopy(messages), "stream": True}
+        auth: Final = UserAPIKeyAuth(team_id="team")
+        await guard.async_pre_call_hook(user_api_key_dict=auth, data=data, cache=cache)
+        outbound: Final = json.dumps(data["messages"])
+        assert secret not in outbound
+        assert upload not in outbound
+        assert "person@example.org" not in outbound
+        restore: Final = guard.stream_restore_map_for_request(data)
+        surrogate: Final = next(fake for fake, raw in restore.items() if raw == "person@example.org")
+        assert surrogate in outbound
+
+        async def chunks() -> AsyncGenerator[object, None]:
+            for piece in (surrogate[:3], surrogate[3:8], surrogate[8:]):
+                yield {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
+            yield {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}]}
+
+        text: Final = "".join(
+            [
+                chunk["choices"][0]["delta"]["content"]
+                async for chunk in guard.async_post_call_streaming_iterator_hook(auth, chunks(), data)
+                if isinstance(chunk, dict)
+            ]
+        )
+        assert text == "person@example.org"
+        return outbound
+
+    await send(original)
+    assert sorted(seen) == sorted([user_text, "person@example.org"])
+    assert sorted(classified) == sorted(seen)
+    seen.clear()
+    classified.clear()
+    replay: Final = await send(continued)
+    assert "other@example.org" in replay and tool_image in replay
+    assert (seen, classified, images) == ([], [], [240])
+    followup: Final = [*continued, {"role": "assistant", "content": "ABC"}, {"role": "user", "content": "Next"}]
+    await asyncio.gather(send(followup), send(followup))
+    assert (seen, classified, images) == (["Next"], ["Next"], [240])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat", "anthropic_messages", "responses"])
+async def test_openclaw_upload_without_caption_only_inspects_ocr_text(protocol: str) -> None:
+    from copy import deepcopy
+
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (240, 80), color="white").save(buf, format="PNG")
+    encoded: Final = base64.b64encode(buf.getvalue()).decode()
+    url: Final = "data:image/png;base64," + encoded
+    parts: Final = {
+        "chat": {"type": "image_url", "image_url": {"url": url}},
+        "responses": {"type": "input_image", "image_url": url, "detail": "auto"},
+        "anthropic_messages": {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": encoded},
+        },
+    }
+    key: Final = "input" if protocol == "responses" else "messages"
+    request: Final = {
+        "headers": {"originator": "openclaw"},
+        "session_id": "upload",
+        key: [{"role": "user", "content": [parts[protocol]]}],
+    }
+    seen: Final[list[str]] = []  # mutable-ok: records ONNX payloads
+
+    def analyze(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content)["text"])
+        return httpx.Response(200, json=[])
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.com")
+    line: Final = OcrLine("person@example.org", ((0, 18, (10.0, 20.0, 220.0, 55.0)),))
+    guard: Final = LocalPresidioGuardrail(
+        config=cfg,
+        dependencies=LocalPresidioDependencies(
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=cfg.remote_analyzer_url,
+                http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+            ),
+            ocr_backend=lambda _: (line,),
+        ),
+    )
+    for _ in range(2):
+        data = deepcopy(request)
+        await guard.async_pre_call_hook(data=data)
+        assert encoded not in json.dumps(data[key])
+        assert seen == [line.text]
+
+
+@pytest.mark.asyncio
+async def test_openclaw_rechecks_only_edited_or_uncached_user_text_and_honors_retention() -> None:
+    seen: Final[list[str]] = []  # mutable-ok: records ONNX requests
+
+    def analyze(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content)["text"])
+        return httpx.Response(200, json=[])
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.com")
+    cache: Final = DualCache()
+
+    async def send(first: str, *, session: str = "one", private: bool = False) -> None:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url,
+                    http_client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(analyze))),
+                )
+            ),
+        )
+        messages: Final = [
+            {"role": "user", "content": first},
+            {"role": "assistant", "content": "Done"},
+            {"role": "user", "content": "Follow up"},
+        ]
+        await guard.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team"),
+            cache=cache,
+            data={
+                "session_id": session,
+                "headers": {"originator": "openclaw"},
+                "metadata": {"no_retention": private},
+                "messages": messages,
+            },
+        )
+        assert first not in messages[0]["content"]
+
+    await send("old@example.org")
+    assert sorted(seen) == ["Follow up", "old@example.org"]
+    seen.clear()
+    await send("new@example.org")
+    assert seen == ["new@example.org"]
+    seen.clear()
+    await send("new@example.org")
+    assert seen == []
+    await send("new@example.org", private=True)
+    assert sorted(seen) == ["Follow up", "new@example.org"]
+    seen.clear()
+    await send("new@example.org", session="two")
+    assert sorted(seen) == ["Follow up", "new@example.org"]

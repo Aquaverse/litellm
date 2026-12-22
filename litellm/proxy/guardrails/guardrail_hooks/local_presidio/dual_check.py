@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
 
-from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .analysis_cache import AnalysisCache, CheckedText, OnnxAnalysis
 from .config import LocalPresidioConfig
 from .errors import (
     DetectorExecutionError,
@@ -661,25 +661,26 @@ class DualCheckEngine:
         self._classifier: Final = classifier or build_semantic_classifier(config)
         self._history_locks: Final[WeakValueDictionary[str, asyncio.Lock]] = WeakValueDictionary()
 
-    async def _detect_unique_texts(
+    async def inspect_segments(
         self,
+        *,
         segments: Sequence[TextSegment],
-        history: AnalysisCache | None,
-    ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: maps unique segment text to detector output
+        payload_version: str,
+        is_internal_call: bool,
+        history: AnalysisCache | None = None,
+    ) -> tuple[int, int, int, int]:
         unique_texts: Final = tuple(dict.fromkeys(seg.text for seg in segments if seg.analyze and seg.text.strip()))
         if not unique_texts:
-            return {}
+            return 0, 0, 0, 0
         if history is None:
-            return await self._detect_batch(unique_texts, None)
+            return await self._inspect_batch(segments, payload_version, is_internal_call, None, unique_texts)
         lock: Final = self._history_locks.setdefault(history.cache_key(unique_texts[0]), asyncio.Lock())
         async with lock:
-            return await self._detect_batch(unique_texts, history)
+            return await self._inspect_batch(segments, payload_version, is_internal_call, history, unique_texts)
 
     async def _detect_batch(
-        self, unique_texts: Sequence[str], history: AnalysisCache | None
+        self, unique_texts: Sequence[str], history: AnalysisCache | None, analyses: Mapping[str, OnnxAnalysis]
     ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: assembled detector output by unique text
-        analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
-
         sem: Final = asyncio.Semaphore(_SEGMENT_INSPECT_CONCURRENCY)
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
@@ -691,8 +692,9 @@ class DualCheckEngine:
                     analysis=analysis,
                     use_local_cache=not self._config.remote_analyzer_url,
                 )
-                if history is not None and analysis is not None and analysis.completed is not None:
-                    await history.save(txt, analysis.completed)
+                completed: Final = analysis.completed if analysis is not None else None
+                if history is not None and not history.reuse_checks and completed is not None:
+                    await history.save(txt, completed)
                 return txt, res
 
         try:
@@ -703,24 +705,38 @@ class DualCheckEngine:
             raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
         return dict(pairs)
 
-    async def inspect_segments(
+    async def _inspect_batch(
         self,
-        *,
         segments: Sequence[TextSegment],
         payload_version: str,
         is_internal_call: bool,
-        history: AnalysisCache | None = None,
+        history: AnalysisCache | None,
+        unique_texts: Sequence[str],
     ) -> tuple[int, int, int, int]:
         cfg: Final = self._config
         rule_span_count = 0  # rebind-ok: counts raw rule spans
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
-        detected_by_text: Final = await self._detect_unique_texts(segments, history)
+        analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
+        pending: Final = (
+            tuple(text for text, result in analyses.items() if result.checked is None) if analyses else unique_texts
+        )
+        detected_by_text: Final = await self._detect_batch(pending, history, analyses)
         seen_texts: Final[set[str]] = set()  # mutable-ok: marks first vs repeated occurrences in request
 
         for seg in segments:
             if not seg.analyze or not seg.text.strip():
+                continue
+            analysis = analyses.get(seg.text)
+            checked = analysis.checked if analysis is not None else None
+            if checked is not None:
+                seg.lang = checked.language
+                seg.spans = checked.spans
+                cache_hits += 1
+                char_len += len(seg.text)
+                rule_span_count += checked.rule_count
+                semantic_span_count += checked.semantic_count
                 continue
             lang, rule_spans, initial_hit = detected_by_text[seg.text]
             hit = True if seg.text in seen_texts else initial_hit
@@ -775,5 +791,9 @@ class DualCheckEngine:
                 min_confidence=cfg.min_confidence_threshold,
             )
             seg.spans = merged
+            if history is not None and history.reuse_checks and analysis is not None:
+                analysis.checked = CheckedText(lang, merged, len(rule_spans), len(semantic_spans))
+                if not cfg.remote_analyzer_url or analysis.completed is not None:
+                    await history.save(seg.text, analysis.checked)
 
         return rule_span_count, semantic_span_count, cache_hits, char_len

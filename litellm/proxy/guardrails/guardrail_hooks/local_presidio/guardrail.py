@@ -82,11 +82,13 @@ from .notices import (
     build_replacement_notice,
     clean_request_history,
     direct_user_notice_ranges,
+    is_openclaw_request,
     is_synthetic_user_message,
     latest_direct_user_index,
     message_text_values,
     notice_turn_key,
     notice_value_fingerprint,
+    openclaw_uploads,
     pick_notice_lang,
     range_is_within_any,
 )
@@ -924,6 +926,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         auth: UserAPIKeyAuth | None,
         cache: DualCache | None,
         constraints: RequestPrivacyConstraints,
+        *,
+        reuse_checks: bool,
     ) -> AnalysisCache | None:
         cfg: Final = self._config
         if constraints.no_retention or cfg.session_map_ttl_seconds <= 0:
@@ -932,16 +936,20 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if not scope and auth is not None:
             return None
         shared: Final = (cache or self._shared_analysis_cache) if scope and not constraints.local_only else None
-        return AnalysisCache(shared or self._local_analysis_cache, cfg, scope)
+        return AnalysisCache(shared or self._local_analysis_cache, cfg, scope, reuse_checks=reuse_checks)
 
     async def _collect_image_segments(
         self,
         messages: Sequence[object],
         skip_part_ids: AbstractSet[int],
+        *,
+        redact_images: bool,
     ) -> tuple[tuple[ImageJob, ...], Sequence[tuple[ImageJob, OcrLine, TextSegment]], tuple[TextSegment, ...]]:
         image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
         if messages:
-            enforce_non_text_policy(messages, self._config, image_jobs, skip_part_ids=skip_part_ids)
+            enforce_non_text_policy(
+                messages, self._config, image_jobs, skip_part_ids=skip_part_ids, redact_images=redact_images
+            )
         image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
         return tuple(image_jobs), image_segments, ocr_only_segments
 
@@ -1082,8 +1090,17 @@ class LocalPresidioGuardrail(CustomGuardrail):
         enforce_multimodal_admission(data, cfg, policy_version=policy.policy_version)
         messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
         is_context_summary: Final = clean_request_history(messages) if messages else False
+        metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        user_only: Final = (
+            not policy.enabled
+            and not constraints.disallowed_entity_types
+            and is_openclaw_request(data, allow_wrappers=metadata.get(cfg.pii_replace_metadata_key) is True)
+        )
+        media_messages: Final = openclaw_uploads(messages) if user_only else messages
+        media_inputs: Final = openclaw_uploads(as_object_list(data.get("input")) or ()) if user_only else ()
+        media_data: Final = {"messages": media_messages, "input": media_inputs} if user_only else data
         pdf_jobs, pdf_segments = await prepare_pdf_jobs(
-            data,
+            media_data,
             cfg,
             self._ocr_manager,
             policy_version=policy.policy_version,
@@ -1091,13 +1108,19 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
         skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
-        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(messages, skip_pdf_ids)
+        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(
+            media_messages or media_inputs, skip_pdf_ids, redact_images=user_only
+        )
 
         view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
+        if user_only:
+            for seg in view.segments:
+                if seg.role != "user" or seg.field_path.startswith("extra_body"):
+                    seg.analyze = False
         raw_session_key: Final = (
             "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
         )
-        if raw_session_key:
+        if raw_session_key and not user_only:
             self._canonicalize_session_history(view.segments, self._state_store.session_restore_map(raw_session_key))
         post_l4_texts: Final = snapshot_payload_texts(view.segments)
         payload_version: Final = compute_payload_version(view.protocol, view.segments)
@@ -1116,9 +1139,10 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if not analyze_segments and not pending_tool_notice and not has_policy_work:
             return data
 
+        reuse_checks: Final = user_only and not is_internal_call and cfg.semantic_classifier_mode == "local"
         history: Final = (
-            self._analysis_history(data, user_api_key_dict, cache, constraints)
-            if analyze_segments and cfg.remote_analyzer_url
+            self._analysis_history(data, user_api_key_dict, cache, constraints, reuse_checks=reuse_checks)
+            if analyze_segments and (cfg.remote_analyzer_url or reuse_checks)
             else None
         )
         rule_cnt, sem_cnt, cache_hits, char_len = (

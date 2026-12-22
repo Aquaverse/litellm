@@ -128,8 +128,6 @@ def _make_list_str_setter(container: object, index: int) -> Callable[[str], None
 class ProtocolPayloadView:
     protocol: str
     segments: tuple[TextSegment, ...]
-    all_segments: tuple[TextSegment, ...]
-    payload_version: str
 
 
 def _is_int_token_sequence(value: object) -> bool:
@@ -361,6 +359,8 @@ def _walk_json_segments(
         )
         return
     if is_str_keyed_dict(value):
+        if force_openclaw and value.get("type") in ("input_image", "image_url", "input_file", "file"):
+            return
         obj_id: Final = id(value)
         if obj_id in visited:
             return
@@ -411,7 +411,7 @@ def _resolve_responses_item_role_and_analyze(
         return "assistant", include_all_roles or ("tool" in config.analyze_roles) or (
             "assistant" in config.analyze_roles
         )
-    if item_type == "function_call_output":
+    if item_type in {"function_call_output", "custom_tool_call_output"}:
         return "tool", include_all_roles or ("tool" in config.analyze_roles)
     if item_type == "reasoning":
         return "assistant", include_all_roles or ("assistant" in config.analyze_roles)
@@ -1046,14 +1046,7 @@ def extract_protocol_payload(
 ) -> ProtocolPayloadView:
     protocol: Final = detect_protocol(data, call_type=call_type)
     segments: Final = _collect_for_mapping(data, config, call_type=call_type, include_all_roles=False)
-    all_segments: Final = _collect_for_mapping(data, config, call_type=call_type, include_all_roles=True)
-    version: Final = compute_payload_version(protocol, segments)
-    return ProtocolPayloadView(
-        protocol=protocol,
-        segments=segments,
-        all_segments=all_segments,
-        payload_version=version,
-    )
+    return ProtocolPayloadView(protocol=protocol, segments=segments)
 
 
 def scan_raw_leaves_for_secrets(value: object, depth: int = 0) -> tuple[str, ...]:

@@ -118,6 +118,7 @@ def enforce_non_text_policy(
     redact_jobs: list[ImageJob] | None = None,  # mutable-ok: appends queued image jobs for caller
     *,
     default_non_text_policy: str = "block",
+    redact_images: bool = False,
     skip_part_ids: AbstractSet[int] = frozenset(),
 ) -> dict[str, int]:  # mutable-ok: mutable statistics dictionary
     stats: Final[dict[str, int]] = {  # mutable-ok: per-request policy counters
@@ -152,9 +153,10 @@ def enforce_non_text_policy(
                 new_content.append(raw_part)
                 continue
             part_type = str(raw_part.get("type") or "unknown")
-            is_image = part_type in IMAGE_PART_TYPES
+            is_image = part_type in IMAGE_PART_TYPES or (redact_images and part_type == "image")
             is_doc_image = is_image and has_doc_text
-            policy = config.doc_image_policy if is_doc_image else (config.non_text_policy or default_non_text_policy)
+            fallback = "redact" if is_image and redact_images else default_non_text_policy
+            policy = config.doc_image_policy if is_doc_image else (config.non_text_policy or fallback)
             note = (
                 "[The page image of this file was removed (image content cannot be masked); "
                 "rely on the extracted text above]"
@@ -480,6 +482,11 @@ class OcrManager:
 
 
 def _image_url_of(part: Mapping[str, object]) -> str | None:
+    if part.get("type") == "image":
+        source: Final = as_str_mapping(part.get("source"))
+        if source is None or source.get("type") != "base64":
+            return None
+        return f"data:{source.get('media_type')};base64,{source.get('data')}"
     value: Final = part.get("image_url")
     nested: Final = as_str_mapping(value)
     if nested is not None:
@@ -489,6 +496,12 @@ def _image_url_of(part: Mapping[str, object]) -> str | None:
 
 
 def _set_image_url(part: dict[str, object], url: str) -> None:  # mutable-ok: updates message image_url in place
+    if part.get("type") == "image":
+        source: Final = part.get("source")
+        if is_str_keyed_dict(source):
+            source["media_type"] = "image/png"
+            source["data"] = url.partition(",")[2]
+        return
     existing: Final = part.get("image_url")
     if is_str_keyed_dict(existing):
         existing["url"] = url

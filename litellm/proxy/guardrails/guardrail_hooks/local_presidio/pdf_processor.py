@@ -469,7 +469,9 @@ def _parse_pdf_pages(
     )
 
 
-def _iter_pdf_carriers(data: dict[str, object]) -> list[tuple[str, dict[str, object], str]]:  # mutable-ok: carrier list
+def _iter_pdf_carriers(
+    data: Mapping[str, object],
+) -> list[tuple[str, dict[str, object], str]]:  # mutable-ok: carrier list
     carriers: Final[list[tuple[str, dict[str, object], str]]] = []  # mutable-ok: collects mutable PDF carrier blocks
     for list_key in ("messages", "input"):
         raw_items = as_object_list(data.get(list_key))
@@ -540,7 +542,7 @@ def _extract_carrier_info(
 
 
 async def prepare_pdf_jobs(
-    data: dict[str, object],  # mutable-ok: carrier dicts edited in place during reconstruction
+    data: Mapping[str, object],
     config: LocalPresidioConfig,
     ocr_manager: OcrManager,
     *,

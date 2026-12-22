@@ -120,7 +120,9 @@ _OPENCLAW_USER_WRAPPER_MARKERS: Final[tuple[str, ...]] = (
     "OpenClaw runtime event.",
 )
 _OPENCLAW_NEXUS_TASK_LINE_RE: Final = re.compile(r"^#T[0-9A-Z]{8}\s+")
-OPENCLAW_RUNTIME_LINE_RE: Final = re.compile(r"(?m)^[ \t]*Runtime:\s+agent=[^\r\n|]+\|\s*session=([^\s|]+)[^\r\n]*$")
+OPENCLAW_RUNTIME_LINE_RE: Final = re.compile(
+    r"(?m)^[ \t]*Runtime:[ \t]+(?:name=[^\r\n|]+\|[ \t]*)?agent=[^\r\n|]+\|[ \t]*session=([^\s|]+)[^\r\n]*$"
+)
 
 
 def reads_skill_instructions(call: Mapping[str, object]) -> bool:
@@ -535,6 +537,8 @@ def direct_user_notice_ranges(text: str) -> tuple[tuple[int, int], ...]:
     for runtime in OPENCLAW_RUNTIME_LINE_RE.finditer(text, cursor):
         if not text[runtime.end() :].strip():
             end = runtime.start()
+            if end >= cursor + 2 and text[end - 2 : end] == "\n\n":
+                end -= 2
             break
 
     ranges: Final[list[tuple[int, int]]] = []  # mutable-ok: collects human-authored text slices
@@ -601,13 +605,13 @@ def _value_has_openclaw_system_marker(value: object, depth: int = 0) -> bool:
     return False
 
 
-def _items_indicate_openclaw(raw_items: object) -> bool:
+def _items_indicate_openclaw(raw_items: object, *, allow_wrappers: bool) -> bool:
     items: Final = as_object_list(raw_items)
     if items is None:
         return False
     for raw_item in items:
         if isinstance(raw_item, str):
-            if has_openclaw_user_wrapper(raw_item):
+            if allow_wrappers and has_openclaw_user_wrapper(raw_item):
                 return True
             continue
         item_map = as_str_mapping(raw_item)
@@ -616,12 +620,16 @@ def _items_indicate_openclaw(raw_items: object) -> bool:
         role = str(item_map.get("role") or "").lower()
         if role in FIXED_INSTRUCTION_ROLES and _value_has_openclaw_system_marker(item_map.get("content")):
             return True
-        if any(has_openclaw_user_wrapper(txt) for txt in message_text_values(item_map)):
+        if (
+            allow_wrappers
+            and role == "user"
+            and any(has_openclaw_user_wrapper(txt) for txt in message_text_values(item_map))
+        ):
             return True
     return False
 
 
-def is_openclaw_request(data: Mapping[str, object]) -> bool:
+def is_openclaw_request(data: Mapping[str, object], *, allow_wrappers: bool = True) -> bool:
     for hdr_key in ("headers", "extra_headers", "raw_headers"):
         if _header_map_indicates_openclaw(data.get(hdr_key)):
             return True
@@ -635,7 +643,24 @@ def is_openclaw_request(data: Mapping[str, object]) -> bool:
         data.get("system")
     ):
         return True
-    return _items_indicate_openclaw(data.get("messages")) or _items_indicate_openclaw(data.get("input"))
+    return _items_indicate_openclaw(data.get("messages"), allow_wrappers=allow_wrappers) or _items_indicate_openclaw(
+        data.get("input"), allow_wrappers=allow_wrappers
+    )
+
+
+def openclaw_uploads(items: Sequence[object]) -> list[object]:  # mutable-ok: keeps message indices for OCR edits
+    def is_upload(item: object) -> bool:
+        msg: Final = as_str_mapping(item)
+        if msg is None or str(msg.get("role", "user")).lower() != "user":
+            return False
+        if msg.get("type", "message") not in ("message", "file", "input_file", "document", "input_image"):
+            return False
+        return not (
+            is_synthetic_user_message(msg)
+            and any(text.lstrip().startswith(OPENCLAW_IMAGE_RESULT_PREFIX) for text in message_text_values(msg))
+        )
+
+    return [item if is_upload(item) else None for item in items]
 
 
 def _is_direct_user_message(message: object) -> bool:
