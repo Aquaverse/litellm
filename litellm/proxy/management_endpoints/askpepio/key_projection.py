@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
@@ -23,6 +24,10 @@ from litellm.proxy.management_endpoints.askpepio.models import (
     UserRecord,
 )
 from litellm.proxy.management_endpoints.askpepio.store import AskPepioStore
+from litellm.utils import bundled_provider_models
+
+from .gateway_ledger import revision
+from .gateway_policy import Catalog
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -94,13 +99,15 @@ def _as_positive_int(value: object) -> int | None:
     return value if value > 0 else None
 
 
-def _lookup_cost_map_max_input_tokens(model_name: str) -> int | None:
+def _cost_entry(model_name: str) -> Mapping[str, object]:
     entry: Final = litellm.model_cost.get(model_name)
-    if isinstance(entry, Mapping):
-        typed_entry: Final = _OBJECT_MAPPING_ADAPTER.validate_python(entry)
-        direct: Final = _as_positive_int(typed_entry.get("max_input_tokens"))
-        if direct is not None:
-            return direct
+    return _OBJECT_MAPPING_ADAPTER.validate_python(entry) if isinstance(entry, Mapping) else {}
+
+
+def _lookup_cost_map_max_input_tokens(model_name: str) -> int | None:
+    direct: Final = _as_positive_int(_cost_entry(model_name).get("max_input_tokens"))
+    if direct is not None:
+        return direct
     try:
         info: Final = litellm.get_model_info(model=model_name)
     except Exception:  # noqa: BLE001  # get_model_info raises Exception for unmapped models
@@ -140,6 +147,64 @@ def build_model_configurations(
             model: ModelConfiguration(max_input_tokens=catalog.get_max_input_tokens(model, team_id=team_id))
             for model in dict.fromkeys(models)
         }
+    )
+
+
+def _openai_chat_model(name: str) -> bool:
+    if "*" in name or name.startswith("ft:"):
+        return False
+    info: Final = _cost_entry(name)
+    if info.get("mode") != "chat" or "code_interpreter_cost_per_session" in info:
+        return False
+    endpoints: Final = info.get("supported_endpoints")
+    return endpoints is None or (isinstance(endpoints, list) and "/v1/chat/completions" in endpoints)
+
+
+def gateway_models(catalog: ModelCatalogProvider) -> tuple[str, ...]:
+    names: Final = catalog.list_router_models()
+    explicit: Final = tuple(name for name in names if "*" not in name)
+    if "openai/*" not in names:
+        return explicit
+    chat: Final = sorted(
+        "openai/" + name.removeprefix("openai/")
+        for name in bundled_provider_models("openai")
+        if _openai_chat_model(name)
+    )
+    return tuple(dict.fromkeys((*explicit, *chat)))
+
+
+def permitted_models(deployed: Sequence[str], *scopes: Sequence[str]) -> tuple[str, ...]:
+    def permits(name: str, scope: Sequence[str]) -> bool:
+        if NO_DEFAULT_MODELS_SENTINEL in scope:
+            return False
+        if not scope or ALL_PROXY_MODELS_SENTINEL in scope or name in scope:
+            return True
+        return any(pattern.endswith("*") and name.startswith(pattern[:-1]) for pattern in scope)
+
+    return tuple(name for name in deployed if all(permits(name, scope) for scope in scopes))
+
+
+def device_models(policy: Catalog, member: str, *scopes: Sequence[str]) -> tuple[str, ...]:
+    assigned: Final = tuple(rule.model for rule in policy.models if rule.allows(member))
+    return permitted_models(assigned, *scopes) or (NO_DEFAULT_MODELS_SENTINEL,)
+
+
+async def _published_models(
+    store: AskPepioStore,
+    org: OrganizationRecord,
+    user: UserRecord,
+    team: TeamRecord | None,
+) -> tuple[str, ...]:
+    db: Final = store.gateway_reader()
+    await db.query_raw(
+        'SELECT organization_id FROM "LiteLLM_OrganizationTable" WHERE organization_id=$1 FOR SHARE',
+        org.organization_id,
+    )
+    current: Final = await revision(db, org.organization_id, "models")
+    if not current.version:
+        return (NO_DEFAULT_MODELS_SENTINEL,)
+    return device_models(
+        Catalog.model_validate(current.payload), user.user_id, org.models, team.models if team else (), user.models
     )
 
 
@@ -309,13 +374,17 @@ async def project_open_sol_key(
         )
 
     team_id: Final = None if team is None else team.team_id
-    models: Final = intersect_models(
-        template.models,
-        org.models,
-        team.models if team is not None else (),
-        user.models,
-        catalog=catalog,
-        team_id=team_id,
+    models: Final = (
+        await _published_models(store, org, user, team)
+        if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") == "1"
+        else intersect_models(
+            template.models,
+            org.models,
+            team.models if team is not None else (),
+            user.models,
+            catalog=catalog,
+            team_id=team_id,
+        )
     )
     org_budget: Final[BudgetRecord | None] = org.litellm_budget_table
     ignore_projected_user_quota: Final = user.metadata.get("askpepio_projected_quota") is True

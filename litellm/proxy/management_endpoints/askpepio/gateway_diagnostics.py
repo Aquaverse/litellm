@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
-from .gateway_providers import router_model, usd_cny_rate
+from .gateway_providers import router_models, usd_cny_rate
 from .store import GatewayDB
 
 EARLY_FAILURES: Final = (
@@ -53,7 +53,7 @@ async def provider_details(db: GatewayDB, org: str, candidates: tuple[str, ...])
     return {
         "source": "litellm",
         "usd_cny_rate": fx,
-        "models": tuple(router_model(name, fx) for name in candidates),
+        "models": await router_models(candidates, fx),
         "connections": results,
     }
 

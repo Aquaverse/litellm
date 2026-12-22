@@ -37,11 +37,20 @@ from .gateway_ledger import (
     revision,
 )
 from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
-from .gateway_providers import router_model, usd_cny_rate
-from .gateway_setup import ExtendedPermissions, SetupEdit, candidates, membership_for, readiness, router_catalog
+from .gateway_providers import router_model, router_models, usd_cny_rate
+from .gateway_setup import (
+    ExtendedPermissions,
+    SetupEdit,
+    candidates,
+    membership_for,
+    readiness,
+    refresh_device_models,
+    router_catalog,
+)
 from .jwt_verifier import AskPepioAuthError
+from .key_projection import gateway_models
 from .models import CORE_SETUP_SCOPES, SETUP_SCOPES, AuthenticatedMgmtCaller
-from .store import PrismaAskPepioStore
+from .store import LiteLLMKeyCacheEvictor, PrismaAskPepioStore
 
 router: Final = APIRouter(prefix="/organizations/{org_id}")
 _META: Final = route_category(RouteCategory.MANAGEMENT)
@@ -89,7 +98,19 @@ class Access:
             if any(model.model not in allowed or "*" in model.model for model in data.models):
                 raise HTTPException(422, "unknown_model")
         async with self.store.gateway_transaction(self.org) as db:
-            return await publish(db, self.org, key, caller.litellm_user_id, op, data)
+            result: Final = await publish(db, self.org, key, caller.litellm_user_id, op, data)
+            if not isinstance(data, Catalog):
+                return result
+            current: Final = await revision(db, self.org, key)
+            changed: Final = await refresh_device_models(db, self.org, Catalog.model_validate(current.payload))
+        if changed:
+            from litellm.proxy import proxy_server
+
+            await LiteLLMKeyCacheEvictor(
+                user_api_key_cache=proxy_server.user_api_key_cache,
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
+            ).evict_keys(changed)
+        return result
 
     async def task_rows(self, ids: tuple[str, ...]) -> tuple[tuple[Entry, ...], bool]:
         caller: Final = await self.require("usage.read")
@@ -245,12 +266,10 @@ async def get_catalog(admin: _Admin) -> _Result:
     fx: Final = usd_cny_rate()
     router_source: Final = router_catalog()
     available: Final = await candidates(admin.store, admin.org, router_source)
-    details: Final = tuple(router_model(name, fx) for name in available)
+    details: Final = await router_models(available, fx)
     return {
         "candidates": details,
-        "restricted": tuple(
-            name for name in router_source.list_router_models() if "*" not in name and name not in available
-        ),
+        "restricted": tuple(name for name in gateway_models(router_source) if name not in available),
         "usd_cny_rate": fx,
         "version": settings.version,
         "payload": settings.payload,
