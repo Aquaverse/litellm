@@ -13,9 +13,9 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeAlias
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -935,6 +935,7 @@ class _RemoteAnalyzeRow(BaseModel):
     score: float
 
 
+_ChunkRows: TypeAlias = Sequence[_RemoteAnalyzeRow | DetectedEntity]
 _REMOTE_ANALYZE_ADAPTER: Final = TypeAdapter(tuple[_RemoteAnalyzeRow, ...])
 _REMOTE_CHUNK_CONCURRENCY: Final = 2
 _DEFAULT_FALLBACK_COOLDOWN_SECONDS: Final = 30.0
@@ -973,12 +974,12 @@ def _iter_non_metadata_intervals(text: str, raw_meta: Sequence[tuple[int, int]])
         yield cursor, text_len
 
 
-def _active_text_intervals(text: str, *, skip_metadata: bool) -> tuple[tuple[int, int], ...]:
+def _active_text_intervals(
+    text: str, *, skip_metadata: bool, excluded: tuple[tuple[int, int], ...] = ()
+) -> tuple[tuple[int, int], ...]:
     if not text.strip():
         return ()
-    if not skip_metadata:
-        return ((0, len(text)),)
-    raw_meta: Final = catalog_metadata_ranges(text)
+    raw_meta: Final = excluded + catalog_metadata_ranges(text) if skip_metadata else excluded
     if not raw_meta:
         return ((0, len(text)),)
     return tuple(_iter_non_metadata_intervals(text, raw_meta))
@@ -1072,9 +1073,11 @@ def _iter_packed_chunks(
         yield _flush_packed_buffer(text, buffer)
 
 
-def _build_remote_chunks(text: str, max_chars: int, *, skip_metadata: bool) -> tuple[_PackedChunk, ...]:
+def _build_remote_chunks(
+    text: str, max_chars: int, *, skip_metadata: bool, excluded: tuple[tuple[int, int], ...] = ()
+) -> tuple[_PackedChunk, ...]:
     eff_max: Final = max(256, max_chars)
-    intervals: Final = _active_text_intervals(text, skip_metadata=skip_metadata)
+    intervals: Final = _active_text_intervals(text, skip_metadata=skip_metadata, excluded=excluded)
     if not intervals:
         return ()
     pieces: Final[list[tuple[int, int, bool, bool]]] = []  # mutable-ok: collects split interval pieces
@@ -1217,6 +1220,8 @@ class RemotePresidioOnnxAnalyzer:
         self._fallback: Final = fallback
         self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
         self._inflight_sem: Final = threading.BoundedSemaphore(_REMOTE_CHUNK_CONCURRENCY)
+        self._pending_lock: Final = threading.Lock()
+        self._pending: Final[dict[str, Future[_ChunkRows]]] = {}  # mutable-ok: in-flight requests only
         self._clock: Final = clock
         self._fallback_until: float = 0.0
 
@@ -1272,22 +1277,46 @@ class RemotePresidioOnnxAnalyzer:
                 ) from exc
         return ()
 
+    def _shared_chunk(
+        self,
+        key: str,
+        load: Callable[[], _ChunkRows],
+    ) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
+        task: Final = Future[_ChunkRows]()
+        with self._pending_lock:
+            existing: Final = self._pending.setdefault(key, task)
+        if existing is not task:
+            return existing.result()
+        try:
+            result: Final = load()
+        except BaseException as exc:
+            task.set_exception(exc)
+            raise
+        else:
+            task.set_result(result)
+            return result
+        finally:
+            with self._pending_lock:
+                del self._pending[key]
+
     def _analyze_remote(
         self,
         *,
         text: str,
         history: AnalysisCache | None,
+        excluded: tuple[tuple[int, int], ...],
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
     ) -> tuple[DetectedEntity, ...]:
         skip_metadata: Final = not bool(frozenset(entities) & IRREVERSIBLE_ENTITY_TYPES)
-        chunks: Final = _build_remote_chunks(text, self._max_chunk_chars, skip_metadata=skip_metadata)
+        chunks: Final = _build_remote_chunks(
+            text, self._max_chunk_chars, skip_metadata=skip_metadata, excluded=excluded
+        )
         if not chunks:
             return ()
 
-        def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
-            key: Final = history.cache_key(chunk.text) if history else ""
+        def load(chunk: _PackedChunk, key: str) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
             cached: Final = history.load_chunk(key) if history else None
             if cached is not None:
                 return cached
@@ -1301,6 +1330,12 @@ class RemotePresidioOnnxAnalyzer:
             ):
                 history.save_chunk(key, tuple(DetectedEntity(r.start, r.end, r.entity_type, r.score) for r in rows))
             return rows
+
+        def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
+            if not history:
+                return load(chunk, "")
+            key: Final = history.cache_key(chunk.text)
+            return self._shared_chunk(key, lambda: load(chunk, key))
 
         if len(chunks) == 1:
             return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], fetch(chunks[0]))))
@@ -1367,6 +1402,7 @@ class RemotePresidioOnnxAnalyzer:
         try:
             remote: Final = self._analyze_remote(
                 history=analysis.chunks if analysis else None,
+                excluded=analysis.excluded if analysis else (),
                 text=text,
                 language=language,
                 score_threshold=score_threshold,

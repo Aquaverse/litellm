@@ -235,3 +235,113 @@ def test_shared_chunks_expire_and_reject_modified_or_replayed_values(monkeypatch
     assert consumer.load_chunk(key) == ()
     monkeypatch.setattr(analysis_cache, "time", SimpleNamespace(time=lambda: 161.0))
     assert consumer.load_chunk(key) is None
+
+
+_INSTRUCTION: Final = "You are a personal assistant running inside OpenClaw."
+_WRITE: Final = "Write/overwrite file; creates parent directories."
+
+
+def _desktop(
+    *,
+    system: str = _INSTRUCTION,
+    description: str = _WRITE,
+    path_help: str = "File path; relative/absolute.",
+    question: str = "hello",
+    policy: Privacy | None = None,
+    enabled: bool = True,
+) -> gateway_runtime._Checked:
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "metadata": {"pii_replace": enabled},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "description": description,
+                        "parameters": {
+                            "type": "object",
+                            "required": ["path", "content"],
+                            "properties": {
+                                "content": {"type": "string", "description": "File content."},
+                                "path": {"type": "string", "description": path_help},
+                            },
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    access: Final = gateway_runtime._Access(
+        Identity(member_id="member", instance_id="device"),
+        None,
+        Settings(version=1, payload=(policy or Privacy()).model_dump()),
+        Settings(),
+    )
+    return gateway_runtime._check(chat, None, access, "org")
+
+
+def test_cold_desktop_only_sends_user_input_for_known_definitions(sent: list[str]) -> None:
+    result: Final = _desktop()
+    assert sent == ["hello"]
+    assert result.messages[0].content == _INSTRUCTION
+    assert result.tools and result.tools[0].function.description == _WRITE
+
+
+def test_injected_memory_keeps_original_offsets_around_static_lines(sent: list[str]) -> None:
+    result: Final = _desktop(system=f"{_INSTRUCTION}\nContact {_LABEL}\n{_INSTRUCTION}")
+    assert all(_INSTRUCTION not in value for value in sent)
+    assert any(_LABEL in value for value in sent)
+    assert _LABEL not in result.messages[0].content
+    alias: Final = next(key for key, value in result.protected.restore.items() if value == _LABEL)
+    assert result.messages[0].content == f"{_INSTRUCTION}\nContact {alias}\n{_INSTRUCTION}"
+
+
+def test_custom_tool_and_schema_are_not_trusted_by_name(sent: list[str]) -> None:
+    custom: Final = _desktop(description=_WRITE + " " + _LABEL)
+    assert custom.tools and _LABEL not in str(custom.tools[0].function.description)
+    sent.clear()
+    schema: Final = _desktop(path_help=_LABEL)
+    assert any(_LABEL in value for value in sent)
+    assert schema.tools and _LABEL not in str(schema.tools[0].function.parameters)
+    assert _LABEL in schema.protected.restore.values()
+
+
+@pytest.mark.parametrize("question", [_INSTRUCTION, _WRITE, "File content."])
+def test_matching_user_text_still_reaches_analyzer(question: str, sent: list[str]) -> None:
+    _desktop(question=question)
+    assert sent == [question]
+
+
+@pytest.mark.parametrize("policy", [Privacy(scope="all"), Privacy(rules={"PERSON": "block"})])
+def test_mandatory_checks_include_known_tools_and_instructions(policy: Privacy, sent: list[str]) -> None:
+    _desktop(policy=policy, enabled=False)
+    assert _INSTRUCTION in sent and _WRITE in sent
+
+
+def test_known_tool_cannot_bypass_enterprise_keyword_block(sent: list[str]) -> None:
+    rule: Final = Keyword(term="creates parent directories", rule_id="forbidden", action="block")
+    assert _desktop(policy=Privacy(keywords=(rule,))).protected.blocked
+    assert not sent
+
+
+def test_concurrent_retries_share_scoped_recognition(sent: list[str]) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start: Final = Barrier(3)
+    prompt: Final = "".join(f"Instructions for test section {i}. " for i in range(120))
+
+    def retry(_: int) -> gateway_runtime._Checked:
+        start.wait()
+        return _run(_LABEL, system=prompt)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results: Final = tuple(pool.map(retry, range(3)))
+    assert all(_LABEL in result.protected.restore.values() for result in results)
+    assert len(sent) == len(set(sent)) and sent.count(_LABEL) == 1
+    sent.clear()
+    _run(_LABEL, system=prompt)
+    assert not sent

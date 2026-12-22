@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
 from typing import Final
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.caching.dual_cache import DualCache
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache, OnnxAnalysis
@@ -40,6 +47,39 @@ class ManagedSession:
 class ScanContext:
     session: ManagedSession | None = None
     definitions: range = range(0)
+    trusted: frozenset[int] = frozenset()
+    instructions: frozenset[int] = frozenset()
+
+
+class _Catalog(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    instructions: frozenset[str]
+    tools: Mapping[str, str]
+
+
+@lru_cache(maxsize=1)
+def _catalog() -> _Catalog:
+    try:
+        return _Catalog.model_validate_json(Path(__file__).with_name("gateway_static.json").read_bytes())
+    except (OSError, ValidationError):
+        return _Catalog(instructions=frozenset(), tools={})
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def trusted_tool(name: str, description: str | None, parameters: object) -> bool:
+    expected: Final = _catalog().tools.get(name)
+    if not expected:
+        return False
+    payload: Final = json.dumps((description, parameters), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _digest(payload) == expected
+
+
+def static_lines(text: str) -> tuple[tuple[int, int], ...]:
+    known: Final = _catalog().instructions
+    return tuple(m.span() for m in re.finditer(r"(?m)^[^\r\n]+", text) if _digest(m.group()) in known)
 
 
 def _groups(fields: Mapping[str, str], limit: int) -> Iterator[tuple[str, ...]]:

@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
-from .gateway_analysis import ManagedSession, ScanContext
+from .gateway_analysis import ManagedSession, ScanContext, trusted_tool
 from .gateway_policy import Contract, Preferences, Privacy, Protection, Source, protect
 
 # Bound the text scanned for privacy independently of model and billing limits.
@@ -164,8 +164,13 @@ def protect_chat(
         for msg, src in zip(messages, sources, strict=True):
             _message(msg, msg.content, partial(collect, src))
         first: Final = len(messages) + len(parts)
+        trusted: Final[set[int]] = set()  # mutable-ok: record each verified definition's field offsets
         for tool in tools or ():
+            start = len(messages) + len(parts)
             _tool(tool, partial(collect, "body"))
+            fn = tool.function
+            if privacy.scope == "user" and prefs.body_opt_in and trusted_tool(fn.name, fn.description, fn.parameters):
+                trusted.update(range(start, len(messages) + len(parts)))
     except ValueError as exc:
         raise HTTPException(422, "invalid_tool_arguments") from exc
     definitions: Final = range(first, len(messages) + len(parts))
@@ -176,7 +181,11 @@ def protect_chat(
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg.content) for source, msg in zip(sources, messages, strict=True)
     )
-    protected: Final = protect(bodies + tuple(parts), privacy, prefs, context=ScanContext(session, definitions))
+    instructions: Final = frozenset(
+        i for i, message in enumerate(messages) if message.role in ("system", "developer") and sources[i] == "body"
+    )
+    context: Final = ScanContext(session, definitions, frozenset(trusted), instructions)
+    protected: Final = protect(bodies + tuple(parts), privacy, prefs, context=context)
     if protected.blocked:
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])
