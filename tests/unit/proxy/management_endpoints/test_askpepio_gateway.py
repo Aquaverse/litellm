@@ -554,9 +554,12 @@ def test_default_org_access_and_explicit_restrictions(monkeypatch: pytest.Monkey
         "gateway.privacy.test",
         "gateway.providers.read",
         "gateway.audit.read",
+        "cost.read",
         "budget.read",
         "budget.write",
     }
+    export: Final = member.model_copy(update={"setup_scopes": ("cost.read", "cost.export"), "setup_extended": True})
+    assert export.allowed_scopes(grant) == frozenset(grant.scopes) | {"cost.read", "cost.export"}
     revoked: Final = member.model_copy(update={"setup_scopes": (), "setup_extended": True})
     assert revoked.allowed_scopes(grant) == frozenset(grant.scopes)
     assert member.allowed_scopes(grant.model_copy(update={"scopes": ("usage.read",)})) == {"usage.read"}
@@ -570,3 +573,35 @@ def test_provider_limits_require_all_possible_routes() -> None:
     assert not catalog.permits_providers("alice", ("one", "two"))
     assert not catalog.permits_providers("alice", ())
     assert catalog.permits_providers("bob", ("two",))
+
+
+def test_employee_search_preserves_exact_drilldown_and_matches_request_fields() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_api import filters
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Entry, Snapshot
+
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end: Final = start + timedelta(days=1)
+    entry: Final = Entry(
+        org_id="org",
+        member_id="member",
+        instance_id="instance",
+        call_id="call",
+        agent_id=None,
+        run_id=None,
+        request_id="reference",
+        model="demo",
+        created_at=start,
+        status="settled",
+        amount=10,
+        reserved=0,
+        snapshot=Snapshot(rate=None, model_name="Demo", catalog_version=1),
+        audit={},
+        usage=None,
+    )
+    assert filters(start, end, q="employee", matching_members=("member",)).matches(entry)
+    assert not filters(start, end, q="employee", matching_members=("other",)).matches(entry)
+    assert filters(start, end, q="ReFerence", matching_members=("other",)).matches(entry)
+    assert not filters(start, end, q="employee", matching_members=("member",), model="other").matches(entry)
+    assert not filters(start, end, q="employee", matching_members=("member",), member_id="other").matches(entry)

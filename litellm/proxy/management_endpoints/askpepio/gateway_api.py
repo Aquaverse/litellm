@@ -414,6 +414,7 @@ class Filters:
     run_id: str | None
     q: str
     status: str | None
+    matching_members: frozenset[str] = frozenset()
 
     def matches(self, r: Entry) -> bool:
         return (
@@ -422,16 +423,20 @@ class Filters:
             and self.model in (None, r.model)
             and self.run_id in (None, r.run_id)
             and self.status in (None, r.status, r.audit.get("outcome"), r.audit.get("scope"), _scope(r))
-            and any(
-                self.q in v.casefold()
-                for v in (
-                    r.request_id,
-                    r.model,
-                    r.snapshot.model_name,
-                    r.member_id,
-                    r.instance_id,
-                    reports.group_key(r, "provider"),
-                    "gateway",
+            and (
+                not self.q
+                or r.member_id in self.matching_members
+                or any(
+                    self.q in v.casefold()
+                    for v in (
+                        r.request_id,
+                        r.model,
+                        r.snapshot.model_name,
+                        r.member_id,
+                        r.instance_id,
+                        reports.group_key(r, "provider"),
+                        "gateway",
+                    )
                 )
             )
         )
@@ -451,10 +456,13 @@ def filters(
     run_id: str | None = None,
     q: str = "",
     status: str | None = None,
+    matching_members: Annotated[tuple[str, ...], Query(max_length=100)] = (),
 ) -> Filters:
     if not start.tzinfo or not end.tzinfo or not timedelta(0) < end - start <= timedelta(days=31):
         raise HTTPException(422, "invalid_window")
-    return Filters(start, end, member_id, instance_id, model, run_id, q.strip().casefold(), status)
+    return Filters(
+        start, end, member_id, instance_id, model, run_id, q.strip().casefold(), status, frozenset(matching_members)
+    )
 
 
 _Filter: TypeAlias = Annotated[Filters, Depends(filters)]
