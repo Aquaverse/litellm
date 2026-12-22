@@ -89,6 +89,17 @@ async def db() -> AsyncGenerator[Prisma, None]:
             await admin.execute_raw(f'DROP SCHEMA "{schema}" CASCADE')
 
 
+async def test_member_email_persists_on_creation_and_backfill_across_organizations(db: Prisma) -> None:
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    email: Final = "member@example.org"
+    first: Final = UserUpsertInput(user_id="first", organization_id="a", user_email=email)
+    second: Final = UserUpsertInput(user_id="second", organization_id="b")
+    assert (await store.upsert_user(first)).user_email == email
+    assert (await store.upsert_user(second)).user_email is None
+    await store.upsert_user(second.model_copy(update={"user_email": email}))
+    assert (await store.upsert_user(second)).user_email == email
+
+
 async def test_concurrent_rotations_without_budget_windows_and_binding_failure(db: Prisma) -> None:
     from prisma.errors import PrismaError
 

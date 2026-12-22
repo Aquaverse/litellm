@@ -1363,7 +1363,7 @@ def _build_user_create_payload(data: UserUpsertInput) -> Mapping[str, object]:
     return {
         "user_id": data.user_id,
         "user_role": data.user_role,
-        "user_email": None,
+        "user_email": data.user_email,
         "models": list(data.models or ()),
         **dict(optional),
     }
@@ -1376,6 +1376,7 @@ def _build_user_update_payload(data: UserUpsertInput) -> Mapping[str, object]:
             ("organization_id", data.organization_id),
             ("team_id", data.team_id),
             ("user_role", data.user_role),
+            ("user_email", data.user_email),
             ("models", None if data.models is None else list(data.models)),
             ("metadata", None if data.metadata is None else _encode_json(data.metadata)),
         )

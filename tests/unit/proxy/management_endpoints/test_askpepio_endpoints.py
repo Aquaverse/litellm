@@ -482,7 +482,7 @@ class FullInMemoryAskPepioStore:
             else (existing.organization_id if existing else None),
             team_id=data.team_id if data.team_id is not None else (existing.team_id if existing else None),
             user_role=data.user_role,
-            user_email=None,
+            user_email=data.user_email or (existing.user_email if existing else None),
             models=data.models if data.models is not None else (existing.models if existing else ()),
             max_budget=existing.max_budget if existing else None,
             tpm_limit=existing.tpm_limit if existing else None,
@@ -1425,19 +1425,20 @@ class TestMemberAndOpenSolProjectionEndpoints:
             resp_a: Final = await client.put(
                 f"/management/v1/askpepio/organizations/{ORG_A}/members/{MEMBER_A}",
                 headers=_headers(tok_a, op_id="op-m-a", req_id="req-m-a"),
-                json={"team_id": TEAM_A, "models": ["gpt-4o"]},
+                json={"team_id": TEAM_A, "models": ["gpt-4o"], "user_email": "member@example.org"},
             )
             assert resp_a.status_code == 200
-            assert h.store.users[MEMBER_A].user_email is None
+            assert h.store.users[MEMBER_A].user_email == "member@example.org"
             assert h.store.users[MEMBER_A].organization_id == ORG_A
 
             resp_b: Final = await client.put(
                 f"/management/v1/askpepio/organizations/{ORG_B}/members/{MEMBER_B}",
                 headers=_headers(tok_b, op_id="op-m-b", req_id="req-m-b"),
-                json={"team_id": TEAM_B},
+                json={"team_id": TEAM_B, "user_email": "member@example.org"},
             )
             assert resp_b.status_code == 200
-            assert h.store.users[MEMBER_B].user_email is None
+            assert h.store.users[MEMBER_B].user_email == "member@example.org"
+            assert h.store.users[MEMBER_B].organization_id == ORG_B
 
             # Cross-org member_id collision -> 409
             tok_cross: Final = await _issue_provision_token(
@@ -1457,6 +1458,46 @@ class TestMemberAndOpenSolProjectionEndpoints:
                 json={"team_id": TEAM_B},
             )
             assert resp_bad_team.status_code == 409
+
+    async def test_member_email_backfill_preserves_identity_and_checks_replays(
+        self, endpoint_harness: EndpointHarness
+    ) -> None:
+        h: Final = endpoint_harness
+        await self._setup_orgs_and_team(h)
+        async with _client(h.app) as client:
+            token: Final = await _issue_provision_token(
+                client, h, org_id=ORG_A, member_id=MEMBER_A, instance_id=None, scope="member.provision"
+            )
+            path: Final = f"/management/v1/askpepio/organizations/{ORG_A}/members/{MEMBER_A}"
+            email: Final = "member@example.org"
+            body: Final = {"user_email": email, "email_only": True}
+            missing: Final = await client.put(path, headers=_headers(token, op_id="absent", req_id="r0"), json=body)
+            assert missing.status_code == 409
+            assert MEMBER_A not in h.store.users
+            legacy: Final = await client.put(path, headers=_headers(token, op_id="old", req_id="r1"), json={})
+            assert legacy.status_code == 200
+            assert h.store.users[MEMBER_A].user_email is None
+            invalid: Final = await client.put(
+                path, headers=_headers(token, op_id="mixed", req_id="rx"), json={**body, "models": []}
+            )
+            assert invalid.status_code == 400
+            await h.store.upsert_organization_membership(user_id=MEMBER_A, organization_id=ORG_A, user_role="org_admin")
+            headers: Final = _headers(token, op_id="sync", req_id="r2")
+            synced: Final = await client.put(path, headers=headers, json=body)
+            assert synced.status_code == 200
+            assert email not in synced.text
+            assert h.store.users[MEMBER_A].user_email == email
+            assert h.store.org_memberships[(MEMBER_A, ORG_A)].user_role == "org_admin"
+            other: Final = {"email_only": True, "user_email": "other@example.org"}
+            conflict: Final = await client.put(path, headers=headers, json=other)
+            assert conflict.status_code == 409
+            again: Final = await client.put(path, headers=_headers(token, op_id="again", req_id="r3"), json=other)
+            assert again.status_code == 200
+            device: Final = await client.put(
+                path, headers=_headers(token, op_id="device", req_id="r4"), json={"user_email": "other@example.org"}
+            )
+            assert device.status_code == 200
+            assert h.store.users[MEMBER_A].user_email == email
 
     async def test_open_sol_key_projection_strips_sensitive_fields_intersects_limits_and_rotates(
         self, endpoint_harness: EndpointHarness
@@ -1550,6 +1591,7 @@ class TestMemberAndOpenSolProjectionEndpoints:
             assert inspect_resp.json()["key_id"] == key_id_1
             assert inspect_resp.json()["binding_version"] == 1
             assert inspect_resp.json()["status"] == "active"
+            assert inspect_resp.json()["member_email_missing"] is True
 
             # Rotating to key_id_2 increments binding_version to v2, retires v1 binding, and evicts cache
             prov_2: Final = await client.put(
