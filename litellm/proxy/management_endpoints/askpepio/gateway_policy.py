@@ -14,11 +14,14 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import litellm
+from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
     DetectorExecutionError,
     LocalPresidioConfig,
     LocalPresidioGuardrail,
 )
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache, OnnxAnalysis
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import enforce_local_only_boundaries
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import ReplacementEdit
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
@@ -30,6 +33,8 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import ConversationAnonymizer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
 from litellm.proxy.guardrails.keyword_match import SearchText
+
+from .gateway_analysis import ManagedSession, ScanContext, tool_analyses
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
@@ -298,17 +303,17 @@ def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
     return tuple(result)
 
 
-def _detected(text: str, detector: PiiDetector) -> tuple[Match, ...]:
+def _sample(text: str) -> str:
     # Keep offsets stable without disclosing execution secrets to a configured analyzer.
     credentials: Final = find_execution_secrets(text)
     protected: Final = list(text) if credentials else []
     for item in credentials:
         protected[item.start : item.end] = " " * (item.end - item.start)
-    sample: Final = _PATTERNS["SECRET"].sub(lambda m: " " * len(m[0]), "".join(protected) if credentials else text)
-    try:
-        spans: Final = detector.detect_managed_spans(sample)
-    except DetectorExecutionError:
-        raise HTTPException(503, "privacy_detector_unavailable") from None
+    return _PATTERNS["SECRET"].sub(lambda m: " " * len(m[0]), "".join(protected) if credentials else text)
+
+
+def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnalysis) -> tuple[Match, ...]:
+    spans: Final = detector.detect_managed_spans(sample, analysis)
 
     def mapped() -> Iterator[Match]:
         for start, end, kind, _ in spans:
@@ -326,8 +331,32 @@ def _detected(text: str, detector: PiiDetector) -> tuple[Match, ...]:
     return tuple(mapped())
 
 
+@lru_cache(maxsize=4)
+def _local_history(size: int) -> DualCache:
+    return DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=size))
+
+
+def _remote_history(detector: PiiDetector, session: ManagedSession | None) -> AnalysisCache | None:
+    config: Final = detector.config
+    if not config.remote_analyzer_url:
+        return None
+    tier: Final = evaluate_policy_intersection({}, config)
+    enforce_local_only_boundaries(
+        {}, config, local_only=config.local_only or tier.local_only, has_external_model_provider=False
+    )
+    if not session or tier.no_retention or config.session_map_ttl_seconds <= 0:
+        return None
+    shared: Final = None if config.local_only or tier.local_only else session.cache
+    cache: Final = shared or _local_history(config.analysis_cache_size)
+    return AnalysisCache(cache, config, f"managed-chunks:v1:{session.digest}:{tier.policy_version}")
+
+
 def _scan(
-    parts: tuple[tuple[Source, str], ...], policy: Privacy, prefs: Preferences, detector: PiiDetector
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    detector: PiiDetector,
+    context: ScanContext,
 ) -> tuple[tuple[Match, ...], ...]:
     local: Final = tuple(_matches(text, policy, policy.enabled(src, prefs)) for src, text in parts)
     if any(any(m.action == "block" for m in matches) for matches in local):
@@ -336,20 +365,31 @@ def _scan(
     blocking: Final = any(policy.mode(c) == "block" for c in active)
     if not active or not (blocking or any(policy.enabled(src, prefs) for src, _ in parts)):
         return local
-    config: Final = detector.config
-    if config.remote_analyzer_url:
-        tier: Final = evaluate_policy_intersection({}, config)
-        enforce_local_only_boundaries(
-            {}, config, local_only=config.local_only or tier.local_only, has_external_model_provider=False
+    history: Final = _remote_history(detector, context.session)
+    needed: Final = {
+        text: _sample(text)
+        for text in dict.fromkeys(
+            text for src, text in parts if text.strip() and (blocking or policy.enabled(src, prefs))
         )
-    cache: Final[dict[str, tuple[Match, ...]]] = {}  # mutable-ok: deduplicate repeated fields only within this request
+    }
+    pack: Final = detector.config.remote_analyzer_url and not blocking and policy.scope != "all"
+    standalone: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.definitions)
+    definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
+    try:
+        prepared: Final[Mapping[str, OnnxAnalysis]] = (
+            tool_analyses(definitions, detector, history) if definitions else {}
+        )
+        cache: Final = {
+            text: _detected(text, sample, detector, prepared.get(text) or OnnxAnalysis(chunks=history))
+            for text, sample in needed.items()
+        }
+    except DetectorExecutionError:
+        raise HTTPException(503, "privacy_detector_unavailable") from None
 
     def scan(src: Source, text: str, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
         enabled: Final = policy.enabled(src, prefs)
         if not text.strip() or not (enabled or blocking):
             return baseline
-        if text not in cache:
-            cache[text] = _detected(text, detector)
         extra: Final = (
             Match(m.start, m.end, m.category, m.rule, policy.mode(m.category))
             for m in cache[text]
@@ -361,10 +401,15 @@ def _scan(
 
 
 def protect(
-    parts: tuple[tuple[Source, str], ...], policy: Privacy, prefs: Preferences, *, detector: PiiDetector | None = None
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    *,
+    detector: PiiDetector | None = None,
+    context: ScanContext | None = None,
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
-    spans: Final = _scan(parts, policy, prefs, analyzer)
+    spans: Final = _scan(parts, policy, prefs, analyzer, context or ScanContext())
 
     def blocks() -> Iterator[Hit]:
         for (src, _), matches in zip(parts, spans, strict=True):

@@ -26,7 +26,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from .address_rules import find_addresses, trim_address_span
-from .analysis_cache import OnnxAnalysis
+from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .config import DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS, LocalPresidioConfig
 from .errors import DetectorExecutionError
 from .lexicons import (
@@ -1085,7 +1085,7 @@ def _build_remote_chunks(text: str, max_chars: int, *, skip_metadata: bool) -> t
 
 def _map_chunk_rows(
     chunk: _PackedChunk,
-    rows: Sequence[_RemoteAnalyzeRow],
+    rows: Sequence[_RemoteAnalyzeRow | DetectedEntity],
 ) -> Iterator[tuple[DetectedEntity, bool]]:
     chunk_len: Final = len(chunk.text)
     for row in rows:
@@ -1276,6 +1276,7 @@ class RemotePresidioOnnxAnalyzer:
         self,
         *,
         text: str,
+        history: AnalysisCache | None,
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
@@ -1284,29 +1285,30 @@ class RemotePresidioOnnxAnalyzer:
         chunks: Final = _build_remote_chunks(text, self._max_chunk_chars, skip_metadata=skip_metadata)
         if not chunks:
             return ()
-        if len(chunks) == 1:
+
+        def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
+            key: Final = history.cache_key(chunk.text) if history else ""
+            cached: Final = history.load_chunk(key) if history else None
+            if cached is not None:
+                return cached
             rows: Final = self._post_chunk(
-                chunk_text=chunks[0].text,
-                language=language,
-                score_threshold=score_threshold,
-                entities=entities,
+                chunk_text=chunk.text, language=language, score_threshold=score_threshold, entities=entities
             )
-            return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], rows)))
+            if (
+                history
+                and len(rows) <= 128
+                and all(0 <= r.start < r.end <= len(chunk.text) and r.entity_type in entities for r in rows)
+            ):
+                history.save_chunk(key, tuple(DetectedEntity(r.start, r.end, r.entity_type, r.score) for r in rows))
+            return rows
+
+        if len(chunks) == 1:
+            return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], fetch(chunks[0]))))
 
         tagged: Final[list[tuple[DetectedEntity, bool]]] = []  # mutable-ok: collects mapped spans across chunks
         with ThreadPoolExecutor(max_workers=min(_REMOTE_CHUNK_CONCURRENCY, len(chunks))) as pool:
-            futures: Final = tuple(
-                pool.submit(
-                    self._post_chunk,
-                    chunk_text=chunk.text,
-                    language=language,
-                    score_threshold=score_threshold,
-                    entities=entities,
-                )
-                for chunk in chunks
-            )
-            for chunk, fut in zip(chunks, futures, strict=True):
-                tagged.extend(_map_chunk_rows(chunk, fut.result()))
+            for chunk, rows in zip(chunks, pool.map(fetch, chunks), strict=True):
+                tagged.extend(_map_chunk_rows(chunk, rows))
         return _merge_chunk_entities(tagged)
 
     def _analyze_with_fallback(
@@ -1364,6 +1366,7 @@ class RemotePresidioOnnxAnalyzer:
             )
         try:
             remote: Final = self._analyze_remote(
+                history=analysis.chunks if analysis else None,
                 text=text,
                 language=language,
                 score_threshold=score_threshold,
@@ -1703,9 +1706,22 @@ class PiiDetector:
                 self._cache.popitem(last=False)
         return lang, spans, False
 
-    def detect_managed_spans(self, text: str) -> tuple[SpanTuple, ...]:
-        # Managed chat includes extracted document rows, with no process-wide text cache across organizations.
-        _, spans = self._detect(text, None, name_lines=True)
+    def analyze_tool_fields(self, text: str, history: AnalysisCache | None) -> tuple[DetectedEntity, ...] | None:
+        engine: Final = self._get_analyzer()
+        if not isinstance(engine, RemotePresidioOnnxAnalyzer):
+            return None
+        analysis: Final = OnnxAnalysis(chunks=history)
+        engine.analyze(
+            text=text,
+            language="auto",
+            score_threshold=0.35,
+            entities=_analyzer_entities(self._config, is_remote=True),
+            analysis=analysis,
+        )
+        return analysis.completed
+
+    def detect_managed_spans(self, text: str, analysis: OnnxAnalysis | None = None) -> tuple[SpanTuple, ...]:
+        _, spans = self._detect(text, analysis, name_lines=True)
         return spans
 
     def _detect(

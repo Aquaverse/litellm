@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
+from .gateway_analysis import ManagedSession, ScanContext
 from .gateway_policy import Contract, Preferences, Privacy, Protection, Source, protect
 
 # Bound the text scanned for privacy independently of model and billing limits.
@@ -147,6 +148,8 @@ def protect_chat(
     privacy: Privacy,
     prefs: Preferences,
     image_texts: tuple[str, ...] = (),
+    *,
+    session: ManagedSession | None = None,
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
@@ -160,10 +163,12 @@ def protect_chat(
     try:
         for msg, src in zip(messages, sources, strict=True):
             _message(msg, msg.content, partial(collect, src))
+        first: Final = len(messages) + len(parts)
         for tool in tools or ():
             _tool(tool, partial(collect, "body"))
     except ValueError as exc:
         raise HTTPException(422, "invalid_tool_arguments") from exc
+    definitions: Final = range(first, len(messages) + len(parts))
     for text in image_texts:
         collect("attachment", text)
     if sum(len(text) for _, text in parts) + sum(len(m.content) for m in messages) > MAX_CHAT_CHARS:
@@ -171,7 +176,7 @@ def protect_chat(
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg.content) for source, msg in zip(sources, messages, strict=True)
     )
-    protected: Final = protect(bodies + tuple(parts), privacy, prefs)
+    protected: Final = protect(bodies + tuple(parts), privacy, prefs, context=ScanContext(session, definitions))
     if protected.blocked:
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])

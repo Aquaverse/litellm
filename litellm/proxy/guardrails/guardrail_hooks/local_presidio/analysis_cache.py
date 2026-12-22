@@ -11,12 +11,19 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .config import LocalPresidioConfig
 from .models import DetectedEntity
 
 _RESULT: Final = TypeAdapter(tuple[float, tuple[DetectedEntity, ...]])
+
+
+class _SyncCache(Protocol):
+    def get_cache(self, *, key: str) -> object: ...
+
+    def set_cache(self, *, key: str, value: Mapping[str, str], ttl: int) -> None: ...
 
 
 class _BatchCache(Protocol):
@@ -29,6 +36,7 @@ class _BatchCache(Protocol):
 class OnnxAnalysis:
     cached: tuple[DetectedEntity, ...] | None = None
     completed: tuple[DetectedEntity, ...] | None = None
+    chunks: AnalysisCache | None = None
 
     def record(self, entities: tuple[DetectedEntity, ...]) -> None:
         self.completed = entities
@@ -36,6 +44,7 @@ class OnnxAnalysis:
 
 class AnalysisCache:
     def __init__(self, cache: DualCache, config: LocalPresidioConfig, scope: str) -> None:
+        self._backend: Final = cache
         self._cache: Final = require_attributes(cache, _BatchCache, "async_batch_get_cache", "async_set_cache")
         self._ttl: Final = config.session_map_ttl_seconds
         context: Final = json.dumps(
@@ -79,7 +88,19 @@ class AnalysisCache:
             return {text: OnnxAnalysis() for text in texts}
         return {text: self._read(key, value) for text, key, value in zip(texts, keys, values, strict=True)}
 
+    def _encode(self, key: str, entities: tuple[DetectedEntity, ...]) -> str:
+        payload: Final = _RESULT.dump_json((time.time() + self._ttl, entities)).decode()
+        return self._signature(key, payload) + ":" + payload
+
+    def load_chunk(self, key: str) -> tuple[DetectedEntity, ...] | None:
+        cache: Final = require_attributes(self._backend, _SyncCache, "get_cache", "set_cache")
+        stored: Final = as_str_mapping(cache.get_cache(key=key))
+        return self._read(key, stored.get("signed")).cached if stored else None
+
+    def save_chunk(self, key: str, entities: tuple[DetectedEntity, ...]) -> None:
+        cache: Final = require_attributes(self._backend, _SyncCache, "get_cache", "set_cache")
+        cache.set_cache(key=key, value={"signed": self._encode(key, entities)}, ttl=self._ttl)
+
     async def save(self, text: str, entities: tuple[DetectedEntity, ...]) -> None:
         key: Final = self.cache_key(text)
-        payload: Final = _RESULT.dump_json((time.time() + self._ttl, entities)).decode()
-        await self._cache.async_set_cache(key=key, value=self._signature(key, payload) + ":" + payload, ttl=self._ttl)
+        await self._cache.async_set_cache(key=key, value=self._encode(key, entities), ttl=self._ttl)
