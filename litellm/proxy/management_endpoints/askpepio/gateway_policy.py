@@ -55,9 +55,13 @@ class Preferences(Contract):
     attachment_opt_in: bool = False
 
 
-class Privacy(Contract):
+class PrivacyRules(Contract):
     scope: Literal["user", "attachments", "all"] = "user"
     rules: Mapping[Category, Action] = Field(default_factory=dict[Category, Action])
+
+
+class Privacy(PrivacyRules):
+    members: Mapping[Identifier, PrivacyRules] = Field(default_factory=dict[Identifier, PrivacyRules], max_length=5000)
     keywords: tuple[Keyword, ...] = Field(default=(), max_length=200)
 
     @model_validator(mode="after")
@@ -66,6 +70,13 @@ class Privacy(Contract):
         if "" in terms or len(terms) != len(self.keywords) or len({k.rule_id for k in self.keywords}) != len(terms):
             raise ValueError("Empty or conflicting keyword")
         return self
+
+    def for_member(self, member: str | None) -> Self:
+        override: Final = self.members.get(member) if member else None
+        if not override:
+            return self
+        rules: Final = {**self.rules, **override.rules, "TERM": self.mode("TERM")}
+        return self.model_copy(update={"scope": override.scope, "rules": rules})
 
     def enabled(self, source: Source, prefs: Preferences) -> bool:
         return self.scope == "all" or (
@@ -92,6 +103,13 @@ class ModelRule(Contract):
 class Catalog(Contract):
     default: str
     models: tuple[ModelRule, ...] = Field(min_length=1, max_length=500)
+    member_providers: Mapping[Identifier, tuple[Identifier, ...]] = Field(
+        default_factory=dict[Identifier, tuple[Identifier, ...]], max_length=5000
+    )
+
+    def permits_providers(self, member: str, providers: tuple[str, ...]) -> bool:
+        allowed: Final = self.member_providers.get(member)
+        return allowed is None or (bool(providers) and set(allowed).issuperset(providers))
 
     @model_validator(mode="after")
     def valid(self) -> Self:

@@ -65,7 +65,12 @@ async def allowed_models(auth: UserAPIKeyAuth) -> Mapping[str, int] | None:
     return {
         m.model: 0 if m.model == catalog.default else 1
         for m in catalog.models
-        if m.allows(identity.member_id) and providers.available(m)
+        if m.allows(identity.member_id)
+        and providers.available(m)
+        and (
+            identity.member_id not in catalog.member_providers
+            or catalog.permits_providers(identity.member_id, router_model(m.model, usd_cny_rate()).providers)
+        )
     }
 
 
@@ -298,7 +303,7 @@ async def admit(
         directory: Final = await revision(db, org, "providers") if model and model.provider_id else Settings()
         if model and model.allows(owner.member_id) and not Providers.model_validate(directory.payload).available(model):
             raise HTTPException(403, "legacy_provider_mismatch")
-        privacy: Final = Privacy.model_validate(policy.payload)
+        privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
         pref_key: Final = context.preference_key() if context else None
         saved: Final = await revision(db, org, pref_key) if pref_key else Settings()
         prefs: Final = Preferences.model_validate(saved.payload)
@@ -358,6 +363,8 @@ async def admit(
             if not model or not model.enabled
             else "outside_model_scope"
             if not model.allows(owner.member_id)
+            else "outside_provider_scope"
+            if not details or not catalog.permits_providers(owner.member_id, details.providers)
             else "privacy_blocked"
             if protected.blocked
             else "input_limit"
@@ -425,5 +432,5 @@ async def admit(
         key,
         pref_key,
         tools,
-        legacy_binding=entry.snapshot.provider_id is not None,
+        legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
     )

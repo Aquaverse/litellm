@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import Field
 
-from .gateway_policy import Budget, Budgets, Catalog, Contract, Identifier, Rate, Revision
+from .gateway_policy import Budget, Budgets, Catalog, Contract, Identifier, Privacy, Rate, Revision
 from .store import GatewayDB
 
 
@@ -117,11 +117,19 @@ async def publish(db: GatewayDB, org: str, key: str, actor: str, op: Revision, b
         if prior[0] != {"resource": key, "actor": actor, **result.model_dump()}:
             raise HTTPException(409, "operation_conflict")
         return result
-    if (await revision(db, org, key)).version != op.expected_version:
+    existing: Final = await revision(db, org, key)
+    if existing.version != op.expected_version:
         raise HTTPException(409, "revision_conflict")
+    member_field: Final = (
+        "member_providers" if isinstance(body, Catalog) else "members" if isinstance(body, Privacy) else None
+    )
+    if member_field and member_field not in body.model_fields_set and existing.payload.get(member_field):
+        raise HTTPException(409, "missing_member_settings")
     members: Final[frozenset[str | None]] = (
-        frozenset(chain.from_iterable(model.members or () for model in body.models))
+        frozenset(chain(body.member_providers, chain.from_iterable(model.members or () for model in body.models)))
         if isinstance(body, Catalog)
+        else frozenset(body.members)
+        if isinstance(body, Privacy)
         else frozenset(b.target for b in body.rules if b.scope == "member")
         if isinstance(body, Budgets)
         else frozenset()
@@ -136,8 +144,7 @@ async def publish(db: GatewayDB, org: str, key: str, actor: str, op: Revision, b
         if len(valid) != len(members):
             raise HTTPException(422, "invalid_member")
     if isinstance(body, Catalog):
-        catalog: Final = await revision(db, org, "models")
-        previous: Final = Catalog.model_validate(catalog.payload).models if catalog.version else ()
+        previous: Final = Catalog.model_validate(existing.payload).models if existing.version else ()
         bindings: Final = {m.model: (m.provider_id, m.code) for m in previous}
         if any(bindings.get(m.model, (None, None)) != (m.provider_id, m.code) for m in body.models):
             raise HTTPException(409, "immutable_provider_binding")

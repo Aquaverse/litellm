@@ -1286,6 +1286,7 @@ async def test_setup_readiness_checks_template_router_catalog_and_privacy(
         available: Final = await http.get(root + "/models")
         assert available.status_code == 200, available.text
         assert [row["model"] for row in available.json()["candidates"]] == ["demo"]
+        assert available.json()["restricted"] == ["other"]
         for name, expected in (("other", 422), ("demo", 200)):
             body = {
                 "operation_id": name,
@@ -1346,6 +1347,17 @@ async def test_device_catalog_prioritizes_visible_default(db: Prisma, monkeypatc
     )
     result: Final = await proxy_server._key_model_listing(auth, proxy_server.GLOBAL_ALIASES_ONLY, frozenset())
     assert [row["id"] for row in result.rows] == ["zulu", "alpha"]
+    await store.upsert_organization_membership(user_id="alice", organization_id="org", user_role="internal_user")
+    await publish(
+        store.gateway_reader(),
+        "org",
+        "models",
+        "operator",
+        Revision(expected_version=1, operation_id="restrict-providers"),
+        Catalog(default="zulu", models=catalog.models, member_providers={"alice": ("other",)}),
+    )
+    restricted: Final = await proxy_server._key_model_listing(auth, proxy_server.GLOBAL_ALIASES_ONLY, frozenset())
+    assert not restricted.rows
 
 
 async def test_provider_mappings_and_revision_diagnostics_are_scoped(
@@ -1502,3 +1514,78 @@ async def test_setup_failures_are_traceable_without_storing_request_content(
         rows: Final = await db.query_raw('SELECT * FROM "AskPepio_GatewayCall"')
         assert len(rows) == 2 and private not in str(rows)
         assert all(r["reserved"] == 0 and r["status"] == "denied" for r in rows)
+
+
+async def test_member_privacy_and_provider_limits_follow_bound_identity(db: Prisma) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
+        Catalog,
+        ModelRule,
+        Privacy,
+        PrivacyRules,
+        Revision,
+    )
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    await store.create_organization_with_budget(
+        OrganizationCreateInput(organization_id="org", organization_alias="org", actor="setup")
+    )
+    for member in ("alice", "bob"):
+        await store.upsert_organization_membership(user_id=member, organization_id="org", user_role="internal_user")
+        await db.litellm_verificationtoken.create(
+            data={"token": member, "user_id": member, "organization_id": "org", "models": ["demo"]}
+        )
+        await db.askpepio_instancekeybinding.create(
+            data={"org_id": "org", "member_id": member, "instance_id": member, "key_id": member, "binding_version": 1}
+        )
+    default: Final = Catalog(default="demo", models=(ModelRule(model="demo", name="Demo"),))
+    policy: Final = Privacy(members={"alice": PrivacyRules(scope="all", rules={"EMAIL": "block"})})
+    for resource, config in (("privacy", policy), ("models", default)):
+        await publish(
+            store.gateway_reader(),
+            "org",
+            resource,
+            "operator",
+            Revision(expected_version=0, operation_id=resource),
+            config,
+        )
+    chat: Final = Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": "a@example.org"}]})
+    with pytest.raises(HTTPException, match="privacy_blocked"):
+        await admit(store, "org", "alice", chat, None)
+    assert (await admit(store, "org", "bob", chat, None)).messages[0].content == "a@example.org"
+    for key, invalid in (
+        ("privacy", Privacy(members={"foreign": PrivacyRules()})),
+        ("models", Catalog(default="demo", models=default.models, member_providers={"foreign": ()})),
+    ):
+        with pytest.raises(HTTPException, match="invalid_member"):
+            await publish(
+                store.gateway_reader(),
+                "org",
+                key,
+                "operator",
+                Revision(expected_version=1, operation_id="foreign-" + key),
+                invalid,
+            )
+    await publish(
+        store.gateway_reader(),
+        "org",
+        "models",
+        "operator",
+        Revision(expected_version=1, operation_id="restrict"),
+        Catalog(default="demo", models=default.models, member_providers={"bob": ()}),
+    )
+    with pytest.raises(HTTPException, match="outside_provider_scope"):
+        await admit(store, "org", "bob", chat, None)
+    for resource, legacy, version in (("privacy", Privacy(), 1), ("models", default, 2)):
+        with pytest.raises(HTTPException, match="missing_member_settings"):
+            await publish(
+                store.gateway_reader(),
+                "org",
+                resource,
+                "operator",
+                Revision(expected_version=version, operation_id="old-" + resource),
+                legacy,
+            )
