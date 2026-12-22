@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from typing import Final
 
@@ -38,12 +39,17 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         calls.append(text)
         if text == "fail once" and calls.count(text) == 1:
             return httpx.Response(503)
-        if "crossing\n\nquery" in text:
+        if "bad offsets" in text and calls.count(text) == 1:
+            return httpx.Response(200, json=[dict(start=1, end=len(text) + 1, entity_type="PERSON", score=1.0)])
+        if "crossing" in text and "query" in text and _INSTRUCTION not in text:
             pos: Final = text.index("crossing")
-            return httpx.Response(200, json=[dict(start=pos, end=pos + 15, entity_type="PERSON", score=1.0)])
-        start: Final = text.find(_LABEL)
-        hit: Final = dict(start=start, end=start + len(_LABEL), entity_type="PERSON", score=1.0)
-        return httpx.Response(200, json=[hit] if start >= 0 else [])
+            return httpx.Response(
+                200, json=[dict(start=pos, end=text.index("query", pos) + 5, entity_type="PERSON", score=1.0)]
+            )
+        hits: Final = [
+            dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0) for m in re.finditer(_LABEL, text)
+        ]
+        return httpx.Response(200, json=hits)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         remote: Final = RemotePresidioOnnxAnalyzer(
@@ -299,6 +305,83 @@ def test_injected_memory_keeps_original_offsets_around_static_lines(sent: list[s
     assert result.messages[0].content == f"{_INSTRUCTION}\nContact {alias}\n{_INSTRUCTION}"
 
 
+_LOCATION: Final = (
+    "    <location>~/.askpepio/runtime/2026.11.5-abcdef012345-2026-12-22T03-06-34.000Z/"
+    "lib/node_modules/openclaw/skills/apple-notes/SKILL.md</location>"
+)
+
+
+def test_short_desktop_dialogue_batches_once_then_only_sends_changes(sent: list[str]) -> None:
+    system: Final = f"记忆 📌 {_LABEL}\n{_LOCATION}\n{_INSTRUCTION}\nContact {_LABEL}"
+    question: Final = f"Please find {_LABEL}"
+    first: Final = _run(question, system=system)
+    assert len(sent) == 1 and sent[0].count(_LABEL) == 3
+    assert _LOCATION not in sent[0] and _INSTRUCTION not in sent[0]
+    sent.clear()
+    second: Final = _run(question, system=system)
+    assert not sent
+    for result in (first, second):
+        alias = next(key for key, value in result.protected.restore.items() if value == _LABEL)
+        assert result.messages[0].content == system.replace(_LABEL, alias)
+        assert result.messages[1].content == question.replace(_LABEL, alias)
+    _run("next question", system=system)
+    assert sent == ["next question"]
+    sent.clear()
+    changed: Final = _run("next question", system=f"{_INSTRUCTION}\nNew memory for {_LABEL}")
+    assert len(sent) == 1 and sent[0].strip() == f"New memory for {_LABEL}"
+    assert _LABEL not in changed.messages[0].content
+
+
+def test_dialogue_never_trusts_paths_with_custom_content_or_other_roles(sent: list[str]) -> None:
+    custom: Final = _LOCATION.replace("apple-notes", "custom")
+    injected: Final = _LOCATION.replace("abcdef012345", "Alice Woods")
+    _run(_LOCATION, system=f"{_INSTRUCTION}\n{custom}\n{injected}")
+    assert all(any(value in text for text in sent) for value in (custom, injected, _LOCATION))
+    sent.clear()
+    _run("check", system=f"{_INSTRUCTION}\n{_LOCATION}")
+    assert sent == ["check"]
+    sent.clear()
+    _run(f"{_INSTRUCTION}\n{_LOCATION}", system=_INSTRUCTION)
+    assert any(_LOCATION in text for text in sent)
+
+
+def test_packed_dialogue_does_not_reuse_other_sessions_or_no_retention(sent: list[str]) -> None:
+    system: Final = f"{_INSTRUCTION}\nMemory for {_LABEL}"
+    for session, private in (("one", False), ("two", False), ("one", True), ("one", True)):
+        sent.clear()
+        result = _run("hello", system=system, session=session, no_retention=private)
+        assert len(sent) == 1 and "hello" in sent[0] and _LABEL in sent[0]
+        assert _LABEL not in result.messages[0].content
+
+
+def test_packed_dialogue_crossing_a_separator_rechecks_individual_fields(sent: list[str]) -> None:
+    _run("query", system=f"{_INSTRUCTION}\ncrossing")
+    assert [text.strip() for text in sent] == ["crossing\n\nquery", f"{_INSTRUCTION}\ncrossing", "query"]
+
+
+def test_crossing_memory_boundaries_rechecks_the_original_message(sent: list[str]) -> None:
+    system: Final = f"crossing\n{_INSTRUCTION}\nquery for {_LABEL}"
+    checked: Final = _run("hello", system=system)
+    assert system in sent and _LABEL not in checked.messages[0].content
+
+
+def test_invalid_packed_results_do_not_cache_a_miss(sent: list[str]) -> None:
+    system: Final = f"{_INSTRUCTION}\nContact {_LABEL}"
+    with pytest.raises(HTTPException, match="privacy_detector_unavailable"):
+        _run("bad offsets", system=system)
+    checked: Final = _run("bad offsets", system=system)
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert _LABEL not in checked.messages[0].content
+
+
+def test_oversize_dialogue_keeps_the_last_memory_and_question(sent: list[str]) -> None:
+    system: Final = f"{_INSTRUCTION}\n{'note ' * 80}Contact {_LABEL}"
+    checked: Final = _run("ordinary question", system=system)
+    assert len(sent) > 1 and all(len(text) <= 256 for text in sent)
+    assert "ordinary question" in sent and any(_LABEL in text for text in sent)
+    assert _LABEL not in checked.messages[0].content
+
+
 def test_custom_tool_and_schema_are_not_trusted_by_name(sent: list[str]) -> None:
     custom: Final = _desktop(description=_WRITE + " " + _LABEL)
     assert custom.tools and _LABEL not in str(custom.tools[0].function.description)
@@ -386,7 +469,7 @@ def _plugin_chat(
 def test_desktop_skips_only_static_plugin_text_and_reuses_the_session(sent: list[str]) -> None:
     first: Final = _plugin_chat()
     assert sorted(s.strip() for s in sent) == sorted(
-        [f"Pending for {_LABEL}", f"Read the note\n{_PROMPT}", "No notes", "lookup", "search"]
+        [f"Pending for {_LABEL}\n\nRead the note\n{_PROMPT}", "No notes", "lookup", "search"]
     )
     assert first.messages[0].content.startswith(_PROTOCOL) and _LABEL not in first.messages[0].content
     assert first.tools and first.tools[0].function.description == _NOTE

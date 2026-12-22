@@ -184,7 +184,12 @@ def protect_chat(
     instructions: Final = frozenset(
         i for i, message in enumerate(messages) if message.role in ("system", "developer") and sources[i] == "body"
     )
-    context: Final = ScanContext(session, definitions, frozenset(trusted), instructions)
+    dialogue: Final = frozenset(
+        i
+        for i, msg in enumerate(messages)
+        if msg.role in ("system", "developer", "user", "assistant") and sources[i] == "body"
+    )
+    context: Final = ScanContext(session, definitions, frozenset(trusted), instructions, dialogue)
     protected: Final = protect(bodies + tuple(parts), privacy, prefs, context=context)
     if protected.blocked:
         return protected, (), None

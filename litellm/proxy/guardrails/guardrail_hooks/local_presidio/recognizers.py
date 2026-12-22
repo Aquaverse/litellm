@@ -958,7 +958,7 @@ class _PackedChunk:
     slices: tuple[_ChunkSlice, ...]
 
 
-def _iter_non_metadata_intervals(text: str, raw_meta: Sequence[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+def iter_non_metadata_intervals(text: str, raw_meta: Sequence[tuple[int, int]]) -> Iterator[tuple[int, int]]:
     text_len: Final = len(text)
     ordered: Final = sorted(raw_meta)
     cursor = 0  # rebind-ok: advances past merged metadata ranges
@@ -982,7 +982,7 @@ def _active_text_intervals(
     raw_meta: Final = excluded + catalog_metadata_ranges(text) if skip_metadata else excluded
     if not raw_meta:
         return ((0, len(text)),)
-    return tuple(_iter_non_metadata_intervals(text, raw_meta))
+    return tuple(iter_non_metadata_intervals(text, raw_meta))
 
 
 def _find_chunk_break(text: str, floor: int, window_end: int) -> tuple[int, bool]:
@@ -1305,6 +1305,7 @@ class RemotePresidioOnnxAnalyzer:
         text: str,
         history: AnalysisCache | None,
         excluded: tuple[tuple[int, int], ...],
+        packed: bool,
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
@@ -1316,6 +1317,9 @@ class RemotePresidioOnnxAnalyzer:
         if not chunks:
             return ()
 
+        def valid(chunk: _PackedChunk, rows: _ChunkRows) -> bool:
+            return all(0 <= r.start < r.end <= len(chunk.text) and r.entity_type in entities for r in rows)
+
         def load(chunk: _PackedChunk, key: str) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
             cached: Final = history.load_chunk(key) if history else None
             if cached is not None:
@@ -1323,19 +1327,19 @@ class RemotePresidioOnnxAnalyzer:
             rows: Final = self._post_chunk(
                 chunk_text=chunk.text, language=language, score_threshold=score_threshold, entities=entities
             )
-            if (
-                history
-                and len(rows) <= 128
-                and all(0 <= r.start < r.end <= len(chunk.text) and r.entity_type in entities for r in rows)
-            ):
+            if history and len(rows) <= 128 and valid(chunk, rows):
                 history.save_chunk(key, tuple(DetectedEntity(r.start, r.end, r.entity_type, r.score) for r in rows))
             return rows
 
         def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
-            if not history:
-                return load(chunk, "")
-            key: Final = history.cache_key(chunk.text)
-            return self._shared_chunk(key, lambda: load(chunk, key))
+            key: Final = history.cache_key(chunk.text) if history else ""
+            rows: Final = self._shared_chunk(key, lambda: load(chunk, key)) if history else load(chunk, key)
+            # Check before mapping: dropped rows would become signed negative results for individual fields.
+            if packed and not valid(chunk, rows):
+                raise DetectorExecutionError(
+                    "Invalid packed analyzer result", code="detector_unavailable", detector="remote_presidio_onnx"
+                )
+            return rows
 
         if len(chunks) == 1:
             return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], fetch(chunks[0]))))
@@ -1389,6 +1393,7 @@ class RemotePresidioOnnxAnalyzer:
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
         analysis: OnnxAnalysis | None = None,
+        packed: bool = False,
     ) -> Sequence[RecognizerResultProtocol]:
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
@@ -1402,6 +1407,7 @@ class RemotePresidioOnnxAnalyzer:
         try:
             remote: Final = self._analyze_remote(
                 history=analysis.chunks if analysis else None,
+                packed=packed,
                 excluded=analysis.excluded if analysis else (),
                 text=text,
                 language=language,
@@ -1742,7 +1748,7 @@ class PiiDetector:
                 self._cache.popitem(last=False)
         return lang, spans, False
 
-    def analyze_tool_fields(self, text: str, history: AnalysisCache | None) -> tuple[DetectedEntity, ...] | None:
+    def analyze_packed_fields(self, text: str, history: AnalysisCache | None) -> tuple[DetectedEntity, ...] | None:
         engine: Final = self._get_analyzer()
         if not isinstance(engine, RemotePresidioOnnxAnalyzer):
             return None
@@ -1753,6 +1759,7 @@ class PiiDetector:
             score_threshold=0.35,
             entities=_analyzer_entities(self._config, is_remote=True),
             analysis=analysis,
+            packed=True,
         )
         return analysis.completed
 

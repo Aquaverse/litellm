@@ -34,7 +34,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import C
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
 from litellm.proxy.guardrails.keyword_match import SearchText
 
-from .gateway_analysis import ManagedSession, ScanContext, static_lines, tool_analyses
+from .gateway_analysis import ManagedSession, ScanContext, dialogue_analyses, static_lines, tool_analyses
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
@@ -388,19 +388,25 @@ def _scan(
     dynamic: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.instructions)
     instructions: Final = frozenset(parts[i][1] for i in context.instructions) - dynamic
     definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
+    exclusions: Final = {text: static_lines(text) for text in instructions if optional and text in needed}
+    # Only pack opted-in desktop dialogue. Never borrow a partial scan for a tool or attachment with identical text.
+    separate: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.dialogue)
+    dialogue: Final = (
+        {text: sample for text, sample in needed.items() if text not in separate}
+        if pack and prefs.body_opt_in and any(exclusions.values())
+        else {}
+    )
     try:
-        prepared: Final[Mapping[str, OnnxAnalysis]] = (
-            tool_analyses(definitions, detector, history) if definitions else {}
-        )
+        prepared: Final = {
+            **(tool_analyses(definitions, detector, history) if definitions else {}),
+            **(dialogue_analyses(dialogue, exclusions, detector, history) if dialogue else {}),
+        }
         cache: Final = {
             text: _detected(
                 text,
                 sample,
                 detector,
-                prepared.get(text)
-                or OnnxAnalysis(
-                    chunks=history, excluded=static_lines(text) if optional and text in instructions else ()
-                ),
+                prepared.get(text) or OnnxAnalysis(chunks=history, excluded=exclusions.get(text, ())),
             )
             for text, sample in needed.items()
         }
