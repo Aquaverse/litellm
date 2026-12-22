@@ -1595,8 +1595,9 @@ async def test_member_privacy_and_provider_limits_follow_bound_identity(db: Pris
             )
 
 
+@pytest.mark.parametrize("provider", ["openai", "vertex_ai", "gemini", "replicate"])
 async def test_gateway_wildcard_catalog_refreshes_device_models_without_replacing_quotas(
-    db: Prisma, monkeypatch: pytest.MonkeyPatch
+    db: Prisma, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     from litellm import Router
     from litellm.proxy import proxy_server
@@ -1608,7 +1609,7 @@ async def test_gateway_wildcard_catalog_refreshes_device_models_without_replacin
     router: Final = Router(
         model_list=[
             {"model_name": name, "litellm_params": {"model": upstream, "api_key": "local"}}
-            for name, upstream in (("openai/*", "openai/*"), ("demo", "openai/demo"))
+            for name, upstream in ((f"{provider}/*", f"{provider}/*"), ("demo", "openai/demo"))
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -1622,10 +1623,14 @@ async def test_gateway_wildcard_catalog_refreshes_device_models_without_replacin
         response: Final = await http.get(path)
         assert response.status_code == 200, response.text
         options: Final = response.json()["candidates"]
-        model: Final = next(item for item in options if item["model"].startswith("openai/") and item["rate"])
-        assert model["providers"] == ["openai"]
+        model: Final = next(
+            item
+            for item in options
+            if item["model"].startswith(f"{provider}/") and item["rate"] and item["max_input_tokens"]
+        )
+        assert model["providers"] == [provider]
         assert all("*" not in item["model"] for item in options)
-        for invalid in ("openai/*", "openai/nonexistent-chat-model-for-test"):
+        for invalid in (f"{provider}/*", f"{provider}/nonexistent-chat-model-for-test"):
             rejected = await http.put(
                 path,
                 json={
