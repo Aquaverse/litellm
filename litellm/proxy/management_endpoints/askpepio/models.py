@@ -489,6 +489,7 @@ class UserUpsertInput(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     user_id: str
+    user_email: str | None = Field(default=None, repr=False)
     organization_id: str | None = None
     team_id: str | None = None
     user_role: str = "internal_user"
@@ -778,6 +779,8 @@ class MemberProvisionRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     legacy_key_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", repr=False)
+    email_only: bool = False
+    user_email: str | None = Field(default=None, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$", repr=False)
     team_id: str | None = None
     models: tuple[str, ...] | None = None
 
@@ -845,6 +848,7 @@ class InstanceKeyInspectResponse(BaseModel):
     block_reason: str | None = None
     active: bool
     blocked: bool
+    member_email_missing: bool = False
     models: tuple[str, ...]
     model_configurations: Mapping[str, ModelConfiguration]
 

@@ -606,7 +606,7 @@ class AskPepioService:
         idempotency_key: str | None,
         x_request_id: str | None,
     ) -> MemberProvisionResponse:
-        """Idempotently provision an isolated organization member (``user_email=NULL``)."""
+        """Provision by member ID, filling an absent email from the verified account."""
         caller: Final = await self._auth_service.authenticate_bearer(
             authorization_header,
             required_scopes=("member.provision",),
@@ -627,6 +627,22 @@ class AskPepioService:
                     error="member_org_conflict",
                     description="Member belongs to a different organization",
                 )
+            if body.email_only:
+                if not body.user_email or any(v is not None for v in (body.legacy_key_id, body.team_id, body.models)):
+                    raise AskPepioAuthError(status_code=400, error="invalid_request", description="Expected email only")
+                if (
+                    existing_user is None
+                    or existing_user.organization_id != org_id
+                    or existing_user.user_role != "internal_user"
+                ):
+                    raise AskPepioAuthError(
+                        status_code=409, error="member_conflict", description="Expected an existing internal member"
+                    )
+                if not existing_user.user_email:
+                    await store.upsert_user(UserUpsertInput(user_id=member_id, user_email=body.user_email))
+                return MemberProvisionResponse(
+                    organization_id=org_id, user_id=member_id, role="internal_user", team_id=existing_user.team_id
+                )
             if body.legacy_key_id is not None:
                 await _verify_legacy_member(store, org_id, existing_user, body, body.legacy_key_id)
             if body.team_id is not None:
@@ -642,6 +658,7 @@ class AskPepioService:
             await store.upsert_user(
                 UserUpsertInput(
                     user_id=member_id,
+                    user_email=None if existing_user and existing_user.user_email else body.user_email,
                     organization_id=org_id,
                     team_id=body.team_id,
                     user_role="internal_user",
@@ -669,7 +686,13 @@ class AskPepioService:
             action=f"member.provision:{member_id}",
             idempotency_key=idempotency_key,
             x_request_id=x_request_id,
-            payload=body if body.legacy_key_id else {"team_id": body.team_id, "models": body.models},
+            payload={
+                "team_id": body.team_id,
+                "models": body.models,
+                **({"legacy_key_id": body.legacy_key_id} if body.legacy_key_id else {}),
+                **({"user_email": body.user_email} if body.user_email else {}),
+                **({"email_only": True} if body.email_only else {}),
+            },
             response_model=MemberProvisionResponse,
             work=_execute,
         )
@@ -921,6 +944,7 @@ class AskPepioService:
                 model_configurations={},
             )
         is_blocked: Final = (token.blocked is True) or (binding.status != "active")
+        member: Final = await self._store.get_user(user_id=member_id)
         return InstanceKeyInspectResponse(
             organization_id=org_id,
             user_id=member_id,
@@ -932,6 +956,12 @@ class AskPepioService:
             block_reason=binding.block_reason,
             active=not is_blocked,
             blocked=is_blocked,
+            member_email_missing=(
+                member is not None
+                and member.organization_id == org_id
+                and member.user_role == "internal_user"
+                and not member.user_email
+            ),
             models=token.models,
             model_configurations=build_model_configurations(
                 token.models,
