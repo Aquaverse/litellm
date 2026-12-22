@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableSequence
 from typing import Final
 
 import pytest
@@ -20,6 +21,7 @@ from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
 )
 from litellm.proxy.management_endpoints.askpepio.gateway_providers import ProviderProfile, ProviderProfiles
 from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, check_route, enabled
+from litellm.proxy.management_endpoints.askpepio.store import PrismaAskPepioStore
 
 
 def test_only_managed_keys_are_restricted_and_only_after_enabling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -965,3 +967,129 @@ async def test_required_scan_preserves_text_free_image_without_a_second_guardrai
         await guard.async_pre_call_hook(data=data)
     assert scans == [1]
     assert data["messages"] == [{"role": "user", "name": "owner", "content": [picture]}]
+
+
+def _admission_store(
+    changed: str | None, events: MutableSequence[str], monkeypatch: pytest.MonkeyPatch
+) -> PrismaAskPepioStore:
+    from collections.abc import AsyncIterator, Mapping
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from litellm import Router
+    from litellm.litellm_core_utils.token_counter import token_counter
+    from litellm.proxy import proxy_server
+
+    endpoint: Final = "https://example.org/v1"
+    deployment: Final = {
+        "model_name": "demo",
+        "litellm_params": {"model": "openai/demo", "api_base": endpoint, "api_key": "local"},
+        "model_info": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment]))
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "1")
+    settings: Final[Mapping[str, object]] = {
+        "privacy": {"scope": "all", "rules": {"EMAIL": "mask"}},
+        "preferences": {},
+        "models": {
+            "default": "demo",
+            "models": [{"model": "demo", "name": "Demo", "provider_id": "p", "code": "demo"}],
+        },
+        "providers": {
+            "items": [
+                {
+                    "provider_id": "p",
+                    "name": "test",
+                    "protocol": "openai",
+                    "endpoint": endpoint,
+                    "credential": "TEST_REF",
+                }
+            ]
+        },
+    }
+
+    async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "FOR UPDATE" in sql:
+            events.append("lock")
+            return ()
+        if "LiteLLM_SpendLogs" in sql:
+            events.append("reconcile")
+            return ()
+        if "AskPepio_InstanceKeyBinding" in sql:
+            owner: Final = {"member_id": "alice", "instance_id": "pc"}
+            if changed == "identity" and "lock" in events:
+                return ()
+            return ({**owner, "source": {**owner, "agent_id": "agent", "request_id": "req"}},)
+        if "AskPepio_GatewayRevision" in sql:
+            resource: Final = "preferences" if str(args[1]).startswith("agent/") else str(args[1])
+            if resource == "budgets":
+                events.append("budget")
+                return ()
+            version: Final = 2 if resource == changed and "lock" in events else 1
+            return ({"version": version, "payload": settings[resource]},)
+        assert 'INSERT INTO "AskPepio_GatewayCall"' in sql
+        events.append("record")
+        assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text="[REDACTED]") + 2 * 10)
+        return ({"call_id": args[0]},)
+
+    @asynccontextmanager
+    async def transaction() -> AsyncIterator[SimpleNamespace]:
+        events.append("begin")
+        if changed == "pricing":
+            monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "2")
+        yield SimpleNamespace(query_raw=query)
+        events.append("commit")
+
+    return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [None, "privacy", "models", "providers", "preferences", "identity", "pricing"])
+async def test_admission_checks_protected_text_before_lock_and_rejects_stale_settings(
+    changed: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Sequence
+
+    from litellm.litellm_core_utils.token_counter import token_counter
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RecognizerResultProtocol
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+    from litellm.proxy.management_endpoints.askpepio import gateway_policy
+
+    events: Final[list[str]] = []  # mutable-ok: observe worker and database ordering for one admission
+    store: Final = _admission_store(changed, events, monkeypatch)
+
+    class Analyzer:
+        def analyze(
+            self, *, text: str, language: str, score_threshold: float, entities: Sequence[str]
+        ) -> Sequence[RecognizerResultProtocol]:
+            events.append("pii")
+            return RegexFallbackAnalyzer().analyze(
+                text=text, language=language, score_threshold=score_threshold, entities=list(entities)
+            )
+
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=Analyzer())
+
+    def count(*, model: str, text: str) -> int:
+        events.append("tokens")
+        assert text == "[REDACTED]"
+        return token_counter(model=model, text=text)
+
+    monkeypatch.setattr(gateway_policy, "gateway_detector", lambda: detector)
+    monkeypatch.setattr(gateway_runtime, "token_counter", count)
+
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.org"}]}
+    )
+    if changed:
+        with pytest.raises(HTTPException) as error:
+            await gateway_runtime.admit(store, "org", "bound", chat, "context")
+        expected: Final = (
+            (403, "invalid_instance_or_context") if changed == "identity" else (409, "managed_policy_changed")
+        )
+        assert (error.value.status_code, error.value.detail) == expected
+        assert events == ["pii", "tokens", "begin", "lock"]
+        return
+    managed: Final = await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    assert managed.messages[0].content == "[REDACTED]"
+    assert events == ["pii", "tokens", "begin", "lock", "reconcile", "budget", "record", "commit"]

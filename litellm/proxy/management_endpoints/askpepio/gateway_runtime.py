@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Final, Literal, Self
 from uuid import uuid4
 
@@ -28,8 +29,8 @@ from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import ImagePart, Incoming, Layout, expand
 from .gateway_ledger import Context, Entry, Identity, Settings, Snapshot, can_restore, denial, record, resolve, revision
-from .gateway_policy import Catalog, Contract, Preferences, Privacy, Protection, Source
-from .gateway_providers import Providers, router_model, usd_cny_rate
+from .gateway_policy import Catalog, Contract, ModelRule, Preferences, Privacy, Protection, Source
+from .gateway_providers import Providers, RouterModel, router_model, usd_cny_rate
 from .gateway_tools import MAX_CHAT_CHARS, Message, Tool, ToolChoice, protect_chat
 from .store import GatewayDB, PrismaAskPepioStore
 
@@ -379,58 +380,78 @@ def _check(chat: Chat, layout: Layout | None, access: _Access) -> _Checked:
     return _Checked(result, tuple(layout.assemble(messages, pictures)), tools, tokens)
 
 
+@dataclass(frozen=True, slots=True)
+class _AdmissionSnapshot:
+    access: _Access
+    catalog: Catalog
+    catalog_version: int
+    model: ModelRule | None
+    provider_version: int
+    fx: Decimal
+    details: RouterModel | None
+
+
+async def _admission_snapshot(
+    db: GatewayDB, org: str, key: str, context_id: str | None, name: str
+) -> _AdmissionSnapshot:
+    access: Final = await _access(db, org, key, context_id)
+    model_config: Final = await revision(db, org, "models")
+    if not model_config.version:
+        raise HTTPException(403, "gateway_not_configured")
+    catalog: Final = Catalog.model_validate(model_config.payload)
+    model: Final = next((m for m in catalog.models if m.model == name), None)
+    directory: Final = await revision(db, org, "providers") if model and model.provider_id else Settings()
+    allowed: Final = model is not None and model.allows(access.owner.member_id)
+    if model and allowed and not Providers.model_validate(directory.payload).available(model):
+        raise HTTPException(403, "legacy_provider_mismatch")
+    fx: Final = usd_cny_rate()
+    details: Final = router_model(name, fx) if allowed else None
+    return _AdmissionSnapshot(access, catalog, model_config.version, model, directory.version, fx, details)
+
+
 async def admit(
     store: PrismaAskPepioStore, org: str, key: str, chat: Chat, context_id: str | None, *, layout: Layout | None = None
 ) -> Managed:
     call_id: Final = str(uuid4())
     start: Final = time.monotonic()
-    # OCR must not hold the organization budget lock. Revalidate the snapshot before reserving funds.
-    snapshot: Final = await _access(store.gateway_reader(), org, key, context_id) if layout and layout.images else None
-    prepared: Final = await asyncio.to_thread(_check, chat, layout, snapshot) if snapshot else None
+    snapshot: Final = await _admission_snapshot(store.gateway_reader(), org, key, context_id, chat.model)
+    access: Final = snapshot.access
+    owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
+    catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
+    checked: Final = await asyncio.to_thread(_check, chat, layout, access)
+    protected, messages, tools = checked.protected, checked.messages, checked.tools
+    elapsed: Final = round((time.monotonic() - start) * 1000)
+    privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
+    pref_key: Final = context.preference_key() if context else None
+    prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
+    options: Final[tuple[Source, ...]] = ("body", "attachment")
+    effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
+    outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
+    rate: Final = details.rate if details else None
+    bound: Final = chat.max_completion_tokens or chat.max_tokens
+    if chat.max_tokens and chat.max_completion_tokens:
+        raise HTTPException(422, "conflicting_output_limits")
+    maximum: Final = details.max_output_tokens if details else None
+    if maximum and bound and bound > maximum:
+        raise HTTPException(422, "output_limit")
+    limit: Final = details.max_input_tokens if details else None
+    input_bound: Final = (
+        8
+        + checked.image_tokens
+        + 12 * len(protected.texts)
+        + await asyncio.to_thread(token_counter, model=chat.model, text="\n".join(protected.texts))
+        if rate or limit
+        else 0
+    )
+    output_bound: Final = bound or (rate.output_limit if rate else None)
+    reserve: Final = (
+        rate.price(input_bound, output_bound or 0) if rate and (output_bound or not rate.output_price) else None
+    )
+
+    # A policy or price change during detection invalidates the prepared request and reservation estimate.
     async with store.gateway_transaction(org) as db:
-        access: Final = await _access(db, org, key, context_id)
-        if snapshot and snapshot != access:
+        if snapshot != await _admission_snapshot(db, org, key, context_id, chat.model):
             raise HTTPException(409, "managed_policy_changed")
-        owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
-        model_config: Final = await revision(db, org, "models")
-        if not model_config.version:
-            raise HTTPException(403, "gateway_not_configured")
-        catalog: Final = Catalog.model_validate(model_config.payload)
-        model: Final = next((m for m in catalog.models if m.model == chat.model), None)
-        directory: Final = await revision(db, org, "providers") if model and model.provider_id else Settings()
-        if model and model.allows(owner.member_id) and not Providers.model_validate(directory.payload).available(model):
-            raise HTTPException(403, "legacy_provider_mismatch")
-        privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
-        pref_key: Final = context.preference_key() if context else None
-        prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
-        checked: Final = prepared or await asyncio.to_thread(_check, chat, layout, access)
-        protected, messages, tools = checked.protected, checked.messages, checked.tools
-        elapsed: Final = round((time.monotonic() - start) * 1000)
-        options: Final[tuple[Source, ...]] = ("body", "attachment")
-        effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
-        outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
-        fx: Final = usd_cny_rate()
-        details: Final = router_model(chat.model, fx) if model and model.allows(owner.member_id) else None
-        rate: Final = details.rate if details else None
-        bound: Final = chat.max_completion_tokens or chat.max_tokens
-        if chat.max_tokens and chat.max_completion_tokens:
-            raise HTTPException(422, "conflicting_output_limits")
-        maximum: Final = details.max_output_tokens if details else None
-        if maximum and bound and bound > maximum:
-            raise HTTPException(422, "output_limit")
-        limit: Final = details.max_input_tokens if details else None
-        input_bound: Final = (
-            8
-            + checked.image_tokens
-            + 12 * len(protected.texts)
-            + await asyncio.to_thread(token_counter, model=chat.model, text="\n".join(protected.texts))
-            if rate or limit
-            else 0
-        )
-        output_bound: Final = bound or (rate.output_limit if rate else None)
-        reserve: Final = (
-            rate.price(input_bound, output_bound or 0) if rate and (output_bound or not rate.output_price) else None
-        )
         reason: Final = (
             "model_disabled"
             if not model or not model.enabled
@@ -469,11 +490,11 @@ async def admit(
             snapshot=Snapshot(
                 rate=rate,
                 model_name=model.name if model else chat.model,
-                catalog_version=model_config.version,
-                usd_cny_rate=fx,
+                catalog_version=snapshot.catalog_version,
+                usd_cny_rate=snapshot.fx,
                 provider_id=model.provider_id if model else None,
                 provider_name=", ".join(details.providers) if details and details.providers else None,
-                provider_version=directory.version or None,
+                provider_version=snapshot.provider_version or None,
                 upstream_code=model.code if model else None,
             ),
             audit={
