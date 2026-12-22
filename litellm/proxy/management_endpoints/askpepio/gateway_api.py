@@ -37,7 +37,7 @@ from .gateway_ledger import (
     revision,
 )
 from .gateway_policy import Budgets, Catalog, Contract, Identifier, Preferences, Privacy, Revision, protect
-from .gateway_providers import router_model, router_models, usd_cny_rate
+from .gateway_providers import ProviderProfiles, router_model, router_models, usd_cny_rate
 from .gateway_setup import (
     ExtendedPermissions,
     SetupEdit,
@@ -207,6 +207,21 @@ async def get_providers(admin: _Admin) -> _Result:
     async with admin.store.gateway_transaction(admin.org) as tx:
         await reconcile(tx, admin.org)
     return await provider_details(admin.store.gateway_reader(), admin.org, eligible)
+
+
+class ProviderProfileEdit(Revision):
+    profiles: ProviderProfiles
+
+
+@router.get("/gateway/provider-profiles", openapi_extra=_META)
+async def get_provider_profiles(admin: _Admin) -> Settings:
+    await admin.require("gateway.providers.read")
+    return await revision(admin.store.gateway_reader(), admin.org, "provider-profiles")
+
+
+@router.put("/gateway/provider-profiles", openapi_extra=_META)
+async def set_provider_profiles(admin: _Admin, body: ProviderProfileEdit) -> Settings:
+    return await admin.write("gateway.providers.write", "provider-profiles", body, body.profiles)
 
 
 class BudgetEdit(Revision):

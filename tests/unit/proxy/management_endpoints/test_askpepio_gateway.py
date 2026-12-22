@@ -17,6 +17,7 @@ from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
     Privacy,
     protect,
 )
+from litellm.proxy.management_endpoints.askpepio.gateway_providers import ProviderProfile, ProviderProfiles
 from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, check_route, enabled
 
 
@@ -553,6 +554,7 @@ def test_default_org_access_and_explicit_restrictions(monkeypatch: pytest.Monkey
         "gateway.privacy.write",
         "gateway.privacy.test",
         "gateway.providers.read",
+        "gateway.providers.write",
         "gateway.audit.read",
         "cost.read",
         "budget.read",
@@ -563,6 +565,49 @@ def test_default_org_access_and_explicit_restrictions(monkeypatch: pytest.Monkey
     revoked: Final = member.model_copy(update={"setup_scopes": (), "setup_extended": True})
     assert revoked.allowed_scopes(grant) == frozenset(grant.scopes)
     assert member.allowed_scopes(grant.model_copy(update={"scopes": ("usage.read",)})) == {"usage.read"}
+
+
+def _provider_profile(**changes: str) -> ProviderProfile:
+    return ProviderProfile.model_validate(
+        {
+            "id": "f8cb3bcc-14a5-437d-b8a7-fcfb7e5bac87",
+            "source": "openai",
+            "name": "OpenAI",
+            "protocol": "openai",
+            "endpoint": "https://example.org/v1",
+            "credential": "ORG_KEY",
+            **changes,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("endpoint", "http://example.org"),
+        ("endpoint", "https://user@example.org"),
+        ("endpoint", "https://example.org?q=1"),
+        ("endpoint", "https://example.org/#abc"),
+        ("endpoint", "https://example.org:65539"),
+        ("credential", "not an environment name"),
+        ("credential", "9START"),
+        ("protocol", "other"),
+        ("name", "  "),
+    ],
+)
+def test_provider_profiles_accept_only_https_bases_and_references(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        _provider_profile(**{field: value})
+
+
+def test_provider_profile_keys_and_display_names_are_unique() -> None:
+    first: Final = _provider_profile()
+    second: Final = _provider_profile(id="aed6f684-8896-48eb-b580-3b322e8516f8", name="Second", source="gemini")
+    profiles: Final = ProviderProfiles(items=(first, second))
+    assert ProviderProfiles.model_validate_json(profiles.model_dump_json()) == profiles
+    for other in (second.model_copy(update={"name": "OPENAI"}), second.model_copy(update={"source": "openai"}), first):
+        with pytest.raises(ValidationError):
+            ProviderProfiles(items=(first, other))
 
 
 def test_provider_limits_require_all_possible_routes() -> None:

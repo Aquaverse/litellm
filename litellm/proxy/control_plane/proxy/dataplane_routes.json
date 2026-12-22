@@ -464,6 +464,8 @@
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/privacy", "methods": ["PUT"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/privacy/events", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/privacy/test", "methods": ["POST"], "category": "management"},
+{"path": "/management/v1/askpepio/organizations/{org_id}/gateway/provider-profiles", "methods": ["GET"], "category": "management"},
+{"path": "/management/v1/askpepio/organizations/{org_id}/gateway/provider-profiles", "methods": ["PUT"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/providers", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/readiness", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/requests", "methods": ["GET"], "category": "management"},
