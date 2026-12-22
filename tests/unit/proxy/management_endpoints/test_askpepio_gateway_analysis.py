@@ -327,6 +327,97 @@ def test_known_tool_cannot_bypass_enterprise_keyword_block(sent: list[str]) -> N
     assert not sent
 
 
+_PROTOCOL: Final = "[Nexus Task protocol]"
+_NOTE: Final = "Append a progress note to a Task (what was found, what is still unknown). Notes never change the goal."
+_HELP: Final = "The note, at most 4000 characters."
+
+
+def _plugin_chat(
+    *,
+    policy: Privacy | None = None,
+    enabled: bool = True,
+    help_text: str = _HELP,
+    result: str = "No notes",
+) -> gateway_runtime._Checked:
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "metadata": {"pii_replace": enabled, "session_id": "desktop"},
+            "messages": [
+                {"role": "developer", "content": f"{_PROTOCOL}\nPending for {_LABEL}"},
+                {"role": "user", "content": f"Read the note\n{_PROMPT}"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "lookup", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "lookup", "content": result},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "nexus_task_note",
+                        "description": _NOTE,
+                        "parameters": {
+                            "type": "object",
+                            "required": ["taskId", "text"],
+                            "properties": {
+                                "taskId": {"type": "string"},
+                                "text": {"type": "string", "description": help_text},
+                            },
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    access: Final = gateway_runtime._Access(
+        Identity(member_id="member", instance_id="device"),
+        None,
+        Settings(version=1, payload=(policy or Privacy()).model_dump()),
+        Settings(),
+    )
+    return gateway_runtime._check(chat, None, access, "org")
+
+
+def test_desktop_skips_only_static_plugin_text_and_reuses_the_session(sent: list[str]) -> None:
+    first: Final = _plugin_chat()
+    assert sorted(s.strip() for s in sent) == sorted(
+        [f"Pending for {_LABEL}", f"Read the note\n{_PROMPT}", "No notes", "lookup", "search"]
+    )
+    assert first.messages[0].content.startswith(_PROTOCOL) and _LABEL not in first.messages[0].content
+    assert first.tools and first.tools[0].function.description == _NOTE
+    sent.clear()
+    _plugin_chat()
+    assert not sent
+    changed: Final = _plugin_chat(help_text=_LABEL, result=f"{_PROTOCOL}\n{_LABEL}")
+    assert any(_PROTOCOL in text for text in sent)
+    assert changed.tools and _LABEL not in str(changed.tools[0].function.parameters)
+    assert _LABEL not in changed.messages[-1].content
+
+
+@pytest.mark.parametrize("policy", [Privacy(scope="all"), Privacy(rules={"PERSON": "block"})])
+def test_desktop_cannot_skip_required_scans_after_an_optional_hit(policy: Privacy, sent: list[str]) -> None:
+    _plugin_chat()
+    sent.clear()
+    checked: Final = _plugin_chat(policy=policy, enabled=False)
+    assert any(_PROTOCOL in text for text in sent) and _NOTE in sent
+    if policy.scope == "all":
+        assert not checked.protected.blocked and _LABEL not in checked.messages[0].content
+    else:
+        assert checked.protected.blocked
+
+
+@pytest.mark.parametrize("term", ["Nexus Task protocol", "Notes never change the goal"])
+def test_static_plugin_text_preserves_enterprise_blocks(term: str, sent: list[str]) -> None:
+    rule: Final = Keyword(term=term, rule_id="internal", action="block")
+    assert _plugin_chat(policy=Privacy(keywords=(rule,))).protected.blocked
+    assert not sent
+
+
 def test_concurrent_retries_share_scoped_recognition(sent: list[str]) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
