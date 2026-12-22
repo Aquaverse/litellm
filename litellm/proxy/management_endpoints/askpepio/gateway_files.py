@@ -13,7 +13,7 @@ import zipfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, TypeAlias
 from xml.etree import ElementTree
 
 from fastapi import HTTPException
@@ -22,8 +22,12 @@ from pydantic_core import PydanticCustomError
 
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
+from .gateway_ocr import verified_text
 from .gateway_policy import Contract
 from .gateway_tools import MAX_CHAT_CHARS, MessageFields
+
+if TYPE_CHECKING:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrBackendProtocol
 
 _MAX_BYTES: Final = 8 * 1024 * 1024
 _MAX_PIXELS: Final = 12_000_000
@@ -85,12 +89,12 @@ class _OCR(Protocol):
 
 
 class LocalOCR:
-    def __init__(self) -> None:
+    def __init__(self, backend: OcrBackendProtocol | None = None) -> None:
         from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
         from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager
 
         config: Final = LocalPresidioConfig.from_env({"ocr_cache_size": 1})
-        self.engine: Final = OcrManager(config)
+        self.engine: Final = OcrManager(config, backend=backend)
         self.lock: Final = threading.Lock()
 
     def read(self, raw: bytes) -> str:
@@ -105,11 +109,12 @@ class LocalOCR:
             if im.width * im.height > _MAX_PIXELS or getattr(im, "n_frames", 1) != 1:
                 raise HTTPException(422, "invalid_image_size")
             im.verify()
-        with self.lock:
-            lines: Final = self.engine.ocr_lines_for(raw, cache=False)
-        if lines is None:
-            raise HTTPException(503, "local_ocr_unavailable")
-        return "\n".join(line.text for line in lines)
+        with self.lock, Image.open(io.BytesIO(raw)) as decoded:
+            image: Final = decoded.convert("RGB")
+            lines: Final = self.engine.read_rgb(image)
+            if lines is None:
+                raise HTTPException(503, "local_ocr_unavailable")
+            return verified_text(image, lines, self.engine)
 
 
 @lru_cache(maxsize=1)

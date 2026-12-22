@@ -161,6 +161,174 @@ def test_invalid_conversion_is_not_silently_applied(value: str, monkeypatch: pyt
         usd_cny_rate()
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "third", "expected"),
+    [
+        ("WF-1203 / 242", "WF-1203 / 24 套", "WF-1203/24套", "WF-1203 / 24 套"),
+        ("WF-1203 / 24 8", "WF-1203 / 24 套", "WF-1203/24套", "WF-1203 / 24 套"),
+        ("WF-1203 / 242", "WF-1203 / 24 套", "WF-1203 / 28 套", "[OCR uncertain]"),
+        ("WF-1203 / 242", "WF-1203 / 24 套", "", "[OCR uncertain]"),
+        ("WF-1203 / 242", "WF-1203 / 242", "unneeded", "WF-1203 / 242"),
+    ],
+)
+def test_receipt_quantity_requires_spatially_matching_ocr_consensus(
+    first: str, second: str, third: str, expected: str
+) -> None:
+    import io
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import LocalOCR
+
+    date: Final = "12月23日补交包装清单"
+    email: Final = "user@example.org"
+
+    def read(image: object) -> tuple[OcrLine, ...]:
+        assert isinstance(image, Image.Image)
+        if image.width == 2500:
+            return (
+                OcrLine(first, ((0, len(first), (550, 80, 610, 96)),), 0.99),
+                OcrLine(date, ((0, len(date), (550, 120, 740, 150)),), 0.99),
+                OcrLine(email, ((0, len(email), (550, 160, 730, 190)),), 0.99),
+            )
+        scale: Final = image.width // 512
+        assert scale in (2, 3)
+        value: Final = second if scale == 2 else third
+        assert value != "unneeded"
+        other: Final = OcrLine("999", ((0, 3, (226 * scale, 45 * scale, 286 * scale, 61 * scale)),), 0.99)
+        target: Final = OcrLine(value, ((0, len(value), (226 * scale, 80 * scale, 286 * scale, 96 * scale)),), 0.98)
+        schedule: Final = OcrLine(date, ((0, len(date), (226 * scale, 120 * scale, 416 * scale, 150 * scale)),), 0.99)
+        return (other, target, schedule) if value else (other, schedule)
+
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (2500, 1200), "white").save(buf, format="PNG")
+    text: Final = LocalOCR(backend=read).read(buf.getvalue())
+    assert text == "\n".join((expected, date, email))
+    protected: Final = protect((("attachment", text),), Privacy(scope="attachments"), Preferences())
+    assert protected.texts == (f"{expected}\n{date}\n{protected.hits[0].placeholder}",)
+    assert tuple(protected.restore.values()) == (email,)
+
+
+def test_inline_receipt_rechecks_high_confidence_ocr_before_applying_attachment_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import io
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand, local_ocr
+
+    class Reader:
+        def __call__(self, image: object) -> tuple[tuple[object, ...], None]:
+            assert isinstance(image, np.ndarray)
+            scale: Final = image.shape[1] // 200
+            points: Final = ((20, 10), (100, 10), (100, 26), (20, 26))
+            quad: Final = tuple((x * scale, y * scale) for x, y in points)
+            return ((quad, "242" if scale == 1 else "24 套", 0.99),), None
+
+    monkeypatch.setenv("PII_OCR_ENGINE", "rapidocr")
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", SimpleNamespace(RapidOCR=Reader))
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(buf, format="PNG")
+    uri: Final = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    picture: Final = {"type": "image_url", "image_url": {"url": uri}}
+    raw: Final = json.dumps({"model": "mini", "messages": [{"role": "user", "content": [picture]}]}).encode()
+    local_ocr.cache_clear()
+    try:
+        body, layout = expand(raw)
+    finally:
+        local_ocr.cache_clear()
+    assert layout.attachments == {0}
+    assert body == {"model": "mini", "messages": [{"role": "user", "content": "image.png\n24 套"}]}
+    policy: Final = Privacy(keywords=(Keyword(rule_id="unit", term="24套", action="block"),))
+    result: Final = protect((("attachment", Chat.model_validate(body).messages[0].content),), policy, Preferences())
+    assert result.blocked and not result.texts
+
+
+def test_ocr_review_preserves_first_pass_credentials_and_unrelated_date_text() -> None:
+    import io
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import LocalOCR
+
+    secret: Final = "password" + "=" + "synthetic123"
+    date: Final = "12月23日补交包装清单"
+
+    def read(image: object) -> tuple[OcrLine, ...]:
+        assert isinstance(image, Image.Image)
+        if image.width == 200:
+            return (
+                OcrLine(secret, ((0, len(secret), (20, 10, 100, 25)),), 0.93),
+                OcrLine(date, ((0, len(date), (20, 50, 120, 65)),), 0.92),
+            )
+        assert image.width == 400
+        return (
+            OcrLine("123", ((0, 3, (40, 20, 200, 50)),), 0.97),
+            OcrLine("12月23日补交包装请单", ((0, len(date), (40, 100, 240, 130)),), 0.97),
+        )
+
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(buf, format="PNG")
+    text: Final = LocalOCR(backend=read).read(buf.getvalue())
+    assert text == f"{secret}\n{date}"
+    assert protect((("attachment", text),), Privacy(), Preferences()).blocked
+
+
+def test_ocr_bounds_dense_table_retries_and_never_reuses_crops_between_images() -> None:
+    import io
+    from collections import Counter
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import LocalOCR
+
+    calls: Final[Counter[int]] = Counter()
+
+    def read(image: object) -> tuple[OcrLine, ...]:
+        assert isinstance(image, Image.Image)
+        calls[image.width] += 1
+        if image.width == 3600:
+            return tuple(OcrLine("42", ((0, 2, (x, 30, x + 32, 45)),), 0.98) for x in range(60, 3500, 600))
+        return ()
+
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (3600, 300), "white").save(buf, format="PNG")
+    reader: Final = LocalOCR(backend=read)
+    for _ in range(2):
+        assert reader.read(buf.getvalue()) == "\n".join(("42",) * 6)
+    assert calls == {3600: 2, 1024: 8, 1536: 8}
+
+
+def test_ocr_retry_failure_cannot_fall_back_to_an_unverified_number() -> None:
+    import io
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import LocalOCR
+
+    def read(image: object) -> tuple[OcrLine, ...]:
+        assert isinstance(image, Image.Image)
+        if image.width == 200:
+            return (OcrLine("242", ((0, 3, (20, 10, 100, 25)),), 0.72),)
+        raise RuntimeError("unavailable")
+
+    buf: Final = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(buf, format="PNG")
+    with pytest.raises(HTTPException, match="local_ocr_unavailable") as err:
+        LocalOCR(backend=read).read(buf.getvalue())
+    assert err.value.status_code == 503
+
+
 def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() -> None:
     import base64
     import io

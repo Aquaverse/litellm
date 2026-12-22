@@ -33,10 +33,12 @@ class DetectedEntity:
 class OcrLine:
     text: str
     words: tuple[OcrWordBox, ...]
+    confidence: float | None
 
-    def __init__(self, text: str, words: Sequence[OcrWordBox]) -> None:
+    def __init__(self, text: str, words: Sequence[OcrWordBox], confidence: float | None = None) -> None:
         object.__setattr__(self, "text", text)
         object.__setattr__(self, "words", tuple(words))
+        object.__setattr__(self, "confidence", confidence)
 
 
 @dataclass(slots=True)

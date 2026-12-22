@@ -196,6 +196,10 @@ class Protection:
     blocked: bool
 
 
+def has_builtin_match(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _PATTERNS.values())
+
+
 def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for cat, pattern in _PATTERNS.items():

@@ -256,6 +256,9 @@ class _RapidOcrV1Module(Protocol):
 
 class _RapidOcrV3Output(Protocol):
     @property
+    def scores(self) -> Sequence[float] | None: ...
+
+    @property
     def boxes(self) -> Sequence[Sequence[Sequence[float]]] | None: ...
 
     @property
@@ -278,13 +281,14 @@ class _MeasurableFont(Protocol):
     def getlength(self, text: str) -> float: ...
 
 
-def _ocr_line_from_quad(quad: Sequence[Sequence[float]], raw_text: object) -> OcrLine | None:
+def _ocr_line_from_quad(quad: Sequence[Sequence[float]], raw_text: object, score: object) -> OcrLine | None:
     text: Final = str(raw_text)
     if not text.strip():
         return None
     xs: Final = [float(pt[0]) for pt in quad]
     ys: Final = [float(pt[1]) for pt in quad]
-    return OcrLine(text, ((0, len(text), (min(xs), min(ys), max(xs), max(ys))),))
+    confidence: Final = float(score) if isinstance(score, (float, int)) and 0 <= score <= 1 else None
+    return OcrLine(text, ((0, len(text), (min(xs), min(ys), max(xs), max(ys))),), confidence)
 
 
 def _build_rapidocr_backend() -> OcrBackendProtocol:
@@ -311,8 +315,9 @@ def _build_rapidocr_backend() -> OcrBackendProtocol:
             if out is None or out.boxes is None or out.txts is None:
                 return ()
             lines: Final[list[OcrLine]] = []  # mutable-ok: collects OCR lines
-            for box, raw_text in zip(out.boxes, out.txts):
-                line = _ocr_line_from_quad(box, raw_text)
+            scores: Final = out.scores
+            for i, (box, raw_text) in enumerate(zip(out.boxes, out.txts)):
+                line = _ocr_line_from_quad(box, raw_text, scores[i] if scores is not None and i < len(scores) else None)
                 if line is not None:
                     lines.append(line)
             return tuple(lines)
@@ -324,8 +329,8 @@ def _build_rapidocr_backend() -> OcrBackendProtocol:
         def run_v1(image: object) -> Sequence[OcrLine]:
             result, _ = engine_v1(np_mod.array(image))
             lines: Final[list[OcrLine]] = []  # mutable-ok: collects OCR lines
-            for box, raw_text, _score in result or ():
-                line = _ocr_line_from_quad(box, raw_text)
+            for box, raw_text, score in result or ():
+                line = _ocr_line_from_quad(box, raw_text, score)
                 if line is not None:
                     lines.append(line)
             return tuple(lines)
@@ -425,6 +430,16 @@ class OcrManager:
             verbose_proxy_logger.info("[LocalPresidio OCR] engine=%s unavailable: %s", name, exc)
             return None
 
+    def read_rgb(self, image: object) -> tuple[OcrLine, ...] | None:
+        backend: Final = self._get_backend()
+        if backend is None:
+            return None
+        try:
+            return tuple(backend(image))
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            verbose_proxy_logger.warning("[LocalPresidio OCR] failed: %s", type(exc).__name__)
+            return None
+
     def ocr_lines_for(self, raw: bytes, *, cache: bool = True) -> tuple[OcrLine, ...] | None:
         key: Final = hashlib.sha1(raw).hexdigest()
         with self._cache_lock:
@@ -432,19 +447,15 @@ class OcrManager:
             if cached is not None:
                 self._cache.move_to_end(key)
                 return cached
-        backend: Final = self._get_backend()
-        if backend is None:
-            return None
         try:
             from PIL import Image
 
-            img: Final = Image.open(io.BytesIO(raw))
-            img.load()
-            lines: Final = tuple(backend(img.convert("RGB")))
+            with Image.open(io.BytesIO(raw)) as img:
+                lines: Final = self.read_rgb(img.convert("RGB"))
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
-            verbose_proxy_logger.warning("[LocalPresidio OCR] failed: %s", exc)
+            verbose_proxy_logger.warning("[LocalPresidio OCR] failed: %s", type(exc).__name__)
             return None
-        if not cache:
+        if not cache or lines is None:
             return lines
         with self._cache_lock:
             self._cache[key] = lines
