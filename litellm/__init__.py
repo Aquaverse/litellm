@@ -593,6 +593,7 @@ _key_management_system: Optional["KeyManagementSystem"] = None
 output_parse_pii: bool = False
 #############################################
 from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
     get_model_cost_map as get_model_cost_map,
     load_model_cost_map_for_import,
     mark_litellm_import_complete,
@@ -983,6 +984,19 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
 
 
 _PROVIDER_MODEL_LISTINGS: Final = frozenset(_provider_model_sets())
+
+
+def unindexed_provider_models(provider: str) -> tuple[str, ...]:
+    """Read qualified model IDs for providers without a cost-map-backed model set."""
+    if provider in _PROVIDER_MODEL_LISTINGS:
+        return ()
+    prefix: Final = provider + "/"
+    return tuple(
+        key
+        for key, entry in GetModelCostMap.loaded_model_cost_map().items()
+        if key.startswith(prefix) and entry.get("litellm_provider") == provider and not is_hidden_as_retired(entry)
+    )
+
 
 _PROVIDERS_KEYED_UNDER_VERTEX_AI: Final = frozenset(
     {

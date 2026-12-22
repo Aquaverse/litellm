@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -150,26 +150,31 @@ def build_model_configurations(
     )
 
 
-def _openai_chat_model(name: str) -> bool:
-    if "*" in name or name.startswith("ft:"):
-        return False
-    info: Final = _cost_entry(name)
+def _supports_chat(info: Mapping[str, object]) -> bool:
     if info.get("mode") != "chat" or "code_interpreter_cost_per_session" in info:
         return False
     endpoints: Final = info.get("supported_endpoints")
     return endpoints is None or (isinstance(endpoints, list) and "/v1/chat/completions" in endpoints)
 
 
+def _provider_chat_models(pattern: str) -> Iterator[str]:
+    provider, _, suffix = pattern.partition("/")
+    if not provider or "*" in provider or suffix != "*":
+        return
+    prefix: Final = provider + "/"
+    for name in chain(bundled_provider_models(provider), litellm.unindexed_provider_models(provider)):
+        model = name.removeprefix(prefix)
+        if not model or "*" in model or model.startswith("ft:"):
+            continue
+        public = prefix + model
+        if _supports_chat(_cost_entry(public) or _cost_entry(name)):
+            yield public
+
+
 def gateway_models(catalog: ModelCatalogProvider) -> tuple[str, ...]:
     names: Final = catalog.list_router_models()
     explicit: Final = tuple(name for name in names if "*" not in name)
-    if "openai/*" not in names:
-        return explicit
-    chat: Final = sorted(
-        "openai/" + name.removeprefix("openai/")
-        for name in bundled_provider_models("openai")
-        if _openai_chat_model(name)
-    )
+    chat: Final = sorted(chain.from_iterable(_provider_chat_models(name) for name in names if name.endswith("/*")))
     return tuple(dict.fromkeys((*explicit, *chat)))
 
 

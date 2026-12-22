@@ -150,7 +150,8 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
         max_output_tokens=coerce_token_limit(info.max_output_tokens),
     )
     deployments: Final = registry.group(name, field="deployment_model_info")
-    if not deployments and not (name.startswith("openai/") and "openai/*" in registry.names(kind="groups")):
+    provider, separator, _ = name.partition("/")
+    if not deployments and not (separator and f"{provider}/*" in registry.names(kind="groups")):
         return model
     if any(
         not entry or entry.get("input_cost_per_token") is None or entry.get("output_cost_per_token") is None

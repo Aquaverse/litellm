@@ -47,6 +47,8 @@ from litellm.proxy.management_endpoints.askpepio.endpoints import (
 from litellm.proxy.management_endpoints.askpepio.jwt_verifier import AskPepioAuthError, AskPepioJwtVerifier
 from litellm.proxy.management_endpoints.askpepio.key_projection import (
     ModelCatalogProvider,
+    gateway_models,
+    permitted_models,
     project_open_sol_key,
 )
 from litellm.proxy.management_endpoints.askpepio.models import (
@@ -138,6 +140,22 @@ class _CatalogStub(ModelCatalogProvider):
 
     def get_max_input_tokens(self, model_name: str, *, team_id: str | None = None) -> int | None:
         return {"gpt-4o": 128000, "claude-sonnet-4-5": 200000}.get(model_name)
+
+
+def test_gateway_expands_only_deployed_provider_chat_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(litellm.models_by_provider, "first", ("nested/chat", "first/direct", "embed", "other", "*"))
+    monkeypatch.setitem(litellm.models_by_provider, "second", ("second/chat", "ft:tuned", "regular"))
+    monkeypatch.setitem(litellm.models_by_provider, "absent", ("absent/chat",))
+    for name in ("first/nested/chat", "first/direct", "second/chat", "ft:tuned", "regular", "absent/chat"):
+        monkeypatch.setitem(litellm.model_cost, name, {"mode": "chat"})
+    monkeypatch.setitem(litellm.model_cost, "first/embed", {"mode": "embedding"})
+    monkeypatch.setitem(litellm.model_cost, "first/other", {"mode": "chat", "supported_endpoints": ["/v1/responses"]})
+    catalog: Final = _CatalogStub(
+        router_models=("manual", "first/*", "second/*", "first/direct", "unknown/*", "unknown/custom", "*")
+    )
+    names: Final = gateway_models(catalog)
+    assert names == ("manual", "first/direct", "unknown/custom", "first/nested/chat", "second/chat", "second/regular")
+    assert permitted_models(names, ("first/*",), ("second/*", "first/direct")) == ("first/direct",)
 
 
 def _make_config(
