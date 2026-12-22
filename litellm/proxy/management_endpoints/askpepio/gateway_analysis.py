@@ -54,7 +54,7 @@ class ScanContext:
 class _Catalog(BaseModel):
     model_config = ConfigDict(frozen=True)
     instructions: frozenset[str]
-    tools: Mapping[str, str]
+    tools: Mapping[str, frozenset[str]]
 
 
 @lru_cache(maxsize=1)
@@ -74,7 +74,7 @@ def trusted_tool(name: str, description: str | None, parameters: object) -> bool
     if not expected:
         return False
     payload: Final = json.dumps((description, parameters), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return _digest(payload) == expected
+    return _digest(payload) in expected
 
 
 def static_lines(text: str) -> tuple[tuple[int, int], ...]:
