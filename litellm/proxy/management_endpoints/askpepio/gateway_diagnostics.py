@@ -27,6 +27,7 @@ _FAILURES: Final = EARLY_FAILURES + (
     "model_disabled",
     "outside_model_scope",
     "privacy_blocked",
+    "outside_provider_scope",
     "input_limit",
     "daily_limit",
     "missing_price",
@@ -72,7 +73,7 @@ async def diagnostics(db: GatewayDB, org: str) -> Mapping[str, object]:
              WHEN 'providers' THEN 'items' WHEN 'privacy' THEN 'keywords' WHEN 'budgets' THEN 'rules'
              ELSE 'scopes' END),'[]'::jsonb)) AS item_count,
           ARRAY(SELECT key FROM jsonb_each(n.payload)
-                WHERE key IN ('models','default','items','scope','rules','keywords','scopes')
+                WHERE key IN ('models','default','items','scope','rules','keywords','scopes','members','member_providers')
                 AND value IS DISTINCT FROM (p.payload->key) ORDER BY key) AS fields
         FROM recent n LEFT JOIN "AskPepio_GatewayRevision" p
         ON p.org_id=$1 AND p.resource=n.resource AND p.version=n.version-1

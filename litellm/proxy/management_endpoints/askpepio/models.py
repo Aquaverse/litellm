@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
@@ -37,6 +38,9 @@ SETUP_SCOPES: Final = CORE_SETUP_SCOPES | frozenset(
         "budget.read",
         "budget.write",
     }
+)
+DEFAULT_WORKSPACE_SCOPES: Final = CORE_SETUP_SCOPES | frozenset(
+    {"gateway.providers.read", "budget.read", "budget.write", "gateway.audit.read"}
 )
 GATEWAY_SCOPES: Final = SETUP_SCOPES | frozenset({"usage.settings.write", "cost.reconcile", "cost.read", "cost.export"})
 ORG_ADMIN_SCOPES: Final = frozenset({"usage.read", "member.manage", "instance.manage"}) | GATEWAY_SCOPES
@@ -368,6 +372,9 @@ class OrganizationMembershipRecord(BaseModel):
             base if grant.role != "org_admin" or not grant.scopes else frozenset[str]()
         )
         if self.setup_scopes is None:
+            standard: Final = grant.role == "org_admin" and frozenset(grant.scopes) == base
+            if standard and self.user_role == "org_admin" and os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") == "1":
+                return inherited | DEFAULT_WORKSPACE_SCOPES
             return inherited
         managed: Final = SETUP_SCOPES if self.setup_extended else CORE_SETUP_SCOPES
         return (inherited - managed) | managed.intersection(self.setup_scopes)

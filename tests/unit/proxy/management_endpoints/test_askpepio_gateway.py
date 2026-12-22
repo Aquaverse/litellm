@@ -524,3 +524,49 @@ def test_orphan_tool_results_and_undeclared_tool_selection_are_rejected() -> Non
                 "tool_choice": {"type": "function", "function": {"name": "unknown"}},
             }
         )
+
+
+def test_default_org_access_and_explicit_restrictions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    from litellm.proxy.management_endpoints.askpepio.models import AdminGrantRecord, OrganizationMembershipRecord
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    grant: Final = AdminGrantRecord(
+        grant_id="grant",
+        issuer="issuer",
+        subject="subject",
+        litellm_user_id="operator",
+        role="org_admin",
+        scopes=("usage.read", "member.manage", "instance.manage"),
+        created_at=now,
+        updated_at=now,
+    )
+    member: Final = OrganizationMembershipRecord(user_id="operator", organization_id="org", user_role="org_admin")
+    monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
+    assert member.allowed_scopes(grant) == frozenset(grant.scopes)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    assert member.allowed_scopes(grant) == frozenset(grant.scopes) | {
+        "gateway.models.read",
+        "gateway.models.write",
+        "gateway.privacy.read",
+        "gateway.privacy.write",
+        "gateway.privacy.test",
+        "gateway.providers.read",
+        "gateway.audit.read",
+        "budget.read",
+        "budget.write",
+    }
+    revoked: Final = member.model_copy(update={"setup_scopes": (), "setup_extended": True})
+    assert revoked.allowed_scopes(grant) == frozenset(grant.scopes)
+    assert member.allowed_scopes(grant.model_copy(update={"scopes": ("usage.read",)})) == {"usage.read"}
+
+
+def test_provider_limits_require_all_possible_routes() -> None:
+    catalog: Final = Catalog(
+        default="demo", models=(ModelRule(model="demo", name="Demo"),), member_providers={"alice": ("one",)}
+    )
+    assert catalog.permits_providers("alice", ("one",))
+    assert not catalog.permits_providers("alice", ("one", "two"))
+    assert not catalog.permits_providers("alice", ())
+    assert catalog.permits_providers("bob", ("two",))

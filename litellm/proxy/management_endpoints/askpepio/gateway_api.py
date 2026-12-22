@@ -197,6 +197,7 @@ class PreferenceEdit(Revision):
 
 
 class Example(Contract):
+    member_id: Identifier | None = None
     body: str = Field(default="", max_length=50000)
     file: File | None = None
     attachment: str = Field(default="", max_length=102400)
@@ -230,7 +231,7 @@ async def preview(admin: _Admin, body: Example) -> _Result:
     setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
     result: Final = protect(
         (("body", body.body), ("attachment", attachment)),
-        Privacy.model_validate(setting.payload),
+        Privacy.model_validate(setting.payload).for_member(body.member_id),
         body.preferences,
     )
     return {"version": setting.version, "blocked": result.blocked, "texts": result.texts, "hits": result.hits[:200]}
@@ -242,10 +243,14 @@ async def get_catalog(admin: _Admin) -> _Result:
     db: Final = admin.store.gateway_reader()
     settings: Final = await revision(db, admin.org, "models")
     fx: Final = usd_cny_rate()
-    available: Final = await candidates(admin.store, admin.org, router_catalog())
+    router_source: Final = router_catalog()
+    available: Final = await candidates(admin.store, admin.org, router_source)
     details: Final = tuple(router_model(name, fx) for name in available)
     return {
         "candidates": details,
+        "restricted": tuple(
+            name for name in router_source.list_router_models() if "*" not in name and name not in available
+        ),
         "usd_cny_rate": fx,
         "version": settings.version,
         "payload": settings.payload,
@@ -320,7 +325,7 @@ async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier)
     db: Final = admin.store.gateway_reader()
     saved: Final = await revision(db, admin.org, identity.preference_key())
     policy: Final = await revision(db, admin.org, "privacy")
-    privacy: Final = Privacy.model_validate(policy.payload)
+    privacy: Final = Privacy.model_validate(policy.payload).for_member(identity.member_id)
     prefs: Final = Preferences.model_validate(saved.payload)
     return {
         "version": saved.version,
