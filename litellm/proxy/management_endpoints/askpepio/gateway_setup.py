@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Final, Literal
 
 from fastapi import HTTPException
 from pydantic import Field, field_validator
 
-from .config import load_askpepio_config
 from .gateway_ledger import revision
 from .gateway_policy import Catalog, Contract, Privacy, Revision
 from .gateway_providers import Providers, live_router
-from .jwt_verifier import AskPepioAuthError
-from .key_projection import RouterModelCatalogProvider, intersect_models
+from .key_projection import RouterModelCatalogProvider, device_models, gateway_models, permitted_models
 from .models import SETUP_SCOPES, AdminGrantRecord, OrganizationMembershipRecord
-from .store import PrismaAskPepioStore
+from .store import GatewayDB, PrismaAskPepioStore
 
 
 class SetupPermissions(Contract):
@@ -56,23 +55,53 @@ def router_catalog() -> RouterModelCatalogProvider:
 
 
 async def candidates(store: PrismaAskPepioStore, org: str, router: RouterModelCatalogProvider) -> tuple[str, ...]:
-    template_id: Final = load_askpepio_config(load_keys=False).template_key_id
-    if not template_id:
-        return ()
-    template: Final = await store.get_verification_token_by_key_id_or_hash(identifier=template_id)
     organization: Final = await store.get_organization(organization_id=org, include_budget=False)
-    if not template or template.team_id is not None or not organization:
+    return permitted_models(gateway_models(router), organization.models) if organization else ()
+
+
+class DeviceAccess(Contract):
+    token: str
+    member_id: str
+    organization_models: tuple[str, ...]
+    team_models: tuple[str, ...]
+    member_models: tuple[str, ...]
+
+
+async def refresh_device_models(db: GatewayDB, org: str, catalog: Catalog) -> tuple[str, ...]:
+    rows: Final = await db.query_raw(
+        """SELECT k.token, b.member_id, COALESCE(o.models, '{}') AS organization_models,
+                  COALESCE(t.models, '{}') AS team_models, COALESCE(u.models, '{}') AS member_models
+           FROM "AskPepio_InstanceKeyBinding" b
+           JOIN "LiteLLM_VerificationToken" k ON k.token=b.key_id AND k.organization_id=b.org_id
+               AND k.user_id=b.member_id AND k.team_id IS NOT DISTINCT FROM b.team_id
+           JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=b.org_id
+           JOIN "LiteLLM_UserTable" u ON u.user_id=b.member_id AND u.organization_id=b.org_id
+           LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=b.team_id AND t.organization_id=b.org_id
+           WHERE b.org_id=$1 AND b.is_current AND b.status IN ('active', 'paused')
+               AND (b.team_id IS NULL OR t.team_id IS NOT NULL)
+           FOR UPDATE OF k""",
+        org,
+    )
+    if not rows:
         return ()
-    deployed: Final = tuple(name for name in router.list_router_models() if "*" not in name)
-    if not deployed:
-        return ()
-    try:
-        permitted: Final = intersect_models(template.models, organization.models, catalog=router)
-    except AskPepioAuthError as exc:
-        if exc.error != "empty_model_intersection":
-            raise
-        return ()
-    return tuple(name for name in permitted if name in deployed)
+    updates: Final = tuple(
+        {
+            "token": row.token,
+            "models": device_models(
+                catalog, row.member_id, row.organization_models, row.team_models, row.member_models
+            ),
+        }
+        for row in map(DeviceAccess.model_validate, rows)
+    )
+    changed: Final = await db.query_raw(
+        """UPDATE "LiteLLM_VerificationToken" k SET models=v.models
+           FROM jsonb_to_recordset($2::jsonb) AS v(token text, models text[])
+           WHERE k.organization_id=$1 AND k.token=v.token AND k.models IS DISTINCT FROM v.models
+           RETURNING k.token""",
+        org,
+        json.dumps(updates),
+    )
+    return tuple(str(row["token"]) for row in changed)
 
 
 async def readiness(store: PrismaAskPepioStore, org: str, scopes: frozenset[str] = frozenset()) -> Mapping[str, object]:

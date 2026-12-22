@@ -1262,7 +1262,7 @@ async def test_setup_permissions_are_per_membership_and_apply_to_live_sessions(
         assert (await http.get(root + "/changes")).status_code == 403
 
 
-async def test_setup_readiness_checks_template_router_catalog_and_privacy(
+async def test_setup_readiness_checks_organization_router_catalog_and_privacy(
     db: Prisma, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm import Router
@@ -1283,6 +1283,9 @@ async def test_setup_readiness_checks_template_router_catalog_and_privacy(
         await db.litellm_verificationtoken.create(
             data={"key_id": "test-template", "token": "template", "models": ["demo", "absent"], "blocked": True}
         )
+        unfiltered: Final = await http.get(root + "/models")
+        assert {row["model"] for row in unfiltered.json()["candidates"]} == {"demo", "other"}
+        await db.litellm_organizationtable.update(where={"organization_id": "org"}, data={"models": ["demo"]})
         available: Final = await http.get(root + "/models")
         assert available.status_code == 200, available.text
         assert [row["model"] for row in available.json()["candidates"]] == ["demo"]
@@ -1394,6 +1397,7 @@ async def test_provider_mappings_and_revision_diagnostics_are_scoped(
     base: Final = "/management/v1/askpepio/organizations/org/gateway"
     async with await _console_client(db, ("usage.read", *SETUP_SCOPES)) as http:
         await db.litellm_verificationtoken.create(data={"key_id": "template", "token": "template", "models": ["demo"]})
+        await db.litellm_organizationtable.update(where={"organization_id": "org"}, data={"models": ["demo"]})
         assert (await http.put(base + "/providers", json={})).status_code == 405
         listed: Final = await http.get(base + "/providers")
         assert listed.status_code == 200, listed.text
@@ -1589,3 +1593,110 @@ async def test_member_privacy_and_provider_limits_follow_bound_identity(db: Pris
                 Revision(expected_version=version, operation_id="old-" + resource),
                 legacy,
             )
+
+
+async def test_gateway_wildcard_catalog_refreshes_device_models_without_replacing_quotas(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.askpepio.key_projection import project_open_sol_key
+    from litellm.proxy.management_endpoints.askpepio.models import SETUP_SCOPES
+
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": upstream, "api_key": "local"}}
+            for name, upstream in (("openai/*", "openai/*"), ("demo", "openai/demo"))
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db))
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
+    path: Final = "/management/v1/askpepio/organizations/org/gateway/models"
+    async with await _console_client(db, ("usage.read", *SETUP_SCOPES)) as http:
+        await db.litellm_verificationtoken.create(
+            data={"key_id": "template", "token": "template", "models": ["demo"], "rpm_limit": 17, "blocked": True}
+        )
+        response: Final = await http.get(path)
+        assert response.status_code == 200, response.text
+        options: Final = response.json()["candidates"]
+        model: Final = next(item for item in options if item["model"].startswith("openai/") and item["rate"])
+        assert model["providers"] == ["openai"]
+        assert all("*" not in item["model"] for item in options)
+        for invalid in ("openai/*", "openai/nonexistent-chat-model-for-test"):
+            rejected = await http.put(
+                path,
+                json={
+                    "expected_version": 0,
+                    "operation_id": "invalid",
+                    "catalog": {"default": invalid, "models": [{"model": invalid, "name": "Invalid"}]},
+                },
+            )
+            assert rejected.status_code == 422
+        await db.litellm_teamtable.create(data={"team_id": "team", "organization_id": "org", "models": ["demo"]})
+        for member, team, limits in (("alice", None, []), ("bob", "team", []), ("carol", None, ["demo"])):
+            await store.upsert_user(UserUpsertInput(user_id=member, organization_id="org", models=tuple(limits)))
+            await store.upsert_organization_membership(user_id=member, organization_id="org", user_role="internal_user")
+            await db.litellm_verificationtoken.create(
+                data={"token": member, "user_id": member, "organization_id": "org", "team_id": team, "models": ["demo"]}
+            )
+            await db.askpepio_instancekeybinding.create(
+                data={
+                    "org_id": "org",
+                    "member_id": member,
+                    "team_id": team,
+                    "instance_id": member,
+                    "key_id": member,
+                    "binding_version": 1,
+                }
+            )
+        name: Final = model["model"]
+        body: Final = {
+            "expected_version": 0,
+            "operation_id": "publish",
+            "catalog": {
+                "default": name,
+                "models": [{"model": name, "name": "Chat"}, {"model": "demo", "name": "Demo"}],
+            },
+        }
+        result: Final = await http.put(path, json=body)
+        assert result.status_code == 200, result.text
+        for member in ("alice", "bob", "carol"):
+            key: Final = await store.get_verification_token_by_hash(token=member)
+            assert key and key.models == ((name, "demo") if member == "alice" else ("demo",))
+            auth: Final = UserAPIKeyAuth(
+                token=member, org_id="org", models=list(key.models), metadata={"askpepio_instance_id": member}
+            )
+            listing: Final = await proxy_server._key_model_listing(auth, proxy_server.GLOBAL_ALIASES_ONLY, frozenset())
+            assert tuple(r["id"] for r in listing.rows) == key.models
+        org: Final = await store.get_organization(organization_id="org")
+        user: Final = await store.get_user(user_id="alice")
+        assert org and user
+        projection: Final = await project_open_sol_key(
+            template_ref="open-sol",
+            config=load_askpepio_config({"ASKPEPIO_TEMPLATE_KEY_ID": "template"}),
+            store=store,
+            catalog=RouterModelCatalogProvider(router),
+            org=org,
+            user=user,
+        )
+        assert projection.models == (name, "demo") and projection.rpm_limit == 17
+        deny: Final = {"default": "demo", "models": [{"model": "demo", "name": "Demo", "members": ["bob"]}]}
+        assert (
+            await http.put(path, json={"catalog": deny, "operation_id": "deny", "expected_version": 1})
+        ).status_code == 200
+        assert (await http.put(path, json=body)).status_code == 200
+        revoked: Final = await store.get_verification_token_by_hash(token="alice")
+        assert revoked and revoked.models == ("no-default-models",)
+        monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "0")
+        legacy: Final = await project_open_sol_key(
+            template_ref="open-sol",
+            config=load_askpepio_config({"ASKPEPIO_TEMPLATE_KEY_ID": "template"}),
+            store=store,
+            catalog=RouterModelCatalogProvider(router),
+            org=org,
+            user=user,
+        )
+        assert legacy.models == ("demo",) and legacy.rpm_limit == 17

@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
+from litellm.proxy.auth.model_checks import run_model_listing
 
 from .gateway_policy import Contract, ModelRule, Rate
 
@@ -88,6 +89,10 @@ def _per_million(cost: float, fx: Decimal) -> Decimal:
     return (Decimal(str(cost)) * fx * 1_000_000).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
 
 
+async def router_models(names: tuple[str, ...], fx: Decimal) -> tuple[RouterModel, ...]:
+    return await run_model_listing(lambda: tuple(router_model(name, fx) for name in names))
+
+
 def router_model(name: str, fx: Decimal) -> RouterModel:
     router: Final = live_router()
     if not router:
@@ -103,15 +108,19 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
         max_output_tokens=coerce_token_limit(info.max_output_tokens),
     )
     deployments: Final = registry.group(name, field="deployment_model_info")
-    if not deployments or any(
+    if not deployments and not (name.startswith("openai/") and "openai/*" in registry.names(kind="groups")):
+        return model
+    if any(
         not entry or entry.get("input_cost_per_token") is None or entry.get("output_cost_per_token") is None
         for entry in deployments
     ):
         return model
+    if any(
+        "input_cost_per_token" not in p.costs or "output_cost_per_token" not in p.costs for p in info.deployment_pricing
+    ):
+        return model
     prices: Final = frozenset(
-        (p.costs["input_cost_per_token"], p.costs["output_cost_per_token"])
-        for p in info.deployment_pricing
-        if "input_cost_per_token" in p.costs and "output_cost_per_token" in p.costs
+        (p.costs["input_cost_per_token"], p.costs["output_cost_per_token"]) for p in info.deployment_pricing
     )
     if not prices or any(min(pair) < 0 for pair in prices):
         return model
