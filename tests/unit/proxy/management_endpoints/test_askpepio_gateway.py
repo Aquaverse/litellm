@@ -605,3 +605,52 @@ def test_employee_search_preserves_exact_drilldown_and_matches_request_fields() 
     assert filters(start, end, q="ReFerence", matching_members=("other",)).matches(entry)
     assert not filters(start, end, q="employee", matching_members=("member",), model="other").matches(entry)
     assert not filters(start, end, q="employee", matching_members=("member",), member_id="other").matches(entry)
+
+    assert filters(start, end, q="machine", matching_instances=("instance",)).matches(entry, audit=True)
+    assert not filters(start, end, q="machine", matching_instances=("other",)).matches(entry, audit=True)
+    assert not filters(start, end, q="gateway").matches(entry, audit=True)
+    assert filters(start, end, q="gateway").matches(entry)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "sources", "expected"),
+    (
+        ("replaced", ("body", "attachment"), "body_and_attachments"),
+        ("replaced", ("attachment",), "attachments_only"),
+        ("replaced", ("body",), "body_only"),
+        ("blocked", ("attachment",), "unmasked"),
+        ("no_match", (), "unmasked"),
+    ),
+)
+def test_request_filter_matches_displayed_redaction_not_configured_policy(
+    outcome: str, sources: tuple[str, ...], expected: str
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from litellm.proxy.management_endpoints.askpepio import gateway_reports
+    from litellm.proxy.management_endpoints.askpepio.gateway_api import filters
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Entry, Snapshot
+
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    end: Final = start + timedelta(days=1)
+    row: Final = Entry(
+        org_id="org",
+        member_id="member",
+        instance_id="instance",
+        call_id="call",
+        agent_id=None,
+        run_id=None,
+        request_id="reference",
+        model="demo",
+        created_at=start,
+        status="settled",
+        amount=10,
+        reserved=0,
+        snapshot=Snapshot(rate=None, model_name="Demo", catalog_version=1),
+        audit={"outcome": outcome, "scope": "all", "sources": sources},
+        usage=None,
+    )
+    assert gateway_reports.audit(row)["redaction"] == expected
+    assert filters(start, end, status=expected).matches(row, audit=True)
+    assert filters(start, end, status="replaced").matches(row, audit=True) == (outcome == "replaced")
+    assert filters(start, end, status="unmasked").matches(row, audit=True) == (outcome != "replaced")

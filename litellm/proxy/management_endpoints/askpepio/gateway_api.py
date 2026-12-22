@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 
 from litellm.proxy.route_metadata import RouteCategory, route_category
 
@@ -36,7 +36,7 @@ from .gateway_ledger import (
     register,
     revision,
 )
-from .gateway_policy import Budgets, Catalog, Contract, Hit, Identifier, Preferences, Privacy, Revision, protect
+from .gateway_policy import Budgets, Catalog, Contract, Identifier, Preferences, Privacy, Revision, protect
 from .gateway_providers import router_model, router_models, usd_cny_rate
 from .gateway_setup import (
     ExtendedPermissions,
@@ -393,17 +393,6 @@ async def task_batch(admin: _Admin, body: TaskQuery) -> _Result:
     }
 
 
-def _scope(row: Entry) -> str:
-    if row.audit.get("outcome") != "replaced":
-        return "unmasked"
-    sources: Final = TypeAdapter(tuple[str, ...]).validate_python(row.audit.get("sources", ())) or frozenset(
-        hit.source for hit in TypeAdapter(tuple[Hit, ...]).validate_python(row.audit.get("hits", ()))
-    )
-    if len(sources) > 1:
-        return "body_and_attachments"
-    return "attachments_only" if "attachment" in sources else "body_only"
-
-
 @dataclass(frozen=True, slots=True)
 class Filters:
     start: datetime
@@ -415,17 +404,22 @@ class Filters:
     q: str
     status: str | None
     matching_members: frozenset[str] = frozenset()
+    matching_instances: frozenset[str] = frozenset()
 
-    def matches(self, r: Entry) -> bool:
+    def matches(self, r: Entry, *, audit: bool = False) -> bool:
         return (
             self.member_id in (None, r.member_id)
             and self.instance_id in (None, r.instance_id)
             and self.model in (None, r.model)
             and self.run_id in (None, r.run_id)
-            and self.status in (None, r.status, r.audit.get("outcome"), r.audit.get("scope"), _scope(r))
+            and (
+                self.status in (None, r.status, r.audit.get("outcome"), r.audit.get("scope"))
+                or self.status == reports.redaction(r)
+            )
             and (
                 not self.q
                 or r.member_id in self.matching_members
+                or r.instance_id in self.matching_instances
                 or any(
                     self.q in v.casefold()
                     for v in (
@@ -434,8 +428,7 @@ class Filters:
                         r.snapshot.model_name,
                         r.member_id,
                         r.instance_id,
-                        reports.group_key(r, "provider"),
-                        "gateway",
+                        *(("gateway", reports.group_key(r, "provider")) if not audit else ()),
                     )
                 )
             )
@@ -444,7 +437,11 @@ class Filters:
     async def rows(self, admin: Access, *, audit: bool = False) -> tuple[Entry, ...]:
         await admin.require("gateway.audit.read" if audit else "cost.read")
         rows: Final = await entries(admin.store.gateway_reader(), admin.org, start=self.start, end=self.end)
-        return tuple(r for r in rows if (audit or r.status in ("settled", "unpriced", "pending")) and self.matches(r))
+        return tuple(
+            r
+            for r in rows
+            if (audit or r.status in ("settled", "unpriced", "pending")) and self.matches(r, audit=audit)
+        )
 
 
 def filters(
@@ -457,11 +454,21 @@ def filters(
     q: str = "",
     status: str | None = None,
     matching_members: Annotated[tuple[str, ...], Query(max_length=100)] = (),
+    matching_instances: Annotated[tuple[str, ...], Query(max_length=100)] = (),
 ) -> Filters:
     if not start.tzinfo or not end.tzinfo or not timedelta(0) < end - start <= timedelta(days=31):
         raise HTTPException(422, "invalid_window")
     return Filters(
-        start, end, member_id, instance_id, model, run_id, q.strip().casefold(), status, frozenset(matching_members)
+        start,
+        end,
+        member_id,
+        instance_id,
+        model,
+        run_id,
+        q.strip().casefold(),
+        status,
+        frozenset(matching_members),
+        frozenset(matching_instances),
     )
 
 

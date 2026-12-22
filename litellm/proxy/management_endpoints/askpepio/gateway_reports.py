@@ -9,7 +9,13 @@ from datetime import timedelta, timezone
 from decimal import Decimal
 from typing import Final, Literal, TypeAlias
 
+from pydantic import TypeAdapter
+
 from .gateway_ledger import Entry, Manifest
+from .gateway_policy import Hit
+
+_SOURCES: Final = TypeAdapter(tuple[str, ...])
+_HITS: Final = TypeAdapter(tuple[Hit, ...])
 
 Group: TypeAlias = Literal["member", "instance", "model", "date", "provider", "source"]
 BJ: Final = timezone(timedelta(hours=8))
@@ -40,6 +46,17 @@ def charge(row: Entry) -> Mapping[str, object]:
     }
 
 
+def redaction(row: Entry) -> str:
+    if row.audit.get("outcome") != "replaced":
+        return "unmasked"
+    sources: Final = _SOURCES.validate_python(row.audit.get("sources", ())) or frozenset(
+        hit.source for hit in _HITS.validate_python(row.audit.get("hits", ()))
+    )
+    if len(sources) > 1:
+        return "body_and_attachments"
+    return "attachments_only" if "attachment" in sources else "body_only"
+
+
 def audit(row: Entry) -> Mapping[str, object]:
     return {
         **tokens(row),
@@ -48,6 +65,7 @@ def audit(row: Entry) -> Mapping[str, object]:
         "instance_id": row.instance_id,
         "agent_id": row.agent_id,
         "run_id": row.run_id,
+        "redaction": redaction(row),
         "audit": row.audit,
     }
 
