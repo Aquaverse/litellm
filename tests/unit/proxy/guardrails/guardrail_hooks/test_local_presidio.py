@@ -1195,6 +1195,53 @@ def test_employee_role_is_not_a_name_in_login_records() -> None:
     assert {kind for _, _, kind, _ in spans} == {"IP_ADDRESS"}
 
 
+def test_role_and_product_labels_stay_out_of_managed_replacements_and_notices() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, protect
+
+    prompt: Final = "Ask the human user. GitHub, github, Google Drive, USER.md, user, [Nexus Task protocol]."
+    text: Final = f"{prompt} Contact Alice Woods at Nexus Labs via user@example.com."
+    rows: Final = [
+        dict(start=m.start(), end=m.end(), entity_type=m.lastgroup or "PERSON", score=0.98)
+        for m in re.finditer(
+            r"human user|USER|user(?!@)|Alice Woods|(?P<ORGANIZATION>GitHub|github|Google Drive|Nexus Labs|Nexus)", text
+        )
+    ]
+    cfg: Final = LocalPresidioConfig(remote_analyzer_url="https://analyzer.example.org", show_replacements=True)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=rows))) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(
+            base_url=cfg.remote_analyzer_url, http_client=HTTPHandler(client=client)
+        )
+        result: Final = protect(
+            (("body", text),),
+            Privacy(),
+            Preferences(body_opt_in=True),
+            detector=PiiDetector(cfg, analyzer=remote),
+            context=ScanContext(notice_users=frozenset({0})),
+        )
+    assert result.texts[0].startswith(prompt)
+    assert set(result.restore.values()) == {"Alice Woods", "Nexus Labs", "user@example.com"}
+    assert re.findall(r"^- `([^`]+)`", result.notice, re.MULTILINE) == ["Alice Woods", "Nexus Labs", "user@example.com"]
+    assert restore_sensitive_text(result.texts[0], result.restore) == text
+
+
+def test_resumed_session_skips_role_and_product_aliases_but_keeps_standalone_organization() -> None:
+    session: Final = ConversationAnonymizer.from_state_dict(
+        {
+            "entity_map": {"user": "Jamie", "GitHub": "Group A", "Google": "Group B", "Nexus": "Group C"},
+            "entity_types": {
+                "user": "PERSON",
+                "GitHub": "ORGANIZATION",
+                "Google": "ORGANIZATION",
+                "Nexus": "ORGANIZATION",
+            },
+        }
+    )
+    assert session.replace("A user of GitHub, Google Drive and Nexus works at Google.") == (
+        "A user of GitHub, Google Drive and Nexus works at Group B."
+    )
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_endpoint_interface_masks_and_restores() -> None:
     guardrail: Final = LocalPresidioGuardrail(

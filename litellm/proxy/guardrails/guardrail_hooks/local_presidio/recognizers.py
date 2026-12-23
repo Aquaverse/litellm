@@ -404,7 +404,9 @@ _RESUME_CONTACT_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _PLATFORM_LIST_END_RE: Final = re.compile(r"^[^.!?。！？]{0,100}\band\s+other\s+platforms\b", re.IGNORECASE)
-_GOOGLE_SERVICE_CONTEXT_RE: Final = re.compile(rf"{HORIZONTAL_WHITESPACE}(?:workspace|slides|account)\b", re.IGNORECASE)
+_GOOGLE_SERVICE_CONTEXT_RE: Final = re.compile(
+    rf"{HORIZONTAL_WHITESPACE}(?:workspace|slides|drive|account)\b", re.IGNORECASE
+)
 
 
 def _catalog_patterns(
@@ -585,8 +587,6 @@ def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     if label.strip("<>") in NER_NON_ENTITY_LABELS:
         return True
     if label == "google" and _GOOGLE_SERVICE_CONTEXT_RE.match(text, end, end + 40):
-        return True
-    if label == "nexus" and text[start - 1 : start] == "[" and text[end : end + 12].lower() == " open tasks]":
         return True
     if label not in {"dayu", "qimao", "xiaohongshu"} or text[end : end + 1] != ",":
         return False
