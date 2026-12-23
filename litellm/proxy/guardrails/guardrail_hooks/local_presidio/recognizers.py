@@ -1115,7 +1115,9 @@ def _map_chunk_rows(
     chunk_len: Final = len(chunk.text)
     for row in rows:
         if not (0 <= row.start < row.end <= chunk_len):
-            continue
+            raise DetectorExecutionError(
+                "Invalid analyzer offsets", code="detector_unavailable", detector="remote_presidio_onnx"
+            )
         for sl in chunk.slices:
             if sl.packed_start <= row.start and row.end <= sl.packed_end:
                 touches_cut = (sl.cut_left and row.start == sl.packed_start) or (

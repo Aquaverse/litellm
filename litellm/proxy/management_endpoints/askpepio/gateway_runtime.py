@@ -403,7 +403,9 @@ def _check(
         for i in range(len(chat.messages))
     )
     images: Final[Mapping[int, ImagePart]] = layout.images if layout else {}
-    scans: Final = tuple(image.scan() for image in images.values()) if privacy.requires_image_scan(prefs) else ()
+    scans: Final = (
+        tuple(image.scan() for image in images.values()) if images and privacy.requires_attachment_scan(prefs) else ()
+    )
     protected, messages, tools = protect_chat(
         chat.messages,
         chat.tools,

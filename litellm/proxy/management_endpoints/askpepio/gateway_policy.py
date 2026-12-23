@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache
+from itertools import islice
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
 
@@ -23,18 +24,18 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache, OnnxAnalysis
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import enforce_local_only_boundaries
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import ReplacementEdit
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import DetectedEntity, ReplacementEdit
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
     CN_ID_PATTERN,
     PiiDetector,
     detect_language,
-    find_execution_secrets,
     is_non_entity_label,
     iter_execution_secret_candidates,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import ConversationAnonymizer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
-from litellm.proxy.guardrails.keyword_match import SearchText
+from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 
 from .gateway_analysis import ManagedSession, ScanContext, dialogue_analyses, static_lines, tool_analyses
 
@@ -65,18 +66,30 @@ _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
     }
 )
 _CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType({kind: cat for cat, kind in _ENTITIES.items()})
+_OCTET: Final = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+_EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填写|提供|设置|录入|补充)")
+_CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
+_NEXT_FIELD: Final = r"[ \t](?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
+_DESKTOP_FILE: Final = re.compile(r'(<file name="[^"\r\n]*"(?: mime="[^"\r\n]*")?>)(.*?)(?=</file>|\Z)', re.DOTALL)
+_MAX_FILE_BLOCKS: Final = 512
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
         "EMAIL": re.compile(
-            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|联系|邮箱|收件人|记下|记住|抄送|密送)(?=[a-zA-Z0-9]))?"
+            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|发到|发往|联系|邮箱(?:地址)?|收件人|记下|记住|抄送|密送)"
+            r"(?=[a-zA-Z0-9]))?"
             r"(?P<email>[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,})"
         ),
         "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
-        "PERSON": re.compile(r"(?:(?<=联系)|(?<=姓名[：:])|(?<=收件人[：:]))[\u4e00-\u9fff]{2,4}(?=[，,。；;\s]|$)"),
+        "PERSON": re.compile(
+            r"(?:(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为]|联系)[ \t]*"
+            r"(?P<name>[\u4e00-\u9fff]{2,4}?)(?=先生|女士|老师|经理|确认|核实|处理|跟进|[，,。；;！？!?\s]|$)"
+        ),
         "ID": re.compile(CN_ID_PATTERN.regex),
         "CARD": re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4}(?!\d)|(?<!\d)\d{16,19}(?![\dXx])"),
-        "ADDRESS": re.compile(r"(?<=地址[：:])[^\n，,；;。]{3,100}"),
-        "IP": re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2}(?![\d.])"),
+        "ADDRESS": re.compile(rf"地址[ \t]*[：:][ \t]*(?P<address>(?:(?!{_NEXT_FIELD})[^\r\n，,；;。]){{3,100}})"),
+        "IP": re.compile(
+            rf"(?<![\d.])(?:10\.{_OCTET}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.{_OCTET}){{2}}(?!\d|\.\d)"
+        ),
         "SECRET": re.compile(r"(?:api[_ -]?key|password|密码)[ \t]*[:：=][ \t]*[^\s,，;；。'\"“]+", re.I),
     }
 )
@@ -143,7 +156,7 @@ class Privacy(PrivacyRules):
             return "off"
         return "mask" if "mask" in (default, keyword.action) else keyword.action or default
 
-    def requires_image_scan(self, prefs: Preferences) -> bool:
+    def requires_attachment_scan(self, prefs: Preferences) -> bool:
         enabled: Final = self.enabled("attachment", prefs)
         return any(
             self.mode(category) == "block" or (enabled and self.mode(category) != "off")
@@ -259,6 +272,7 @@ class Match:
     category: Category
     rule: str
     action: Action
+    embedded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,37 +297,70 @@ def gateway_detector() -> PiiDetector:
     return active[0].managed_detector if active else _default_detector()
 
 
-def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
+def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
+    if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
+        return None
+    if cat == "EMAIL":
+        return m.span("email")
+    if cat == "PERSON":
+        name: Final = m["name"]
+        start, end = m.span("name")
+        if name in BASE_ZH_PERSON_EXCLUDED_WORDS or is_non_entity_label(m.string, start, end, name):
+            return None
+        if _EMPTY_FIELD.fullmatch(name) or name.endswith(("部门", "团队", "公司")):
+            return None
+        if _CONTACT_ROLE.fullmatch(name):
+            return None
+        return start, end
+    if cat == "ADDRESS":
+        value: Final = m["address"].rstrip()
+        if not value or _EMPTY_FIELD.fullmatch(value):
+            return None
+        return m.start("address"), m.start("address") + len(value)
+    return m.span()
+
+
+@dataclass(frozen=True, slots=True)
+class _Term:
+    rule: str
+    key: str
+    action: Action
+    exact: bool
+
+
+def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
+    return tuple(
+        _Term(
+            k.rule_id, k.term if k.match == "exact" else SearchText.from_text(k.term).text, action, k.match == "exact"
+        )
+        for k in policy.keywords
+        if (action := policy.keyword_action(k, enabled)) != "off"
+    )
+
+
+def _matches(
+    text: str, policy: Privacy, enabled: bool, terms: tuple[_Term, ...], credentials: tuple[DetectedEntity, ...]
+) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for cat, pattern in _PATTERNS.items():
             action = policy.mode(cat)
-            if action != "off" and (enabled or action == "block"):
-                for m in pattern.finditer(text):
-                    if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
-                        continue
-                    start, end = m.span("email") if cat == "EMAIL" else m.span()
-                    if cat == "PERSON" and is_non_entity_label(text, start, end, m[0]):
-                        continue
-                    yield Match(start, end, cat, cat, action)
-        if enabled or any(policy.mode(kind) == "block" for kind in _MASK_ONLY):
-            for item in iter_execution_secret_candidates(text):
-                category = _CREDENTIALS.get(item.entity_type, "SECRET")
-                mode = policy.mode(category)
-                if mode == "block" or (enabled and mode != "off"):
-                    yield Match(item.start, item.end, category, category, mode)
-        if policy.keywords:
-            search: Final = SearchText.from_text(text)
-            for k in policy.keywords:
-                mode = policy.keyword_action(k, enabled)
-                if mode == "off":
-                    continue
-                positions = (
-                    search.matches(k.term)
-                    if k.match == "standard"
-                    else (m.span() for m in re.finditer(re.escape(k.term), text))
-                )
-                for start, end in positions:
-                    yield Match(start, end, "TERM", k.rule_id, mode)
+            if action == "off" or not (enabled or action == "block"):
+                continue
+            if cat == "EMAIL" and "@" not in text:
+                continue
+            for m in pattern.finditer(text):
+                if bounds := _bounds(cat, m):
+                    yield Match(*bounds, cat, cat, action)
+        for item in credentials:
+            category = _CREDENTIALS.get(item.entity_type, "SECRET")
+            mode = policy.mode(category)
+            if mode == "block" or (enabled and mode != "off"):
+                yield Match(item.start, item.end, category, category, mode)
+        search: Final = SearchText.from_text(text) if any(not term.exact for term in terms) else None
+        for term in terms:
+            positions = search.matches_key(term.key) if search and not term.exact else literal_matches(text, term.key)
+            for start, end in positions:
+                yield Match(start, end, "TERM", term.rule, term.action)
 
     return tuple(dict.fromkeys(candidates()))
 
@@ -324,15 +371,14 @@ def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
         if result and result[-1].end > item.start:
             prev = result[-1]
             if item.end > prev.end or item.action == "mask" or item.category != prev.category:
-                result[-1] = Match(prev.start, max(prev.end, item.end), prev.category, prev.rule, "mask")
+                result[-1] = Match(prev.start, max(prev.end, item.end), prev.category, prev.rule, "mask", prev.embedded)
         else:
             result.append(item)
     return tuple(result)
 
 
-def _sample(text: str) -> str:
+def _sample(text: str, credentials: tuple[DetectedEntity, ...]) -> str:
     # Keep offsets stable without disclosing execution secrets to a configured analyzer.
-    credentials: Final = find_execution_secrets(text)
     protected: Final = list(text) if credentials else []
     for item in credentials:
         protected[item.start : item.end] = " " * (item.end - item.start)
@@ -392,9 +438,20 @@ def _scan(
     blocking: Final = any(policy.mode(c) == "block" for c in active)
     optional: Final = policy.scope == "user" and not blocking
     trusted: Final = context.trusted if optional else frozenset[int]()
+    keys: Final = tuple(dict.fromkeys((text, policy.enabled(src, prefs)) for src, text in parts))
+    terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag in keys)}
+    always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
+    secrets: Final = {
+        text: tuple(iter_execution_secret_candidates(text))
+        for text in dict.fromkeys(text for text, enabled in keys if enabled or always_scan)
+    }
+    matches_by_key: Final = {
+        (text, enabled): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()))
+        for text, enabled in keys
+    }
 
     def baseline(index: int, src: Source, text: str) -> tuple[Match, ...]:
-        matches: Final = _matches(text, policy, policy.enabled(src, prefs))
+        matches: Final = matches_by_key[text, policy.enabled(src, prefs)]
         if index not in trusted:
             return matches
         return tuple(m for m in matches if m.action == "block" or m.category == "TERM" or m.category in _MASK_ONLY)
@@ -406,7 +463,7 @@ def _scan(
         return local
     history: Final = _remote_history(detector, context.session)
     needed: Final = {
-        text: _sample(text)
+        text: _sample(text, secrets[text])
         for text in dict.fromkeys(
             text
             for i, (src, text) in enumerate(parts)
@@ -477,6 +534,52 @@ def _scan(
     )
 
 
+def _scan_with_files(
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    detector: PiiDetector,
+    context: ScanContext,
+) -> tuple[tuple[Match, ...], ...]:
+    # OpenClaw renders extracted files inline. Keep original fields intact for mandatory rules across boundaries.
+    def files() -> Iterator[tuple[int, re.Match[str]]]:
+        for index, (source, text) in enumerate(parts):
+            if source == "body" and "<file " in text:
+                for block in _DESKTOP_FILE.finditer(text):
+                    yield index, block
+
+    blocks: Final = tuple(islice(files(), _MAX_FILE_BLOCKS + 1))
+    if not blocks or not policy.requires_attachment_scan(prefs):
+        return _scan(parts, policy, prefs, detector, context)
+    if len(blocks) > _MAX_FILE_BLOCKS:
+        raise HTTPException(422, "too_many_parts")
+
+    # A fragment cut from a credential loses the context that masks it before remote recognition.
+    samples: Final = {
+        text: _sample(text, tuple(iter_execution_secret_candidates(text)))
+        for text in dict.fromkeys(parts[index][1] for index, _ in blocks)
+    }
+
+    def fragments() -> Iterator[tuple[int, int, str]]:
+        for index, block in blocks:
+            sample = samples[parts[index][1]]
+            if sample[block.start()] != "<" or sample[block.end(1) - 1] != ">":
+                raise HTTPException(422, "ambiguous_attachment")
+            for group in (1, 2):
+                if block[group]:
+                    yield index, block.start(group), block[group]
+
+    fields: Final = tuple(fragments())
+    extra: Final[tuple[tuple[Source, str], ...]] = tuple(("attachment", value) for _, _, value in fields)
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context)
+    embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
+    for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
+        embedded.setdefault(index, []).extend(
+            Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True) for m in matches
+        )
+    return tuple((*embedded.get(i, ()), *matches) for i, matches in enumerate(spans[: len(parts)]))
+
+
 def protect(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -486,13 +589,20 @@ def protect(
     context: ScanContext | None = None,
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
-    spans: Final = _scan(parts, policy, prefs, analyzer, context or ScanContext())
+    spans: Final = _scan_with_files(parts, policy, prefs, analyzer, context or ScanContext())
 
     def blocks() -> Iterator[Hit]:
         for (src, _), matches in zip(parts, spans, strict=True):
             blocked = tuple(m for m in matches if m.action == "block")
             for m in _merge(blocked):
-                yield Hit(source=src, category=m.category, rule_id=m.rule, action="block", placeholder="", count=1)
+                yield Hit(
+                    source="attachment" if m.embedded else src,
+                    category=m.category,
+                    rule_id=m.rule,
+                    action="block",
+                    placeholder="",
+                    count=1,
+                )
 
     rejected: Final = tuple(blocks())
     if rejected:
@@ -537,6 +647,7 @@ def protect(
         cursor = 0
         for m in matches:
             raw = text[m.start : m.end]
+            origin: Source = "attachment" if m.embedded else source
             alias = (
                 engine.entity_map.get(engine.replacement_key(raw))
                 if m.action == "replace" and m.category not in _MASK_ONLY
@@ -545,10 +656,10 @@ def protect(
             if alias and alias != raw and restore.get(alias, raw) == raw:
                 restore[alias] = raw
                 changes.append((m.start, m.end, alias))
-                key = (source, m.category, m.rule, "[REPLACED]", "replace")
+                key = (origin, m.category, m.rule, "[REPLACED]", "replace")
             else:
                 changes.append((m.start, m.end, "[REDACTED]"))
-                key = (source, m.category, m.rule, "[REDACTED]", "mask")
+                key = (origin, m.category, m.rule, "[REDACTED]", "mask")
             chunks.extend((text[cursor : m.start], changes[-1][2]))
             cursor = m.end
             counts[key] = counts.get(key, 0) + 1

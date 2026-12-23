@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.address_rules import find_addresses
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import (
     mint_internal_classifier_context,
@@ -218,6 +219,28 @@ def test_chinese_identifiers_names_addresses_and_false_positive_exclusions(tmp_p
     _, cached_spans, second_hit = detector.detect_pii_spans(sample)
     assert second_hit is True
     assert cached_spans == spans
+
+
+@pytest.mark.parametrize(
+    ("address", "score"),
+    (
+        ("长安路", 0.85),
+        ("育才胡同", 0.85),
+        ("深圳市 科技 大道", 0.85),
+        ("光明村", 0.8),
+        ("阳光中心", 0.8),
+        ("南京市 阳光 花园", 0.8),
+        ("２３ Green Road", 0.85),
+        ("P.O. Box ٣", 0.85),
+        ("Lindenstraße ３", 0.85),
+        ("12345 Berlin", 0.8),
+    ),
+)
+def test_address_detection_preserves_unnumbered_places_and_unicode_house_numbers(address: str, score: float) -> None:
+    prefix: Final = "请核对报表。\n"
+    assert find_addresses(prefix + address) == (
+        DetectedEntity(len(prefix), len(prefix + address), "STREET_ADDRESS", score),
+    )
 
 
 def test_german_payroll_entities_and_chinese_order_number_isolation() -> None:

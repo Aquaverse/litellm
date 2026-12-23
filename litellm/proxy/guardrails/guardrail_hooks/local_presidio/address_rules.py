@@ -83,21 +83,25 @@ _ZH: Final = r"[一-龥]"
 _ZH_HSPACE: Final = r"[ \t\u00a0\u3000]"
 _ZH_GAP: Final = rf"(?:{_ZH_HSPACE}{{0,2}})"
 _ZH_ADMIN: Final = rf"(?:{_ZH}{{1,6}}(?:自治区|特别行政区|自治州|新区|地区|省|市|(?<!社)区|县|旗|街道|镇|乡))"
-_ZH_ROAD: Final = rf"(?:{_ZH}{{1,8}}(?:大道|街道|路|街|巷|弄|胡同))"
+_ZH_LONG_ROAD_SUFFIX: Final = r"(?:大道|街道|胡同)"
+_ZH_SHORT_ROAD_SUFFIX: Final = r"[路街巷弄]"
+_ZH_ROAD_SUFFIX: Final = rf"(?:{_ZH_LONG_ROAD_SUFFIX}|{_ZH_SHORT_ROAD_SUFFIX})"
+_ZH_ROAD: Final = rf"(?:{_ZH}{{1,8}}{_ZH_ROAD_SUFFIX})"
 _ZH_SPACED_ADMIN: Final = (
     rf"(?:{_ZH}{{1,6}}{_ZH_GAP}(?:自治区|特别行政区|自治州|新区|地区|街道)"
     rf"|{_ZH}{{2,3}}{_ZH_GAP}(?:省|市|(?<!社)区|县|旗|镇|乡)"
     rf"|{_ZH}{{1,6}}(?:省|市|(?<!社)区|县|旗|镇|乡))"
 )
 _ZH_SPACED_ROAD: Final = (
-    rf"(?:{_ZH}{{1,8}}{_ZH_GAP}(?:大道|街道|胡同)|{_ZH}{{2,6}}{_ZH_GAP}(?:路|街|巷|弄)|{_ZH}{{1,8}}(?:路|街|巷|弄))"
+    rf"(?:{_ZH}{{1,8}}{_ZH_GAP}{_ZH_LONG_ROAD_SUFFIX}|{_ZH}{{2,6}}{_ZH_GAP}{_ZH_SHORT_ROAD_SUFFIX}"
+    rf"|{_ZH}{{1,8}}{_ZH_SHORT_ROAD_SUFFIX})"
 )
 _ZH_NUMBER: Final = rf"(?:{_ZH_GAP}\d{{1,5}}(?:[-－]\d{{1,5}})?{_ZH_GAP}号(?:院|楼)?)"
-_ZH_PLACE: Final = rf"(?:{_ZH}{{2,10}}(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场|苑|村|城))"
-_ZH_SPACED_PLACE: Final = (
-    rf"(?:{_ZH}{{2,10}}{_ZH_GAP}(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场)"
-    rf"|{_ZH}{{2,10}}(?:苑|村|城))"
-)
+_ZH_LONG_PLACE_SUFFIX: Final = r"(?:小区|大厦|大楼|广场|中心城|中心|花园|公寓|家园|园区|商场)"
+_ZH_SHORT_PLACE_SUFFIX: Final = r"[苑村城]"
+_ZH_PLACE_SUFFIX: Final = rf"(?:{_ZH_LONG_PLACE_SUFFIX}|{_ZH_SHORT_PLACE_SUFFIX})"
+_ZH_PLACE: Final = rf"(?:{_ZH}{{2,10}}{_ZH_PLACE_SUFFIX})"
+_ZH_SPACED_PLACE: Final = rf"(?:{_ZH}{{2,10}}{_ZH_GAP}{_ZH_LONG_PLACE_SUFFIX}|{_ZH}{{2,10}}{_ZH_SHORT_PLACE_SUFFIX})"
 _ZH_BUILDING: Final = (
     rf"(?:{_ZH_GAP}\d{{1,3}}{_ZH_GAP}(?:栋|幢|座|号楼|楼)"
     rf"(?:{_ZH_GAP}\d{{1,2}}{_ZH_GAP}单元)?(?:{_ZH_GAP}\d{{1,2}}{_ZH_GAP}层)?"
@@ -167,7 +171,7 @@ DE_ADDRESS_TRAILING_LABELS: Final[frozenset[str]] = frozenset(
     }
 )
 
-ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
+_ZH_ROAD_PATTERNS: Final = (
     PatternSpec(
         name="zh_address_with_road",
         regex=rf"(?:{_ZH_ADMIN}){{0,4}}{_ZH_ROAD}(?:{_ZH_NUMBER})?(?:{_ZH_PLACE})?(?:{_ZH_BUILDING})?",
@@ -182,6 +186,8 @@ ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
         ),
         score=0.85,
     ),
+)
+_ZH_PLACE_PATTERNS: Final = (
     PatternSpec(
         name="zh_address_with_place",
         regex=rf"(?:{_ZH_ADMIN}){{0,4}}{_ZH_PLACE}(?:{_ZH_BUILDING})?",
@@ -195,6 +201,8 @@ ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
         ),
         score=0.8,
     ),
+)
+_NUMBERED_ADDRESS_PATTERNS: Final = (
     PatternSpec(
         name="en_street_address",
         regex=_EN_ADDRESS_LEAD + _EN_ADDRESS_STREET + _EN_ADDRESS_UNIT + _EN_ADDRESS_CITY + _EN_ADDRESS_POSTAL,
@@ -203,6 +211,12 @@ ADDRESS_PATTERNS: Final[tuple[PatternSpec, ...]] = (
     PatternSpec(name="en_po_box", regex=r"\b(?:P\.?\s?O\.?\s+Box)\s+\d{1,6}\b", score=0.85),
     PatternSpec(name="de_street_address", regex=_DE_ADDRESS, score=0.85),
     PatternSpec(name="de_postal_city", regex=DE_POSTAL_CITY, score=0.8),
+)
+ADDRESS_PATTERNS: Final = _ZH_ROAD_PATTERNS + _ZH_PLACE_PATTERNS + _NUMBERED_ADDRESS_PATTERNS
+_ADDRESS_GROUPS: Final = (
+    (re.compile(_ZH_ROAD_SUFFIX), _ZH_ROAD_PATTERNS),
+    (re.compile(_ZH_PLACE_SUFFIX), _ZH_PLACE_PATTERNS),
+    (re.compile(r"\d"), _NUMBERED_ADDRESS_PATTERNS),
 )
 
 _ZH_ADDRESS_LEADING_NOISE: Final = "在于到去从往住的是与及或位我你他她它这那哪条讨论研究分析"
@@ -323,10 +337,13 @@ def trim_address_span(
 
 def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
     flags: Final = re.DOTALL | re.MULTILINE
-    for pattern in ADDRESS_PATTERNS:
-        for match in re.finditer(pattern.regex, text, flags):
-            if match.end() > match.start():
-                yield DetectedEntity(match.start(), match.end(), "STREET_ADDRESS", pattern.score)
+    for required, patterns in _ADDRESS_GROUPS:
+        if not required.search(text):
+            continue
+        for pattern in patterns:
+            for match in re.finditer(pattern.regex, text, flags):
+                if match.end() > match.start():
+                    yield DetectedEntity(match.start(), match.end(), "STREET_ADDRESS", pattern.score)
 
 
 def find_addresses(text: str, *, enabled: bool = True) -> tuple[DetectedEntity, ...]:

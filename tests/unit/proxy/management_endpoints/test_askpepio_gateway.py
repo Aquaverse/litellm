@@ -1215,3 +1215,113 @@ def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
     key: Final = f"{marker}BEGIN PRIVATE KEY{marker}\nsample\n{marker}END PRIVATE KEY{marker}"
     policy: Final = Privacy(rules={"SECRET": "off", "PRIVATE_KEY": "block"})
     assert protect((("body", f'password="{key}"'),), policy, Preferences()).blocked
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        ("请联系 王小明。", "请联系 [REDACTED]。"),
+        ("联系人是李华，请联系张三老师。", "联系人是[REDACTED]，请联系[REDACTED]老师。"),
+        ("请联系欧阳明月确认进度。", "请联系[REDACTED]确认进度。"),
+        ("收件人： 赵小兰，姓名: 张伟", "收件人： [REDACTED]，姓名: [REDACTED]"),
+        ("联系我一下，请联系技术支持。", "联系我一下，请联系技术支持。"),
+        ("请将报告发到qa@example.org。", "请将报告发到[REDACTED]。"),
+        ("邮箱地址info@example.org", "邮箱地址[REDACTED]"),
+        ("地址： 上海市浦东新区世纪大道100号 电话：13800001111", "地址： [REDACTED] 电话：[REDACTED]"),
+    ),
+)
+def test_managed_contact_boundaries(source: str, expected: str) -> None:
+    policy: Final = Privacy(scope="all", rules={"PERSON": "mask", "EMAIL": "mask", "ADDRESS": "mask", "PHONE": "mask"})
+    assert protect((("body", source),), policy, Preferences()).texts == (expected,)
+
+
+def test_only_valid_private_ipv4_addresses_trigger_ip_blocks() -> None:
+    policy: Final = Privacy(rules={"IP": "block"})
+    for value in ("10.0.0.256", "192.168.01.1", "172.16.0.999", "172.32.0.1", "110.9.9.9"):
+        assert not protect((("body", value),), policy, Preferences()).blocked
+    for value in ("10.0.0.0", "192.168.0.255", "172.16.1.2:80", "172.31.255.255", "Host 10.1.2.3."):
+        assert protect((("attachment", value),), policy, Preferences()).blocked
+
+
+def test_keyword_overlap_and_repeated_text_keep_each_sources_policy() -> None:
+    policy: Final = Privacy(
+        scope="attachments",
+        keywords=(
+            Keyword(rule_id="prefix", term="星辰"),
+            Keyword(rule_id="project", term="星辰计划"),
+            Keyword(rule_id="literal", term="A+A", match="exact"),
+            Keyword(rule_id="short", term="HR", mandatory=True, action="mask"),
+        ),
+    )
+    text: Final = "星 辰计划 A+A+A a+a webHR HR"
+    result: Final = protect((("body", text), ("attachment", text), ("attachment", text)), policy, Preferences())
+    assert result.texts[0] == "星 辰计划 A+A+A a+a webHR [REDACTED]"
+    assert result.texts[1] == result.texts[2] and result.texts[1].endswith(" [REDACTED] a+a webHR [REDACTED]")
+    assert set(result.restore.values()) == {"星 辰计划"}
+    assert {(hit.source, hit.rule_id, hit.count) for hit in result.hits} == {
+        ("body", "short", 1),
+        ("attachment", "short", 2),
+        ("attachment", "literal", 2),
+        ("attachment", "project", 2),
+    }
+
+
+@pytest.mark.parametrize("name", ("阿依古丽", "禤嘉悦", "张梓涵宇"))
+def test_contact_detection_does_not_require_a_known_surname(name: str) -> None:
+    parts: Final = (("body", f"请联系{name}。"),)
+    assert protect(parts, Privacy(rules={"PERSON": "block"}), Preferences()).blocked
+    assert protect(parts, Privacy(scope="all", rules={"PERSON": "mask"}), Preferences()).texts == (
+        "请联系[REDACTED]。",
+    )
+
+
+def test_address_field_stops_before_the_next_field_without_skipping_a_later_address() -> None:
+    text: Final = "地址：阳光社区 电话：3333 地址：云景公馆"
+    policy: Final = Privacy(scope="all", rules={"ADDRESS": "mask"})
+    assert protect((("body", text),), policy, Preferences()).texts == ("地址：[REDACTED] 电话：3333 地址：[REDACTED]",)
+
+
+@pytest.mark.parametrize("scope", ("user", "attachments", "all"))
+@pytest.mark.parametrize("opted", (False, True))
+def test_file_block_checks_are_independent_of_optional_prose(scope: str, opted: bool) -> None:
+    text: Final = 'Note: <file name="contact.txt">姓名：王小明</file>'
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"PERSON": "block"}})
+    prefs: Final = Preferences(body_opt_in=opted, attachment_opt_in=opted)
+    result: Final = protect((("body", text),), policy, prefs)
+    assert result.blocked and not result.texts and not result.restore
+    assert [(hit.source, hit.category) for hit in result.hits] == [("attachment", "PERSON")]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "protected"),
+    (
+        ("Please contact Alice Woods about the draft.", "Please contact [REDACTED] about the draft."),
+        ("Please contact Alice Monday.", "Please contact [REDACTED] Monday."),
+        ("Please contact Alice QA.", "Please contact [REDACTED] QA."),
+        ("Please contact Alice Jones@example.org.", "Please contact [REDACTED] Jones@example.org."),
+    ),
+)
+def test_local_contact_names_do_not_absorb_dates_acronyms_or_email_addresses(phrase: str, protected: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    policy: Final = Privacy(scope="all", rules={"PERSON": "mask", "EMAIL": "off"})
+    assert protect((("body", phrase),), policy, Preferences(), detector=detector).texts == (protected,)
+
+
+def test_excessive_desktop_file_blocks_are_rejected_before_analysis() -> None:
+    text: Final = '<file name="notes.txt">sample</file>' * 513
+    with pytest.raises(HTTPException, match="too_many_parts"):
+        protect((("body", text),), Privacy(scope="attachments"), Preferences())
+
+
+def test_keyword_normalization_preserves_offsets_and_ascii_word_boundaries() -> None:
+    policy: Final = Privacy(
+        scope="all",
+        rules={"TERM": "mask"},
+        keywords=(Keyword(rule_id="acronym", term="hr"), Keyword(rule_id="accent", term="café")),
+    )
+    parts: Final = (("body", "新ＨＲ，xＨＲ。ＨＲ２"), ("attachment", "Ｈ Ｒ / cafe\u0301 / hrx"))
+    result: Final = protect(parts, policy, Preferences())
+    assert result.texts == ("新[REDACTED]，xＨＲ。ＨＲ２", "[REDACTED] / [REDACTED] / hrx")

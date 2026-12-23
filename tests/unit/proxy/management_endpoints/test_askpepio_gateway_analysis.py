@@ -626,3 +626,47 @@ def test_remote_analysis_never_receives_credential_values_and_retains_name_offse
     assert all("sample" not in request for request in sent)
     masked: Final = result.messages[-1].content
     assert masked.count("[REDACTED]") == 4 and "sample" not in masked and _LABEL not in masked
+
+
+def test_invalid_standalone_results_cannot_bypass_a_block_or_cache_a_miss(sent: list[str]) -> None:
+    policy: Final = Privacy(rules={"PERSON": "block"})
+    question: Final = "bad offsets " + _LABEL
+    with pytest.raises(HTTPException, match="privacy_detector_unavailable"):
+        _run(question, enabled=False, policy=policy)
+    assert _run(question, enabled=False, policy=policy).protected.blocked
+    assert sent.count(question) == 2
+
+
+def test_attachment_scope_covers_desktop_file_blocks_without_sending_optional_prose(sent: list[str]) -> None:
+    note: Final = "Please send a summary to outside@example.org"
+    first: Final = '<file name="星辰计划.txt" mime="text/plain">\ninside@example.org\n</file>'
+    second: Final = '<file name="notes.txt">\n' + _LABEL + "\n</file>"
+    text: Final = "\n\n".join((note, first, second, note))
+    word: Final = Keyword(rule_id="term", term="星辰计划")
+    policy: Final = Privacy(scope="attachments", keywords=(word,))
+    result: Final = _run(text, enabled=False, policy=policy)
+    aliases: Final = {original: alias for alias, original in result.protected.restore.items()}
+    assert set(aliases) == {"星辰计划", "inside@example.org", _LABEL}
+    assert result.messages[-1].content == text.replace("星辰计划", aliases["星辰计划"]).replace(
+        "inside@example.org", aliases["inside@example.org"]
+    ).replace(_LABEL, aliases[_LABEL])
+    assert {h.source for h in result.protected.hits} == {"attachment"}
+    assert sent and all("outside" not in sample for sample in sent)
+    assert _run(text, enabled=False, policy=Privacy(keywords=(word,))).messages[-1].content == text
+
+
+def test_file_markup_never_splits_a_mandatory_check_and_truncated_files_still_get_scanned(sent: list[str]) -> None:
+    text: Final = 'report<file name="notes.txt">\ninside@example.org'
+    rule: Final = Keyword(rule_id="term", term="report<file", action="block")
+    denied: Final = _run(text, enabled=False, policy=Privacy(scope="attachments", keywords=(rule,)))
+    assert denied.protected.blocked and not sent
+    result: Final = _run(text, enabled=False, policy=Privacy(scope="attachments", rules={"EMAIL": "mask"}))
+    assert result.messages[-1].content == text.replace("inside@example.org", "[REDACTED]")
+
+
+@pytest.mark.parametrize("scope", ("attachments", "all"))
+def test_ambiguous_file_boundary_inside_a_credential_never_reaches_remote(sent: list[str], scope: str) -> None:
+    text: Final = '密码是“<file name="notes.txt">' + "private-example" + "</file>”"
+    with pytest.raises(HTTPException, match="ambiguous_attachment"):
+        _run(text, enabled=False, policy=Privacy.model_validate({"scope": scope}))
+    assert not sent

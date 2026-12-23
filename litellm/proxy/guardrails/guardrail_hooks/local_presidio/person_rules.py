@@ -443,6 +443,15 @@ def is_known_contextual_single_name(
     return gender_engine.get_gender(key.split("-", 1)[0]) != "unknown"
 
 
+def _contact_name_end(text: str, end: int, excluded_words: AbstractSet[str]) -> int:
+    tail: Final = _LATIN_NAME_TAIL_RE.match(text, end)
+    if not tail or tail[1].isupper() or is_non_name_token(tail[1], excluded_words):
+        return end
+    if _is_embedded_in_identifier(text, *tail.span(1)) or re.match(r"\.[\w-]", text[tail.end() : tail.end() + 2]):
+        return end
+    return tail.end()
+
+
 def _iter_contextual_latin_names(
     text: str,
     *,
@@ -456,19 +465,15 @@ def _iter_contextual_latin_names(
         before = text[max(0, match.start() - 64) : match.start()]
         german_ctx = allow_de and bool(_DE_MIXED_PERSON_PREFIX_RE.search(before))
         zh_ctx = allow_zh and bool(_ZH_PERSON_INTRO_RE.search(before))
-        other_ctx = (
-            bool(_EN_SINGLE_PERSON_INTRO_RE.search(before))
-            or zh_ctx
-            or bool(_JSON_PERSON_FIELD_PREFIX_RE.search(before))
-        )
+        english_ctx = bool(_EN_SINGLE_PERSON_INTRO_RE.search(before))
+        other_ctx = english_ctx or zh_ctx or bool(_JSON_PERSON_FIELD_PREFIX_RE.search(before))
         if not german_ctx and not other_ctx:
             continue
         if is_known_contextual_single_name(
             name, german_context=german_ctx, excluded_words=excluded_words, detector=detector
         ):
-            yield DetectedEntity(
-                match.start(), match.end(), "PERSON", 0.8, lexicon_validated=True, context_validated=True
-            )
+            end = _contact_name_end(text, match.end(), excluded_words) if english_ctx else match.end()
+            yield DetectedEntity(match.start(), end, "PERSON", 0.8, lexicon_validated=True, context_validated=True)
 
 
 def find_contextual_single_latin_names(
