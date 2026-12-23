@@ -1625,65 +1625,6 @@ EMAIL_FAKE_WORDS: Final[tuple[str, ...]] = (
 
 EMAIL_FAKE_POOL: Final[tuple[str, ...]] = tuple(f"{word}@example.com" for word in EMAIL_FAKE_WORDS)
 
-CN_PUBLIC_EMAIL_PROVIDERS: Final[tuple[str, ...]] = (
-    "qq.com",
-    "163.com",
-    "sina.com",
-    "126.com",
-    "sohu.com",
-    "foxmail.com",
-    "yeah.net",
-    "aliyun.com",
-    "139.com",
-    "189.cn",
-    "wo.cn",
-    "tom.com",
-    "21cn.com",
-    "sina.cn",
-    "vip.qq.com",
-    "vip.163.com",
-    "vip.sina.com",
-)
-
-INTERNATIONAL_PUBLIC_EMAIL_PROVIDERS: Final[tuple[str, ...]] = (
-    "gmail.com",
-    "outlook.com",
-    "yahoo.com",
-    "icloud.com",
-    "protonmail.com",
-    "aol.com",
-    "gmx.com",
-    "web.de",
-    "mail.com",
-    "zoho.com",
-    "googlemail.com",
-    "fastmail.com",
-    "live.com",
-    "hotmail.com",
-    "msn.com",
-    "ymail.com",
-    "me.com",
-    "mac.com",
-    "proton.me",
-    "tuta.com",
-    "tutanota.com",
-    "gmx.de",
-    "hey.com",
-    "hushmail.com",
-    "yandex.com",
-    "yandex.ru",
-    "mail.ru",
-    "rambler.ru",
-    "naver.com",
-    "daum.net",
-    "hanmail.net",
-    "yahoo.co.jp",
-)
-
-PUBLIC_EMAIL_PROVIDER_DOMAINS: Final[frozenset[str]] = frozenset(
-    CN_PUBLIC_EMAIL_PROVIDERS + INTERNATIONAL_PUBLIC_EMAIL_PROVIDERS
-)
-
 OTHER_FAKE_POOL: Final[Mapping[str, Mapping[str, tuple[str, ...]]]] = MappingProxyType(
     {
         "en": MappingProxyType(

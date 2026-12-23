@@ -286,6 +286,56 @@ def test_surrogate_generators_produce_format_valid_non_colliding_fakes() -> None
     assert restored == text
 
 
+def test_email_aliases_use_reserved_domains_and_preserve_domain_groups_across_turns() -> None:
+    addresses: Final = ("user12345678@gamil.com", "second@GAMIL.COM", "third@gmail.com", "fourth@private.example")
+    first: Final = ConversationAnonymizer(addresses)
+    first.register(addresses[0], ((0, len(addresses[0]), "EMAIL_ADDRESS", 1.0),), "en")
+    resumed: Final = ConversationAnonymizer.from_state_dict(first.to_state_dict())
+    for address in addresses:
+        resumed.register(address, ((0, len(address), "EMAIL_ADDRESS", 1.0),), "en")
+    aliases: Final = tuple(resumed.replace(addr) for addr in addresses)
+    domains: Final = tuple(alias.split("@")[1] for alias in aliases)
+    assert aliases[0] == first.replace(addresses[0])
+    assert domains[0] == domains[1] and len(set(domains)) == 3
+    assert all(domain == "example.com" or domain.endswith(".example.com") for domain in domains)
+    assert restore_sensitive_text(", ".join(aliases), resumed.restore_map()) == ", ".join(addresses)
+
+
+def test_resumed_session_replaces_legacy_email_domains_without_resetting_other_aliases() -> None:
+    address: Final = "reader@gamil.com"
+    session: Final = ConversationAnonymizer.from_state_dict(
+        {
+            "email_domain_map": {"gamil.com": "gamil.com"},
+            "entity_map": {address: "sample@gamil.com", "Alice": "Maya"},
+            "entity_types": {address: "EMAIL_ADDRESS", "Alice": "PERSON"},
+        }
+    )
+    masked: Final = session.replace(f"Alice <{address}>")
+    assert masked.startswith("Maya <") and "gamil.com" not in masked
+    assert restore_sensitive_text(masked, session.restore_map()) == f"Alice <{address}>"
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_chinese_contact_labels_protect_nonstandard_phone_but_leave_order_numbers_alone(remote: bool) -> None:
+    analyzer: Final = (
+        RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.com",
+            http_client=HTTPHandler(
+                client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[])))
+            ),
+        )
+        if remote
+        else RegexFallbackAnalyzer()
+    )
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=analyzer)
+    text: Final = "请给user12345678@gamil.com发邮件，让他联系我的手机号，12400001111。订单号，12400002222"
+    _, spans, _ = detector.detect_pii_spans(text)
+    assert {(text[start:end], kind) for start, end, kind, _ in spans} == {
+        ("user12345678@gamil.com", "EMAIL_ADDRESS"),
+        ("12400001111", "PHONE_NUMBER"),
+    }
+
+
 def _first_message_text(data: Mapping[str, object]) -> str:
     messages: Final = data["messages"]
     assert isinstance(messages, list)

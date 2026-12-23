@@ -762,6 +762,22 @@ def test_client_choice_only_controls_optional_parts(on: bool) -> None:
     assert protect((("body", email),), Privacy(rules={"EMAIL": "block"}), prefs).blocked
 
 
+@pytest.mark.parametrize("space", ["", " "])
+def test_opted_in_chinese_mail_request_round_trips_only_the_contact_details(space: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    email: Final = "user12345678@gamil.com"
+    phone: Final = "12400001111"
+    prompt: Final = f"请给{space}{email}{space}发邮件，让他尽快联系我的手机号，{phone}"
+    result: Final = protect((("body", prompt),), Privacy(scope="user"), Preferences(body_opt_in=True))
+    aliases: Final = {raw: alias for alias, raw in result.restore.items()}
+    assert set(aliases) == {email, phone}
+    assert result.texts == (prompt.replace(email, aliases[email]).replace(phone, aliases[phone]),)
+    assert "gamil.com" not in result.texts[0] and phone not in result.texts[0]
+    reply: Final = f"收件人是 **{aliases[email]}**，联系电话是 {aliases[phone]}。"
+    assert restore_sensitive_text(reply, result.restore) == f"收件人是 **{email}**，联系电话是 {phone}。"
+
+
 def test_overlapping_term_cannot_survive_in_the_domain_of_an_email_alias() -> None:
     policy: Final = Privacy(scope="all", keywords=(Keyword(term="example.org", rule_id="domain"),))
     result: Final = protect((("body", "one@example.org"),), policy, Preferences())

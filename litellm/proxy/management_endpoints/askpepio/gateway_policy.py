@@ -55,7 +55,10 @@ _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
 _CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType({kind: cat for cat, kind in _ENTITIES.items()})
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
-        "EMAIL": re.compile(r"[\w.+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,}"),
+        "EMAIL": re.compile(
+            r"(?:(?:请|麻烦)?(?:转发给|发送给|发给|给|联系|邮箱是|收件人是)(?=[a-zA-Z0-9]))?"
+            r"(?P<email>[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,})"
+        ),
         "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
         "PERSON": re.compile(r"(?:(?<=联系)|(?<=姓名[：:])|(?<=收件人[：:]))[\u4e00-\u9fff]{2,4}(?=[，,。；;\s]|$)"),
         "ID": re.compile(CN_ID_PATTERN.regex),
@@ -269,7 +272,8 @@ def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
                 for m in pattern.finditer(text):
                     if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
                         continue
-                    yield Match(m.start(), m.end(), cat, cat, action)
+                    start, end = m.span("email") if cat == "EMAIL" else m.span()
+                    yield Match(start, end, cat, cat, action)
         secret: Final = policy.mode("SECRET")
         if secret == "block" or (enabled and secret != "off"):
             for item in find_execution_secrets(text):

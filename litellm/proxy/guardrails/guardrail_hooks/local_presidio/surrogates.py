@@ -20,14 +20,12 @@ from .address_rules import (
 )
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
-    CN_PUBLIC_EMAIL_PROVIDERS,
     COMMON_LATIN_SURNAMES,
     DE_FAKE_LAST_NAMES,
     EMAIL_FAKE_WORDS,
     FAKE_LAST_NAMES,
     FREEFORM_PII_TYPES,
     GENDER_FAKE_POOL,
-    INTERNATIONAL_PUBLIC_EMAIL_PROVIDERS,
     IRREVERSIBLE_ENTITY_TYPES,
     OTHER_FAKE_POOL,
     name_lexicon_key,
@@ -568,13 +566,6 @@ def stable_changed_digits(seed: str, original: str, hmac_key: bytes = _DEFAULT_H
     return "".join(result)
 
 
-def public_email_provider_target(domain: str) -> str:
-    for providers in (CN_PUBLIC_EMAIL_PROVIDERS, INTERNATIONAL_PUBLIC_EMAIL_PROVIDERS):
-        if domain in providers:
-            return providers[(providers.index(domain) + 1) % len(providers)]
-    return ""
-
-
 def _fake_email_local(n: int, original: str, hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
     local: Final = original.rsplit("@", 1)[0] if "@" in original else original
     main, plus, _tag = local.partition("+")
@@ -979,7 +970,7 @@ class ConversationAnonymizer:
         existing: Final = self.email_domain_map.get(source)
         if existing:
             return existing
-        target: Final = public_email_provider_target(source) or source
+        target: Final = f"mail{len(self.email_domain_map) + 1}.example.com"
         self.email_domain_map[source] = target
         return target
 
@@ -1254,7 +1245,14 @@ class ConversationAnonymizer:
         inst.suffixed.update(str_set("suffixed"))
         inst.first_name_map.update(str_dict("first_name_map"))
         inst.last_name_map.update(str_dict("last_name_map"))
-        inst.email_domain_map.update(str_dict("email_domain_map"))
+        domains: Final = str_dict("email_domain_map")
+        if all(re.fullmatch(r"mail[0-9]+\.example\.com", target) for target in domains.values()):
+            inst.email_domain_map.update(domains)
+        else:
+            for original, kind in inst.entity_types.items():
+                if kind == "EMAIL_ADDRESS":
+                    inst.entity_map.pop(original, None)
+                    inst._register_other(original, kind, inst.entity_languages.get(original, "en"))
         return inst
 
 

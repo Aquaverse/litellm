@@ -106,8 +106,11 @@ PHONE_PATTERN: Final = PatternSpec(
 )
 EMAIL_PATTERN: Final = PatternSpec(
     name="general_email_pattern",
-    regex=r"(?i)[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b",
+    regex=r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![a-zA-Z0-9_])",
     score=1.0,
+)
+_LABELED_MOBILE_RE: Final = re.compile(
+    r"(?:手机(?:号码?)?|电话(?:号码?)?)\s*(?:是|为)?\s*[:：,，]?\s*(1\d{10})(?![A-Za-z0-9_@])"
 )
 CN_ID_PATTERN: Final = PatternSpec(
     name="cn_id_card_pattern",
@@ -1789,6 +1792,14 @@ class PiiDetector:
         if name_lines and "PERSON" in cfg.entities:
             collected.extend(DetectedEntity(*match.span(1), "PERSON", 0.85) for match in _NAME_LINE.finditer(text))
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
+        if "PHONE_NUMBER" in cfg.entities:
+            collected.extend(DetectedEntity(*m.span(1), "PHONE_NUMBER", 1.0) for m in _LABELED_MOBILE_RE.finditer(text))
+        if is_remote_engine and "EMAIL_ADDRESS" in cfg.entities and "@" in text:
+            collected.extend(
+                DetectedEntity(*m.span(), "EMAIL_ADDRESS", 1.0)
+                for m in re.finditer(EMAIL_PATTERN.regex, text)
+                if CJK_CHAR_RE.match(text, m.end())
+            )
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:
