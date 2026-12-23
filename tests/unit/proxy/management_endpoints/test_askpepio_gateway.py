@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, MutableSequence
 from typing import Final
 
@@ -1433,7 +1434,8 @@ def test_gmail_login_replaces_only_the_address_without_appending_instructions(re
     )
     result, sent, _ = protect_chat(messages, None, ("body",) * len(messages), Privacy(scope="all"), Preferences())
     (alias,) = result.restore
-    assert alias and "@" not in alias and "reader" not in alias and not any(c.isspace() for c in alias)
+    assert re.fullmatch(r"[a-z]+\.[a-z]+\d{2}\+[a-z]+@gmail\.example\.com", alias)
+    assert "reader" not in alias and "tag" not in alias
     assert result.texts == tuple(m.content.replace(address, alias) for m in messages)
     assert tuple(m.content for m in sent) == result.texts
     assert tuple(m.role for m in sent) == tuple(m.role for m in messages)
@@ -1460,9 +1462,25 @@ def test_mixed_mailboxes_use_distinct_reversible_aliases_without_provider_notes(
     aliases: Final = sent[0].content.split(" ")
     assert tuple(result.restore.values()) == addresses
     assert tuple(aliases) == tuple(result.restore)
-    assert all(alias.endswith(".example.com") for alias in aliases[:3])
-    assert all("@" not in alias for alias in aliases[3:])
+    domains: Final = tuple(alias.split("@")[1] for alias in aliases)
+    assert all(re.fullmatch(r"mail\d+\.example\.com", domain) for domain in domains[:3])
+    assert domains[3:] == ("gmail.example.com", "gmail.example.com")
+    assert len(set(aliases)) == len(addresses)
     assert restore_sensitive_text(sent[0].content, result.restore) == prompt
+
+
+def test_reversible_enterprise_terms_use_readable_aliases_alongside_contacts() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    term: Final = "星辰计划"
+    policy: Final = Privacy(scope="all", keywords=(Keyword(rule_id="project", term=term),))
+    prompt: Final = f"{term}，联系人：张三，邮箱 reader@gmail.com，电话：13800001111。"
+    result: Final = protect((("body", prompt), ("attachment", term)), policy, Preferences())
+    body, term_alias = result.texts
+    assert re.fullmatch(r"[\u4e00-\u9fff]+", term_alias) and body.startswith(term_alias)
+    assert set(result.restore.values()) == {term, "张三", "reader@gmail.com", "13800001111"}
+    assert all(original not in body for original in result.restore.values())
+    assert restore_sensitive_text(body, result.restore) == prompt
 
 
 @pytest.mark.parametrize("action", ("mask", "block", "off"))
@@ -1798,7 +1816,7 @@ def test_tool_access_cannot_export_enterprise_terms_or_override_deployment_polic
 
 
 @pytest.mark.asyncio
-async def test_gmail_placeholder_round_trips_across_tool_fragments_then_appears_in_final_notice() -> None:
+async def test_gmail_address_round_trips_across_tool_fragments_then_appears_in_final_notice() -> None:
     import json
     from itertools import chain
 
@@ -1806,7 +1824,7 @@ async def test_gmail_placeholder_round_trips_across_tool_fragments_then_appears_
 
     email: Final = "alice.qa39+tag@GMAIL.com"
     managed, alias = _managed_reply(email, key="active", ui=True)
-    assert alias.startswith("[GMAIL_") and alias.endswith("]")
+    assert alias.endswith("@gmail.example.com") and "alice" not in alias
     args: Final = json.dumps({"to": alias})
     split: Final = args.index(alias) + len(alias) // 2
     deltas: Final = await _managed_deltas(

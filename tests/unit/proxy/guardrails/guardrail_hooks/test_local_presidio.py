@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 from collections.abc import AsyncGenerator, Mapping, Sequence
+from ipaddress import IPv4Interface
 from pathlib import Path
 from typing import Final
 
@@ -309,6 +311,17 @@ def test_surrogate_generators_produce_format_valid_non_colliding_fakes() -> None
     assert restored == text
 
 
+def test_large_ip_batches_keep_distinct_reversible_ipv4_addresses_and_prefixes() -> None:
+    session: Final = ConversationAnonymizer()
+    addresses: Final = tuple(f"10.1.{n // 256}.{n % 256}/24" for n in range(800))
+    for address in addresses:
+        session.register(address, ((0, len(address), "IP_ADDRESS", 1.0),), "en")
+    aliases: Final = session.restore_map()
+    assert tuple(aliases.values()) == addresses
+    assert all(IPv4Interface(alias).network.prefixlen == 24 for alias in aliases)
+    assert restore_sensitive_text(session.replace(addresses[-1]), aliases) == addresses[-1]
+
+
 def test_email_aliases_use_reserved_domains_and_preserve_domain_groups_across_turns() -> None:
     addresses: Final = ("user12345678@gamil.com", "second@GAMIL.COM", "third@other.example", "fourth@private.example")
     first: Final = ConversationAnonymizer(addresses)
@@ -340,7 +353,8 @@ async def test_gmail_replacement_only_changes_the_address_and_round_trips_across
         return messages[0]["content"], messages[1]["content"]
 
     alias, first = await turn(f"Help me sign in with {email}")
-    assert alias and "@" not in alias and "reader" not in alias and not any(c.isspace() for c in alias)
+    assert re.fullmatch(r"[a-z]+\.[a-z]+\d{2}@gmail\.example\.com", alias)
+    assert "reader" not in alias and "39" not in alias
     assert first == f"Help me sign in with {alias}"
     assert await turn(email) == (alias, alias)
     _, structured = await turn(json.dumps({"email": email}))
@@ -350,7 +364,7 @@ async def test_gmail_replacement_only_changes_the_address_and_round_trips_across
 
 
 @pytest.mark.asyncio
-async def test_gmail_stream_restores_only_the_complete_token_issued_for_this_request() -> None:
+async def test_gmail_stream_restores_only_complete_email_addresses() -> None:
     guard: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true"),
         dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
@@ -363,11 +377,15 @@ async def test_gmail_stream_restores_only_the_complete_token_issued_for_this_req
         "messages": [{"role": "user", "content": email}],
     }
     await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
-    token: Final = _first_message_text(request)
-    assert guard.stream_restore_map_for_request(request) == {token: email}
+    alias: Final = _first_message_text(request)
+    assert guard.stream_restore_map_for_request(request) == {alias: email}
+    unrelated: Final = f"{alias[:-1]} / extra+{alias} / {alias}.invalid / {alias}x / example.com"
+    reply: Final = f"发送到{alias}。{unrelated} / {alias}."
+    expected: Final = f"发送到{email}。{unrelated} / {email}."
+    assert restore_sensitive_text(reply, {alias: email}) == expected
 
     async def chunks() -> AsyncGenerator[object, None]:
-        for char in f"{token} / {token[:-1]} / example.com":
+        for char in reply:
             yield {"choices": [{"index": 0, "delta": {"content": char}}]}
         yield {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}]}
 
@@ -376,25 +394,41 @@ async def test_gmail_stream_restores_only_the_complete_token_issued_for_this_req
         async for chunk in guard.async_post_call_streaming_iterator_hook(auth, chunks(), request)
         if isinstance(chunk, dict)
     ]
-    assert "".join(output) == f"{email} / {token[:-1]} / example.com"
+    assert "".join(output) == expected
     assert guard.stream_restore_map_for_request(request) == {}
 
 
-def test_cached_gmail_addresses_get_private_tokens_without_replacing_other_session_aliases() -> None:
+@pytest.mark.parametrize("local", ["awesome", "a", "reader+sunshine", "ab." * 20 + "test"])
+def test_email_alias_uses_a_different_bounded_local_part(local: str) -> None:
+    address: Final = f"{local}@private.example"
+    session: Final = ConversationAnonymizer()
+    session.register(address, ((0, len(address), "EMAIL_ADDRESS", 1.0),), "en")
+    alias: Final = session.replace(address)
+    username, domain = alias.split("@")
+    assert 1 <= len(username) <= 64 and username.split("+")[0] != local.split("+")[0]
+    assert "+sunshine" not in username
+    assert domain.endswith(".example.com")
+    assert restore_sensitive_text(alias, session.restore_map()) == address
+
+
+def test_cached_gmail_tokens_become_restore_only_across_session_reloads() -> None:
     address: Final = "reader+tag@GMAIL.com"
+    legacy: Final = "[GMAIL_0123456789abcdef0123_0]"
     session: Final = ConversationAnonymizer.from_state_dict(
         {
-            "email_domain_map": {"gmail.com": "mail1.example.com", "private.example": "mail2.example.com"},
-            "entity_map": {address: "sample@mail1.example.com", "staff@private.example": "other@mail2.example.com"},
+            "email_domain_map": {"private.example": "mail2.example.com"},
+            "entity_map": {address: legacy, "staff@private.example": "other@mail2.example.com"},
             "entity_types": {address: "EMAIL_ADDRESS", "staff@private.example": "EMAIL_ADDRESS"},
         }
     )
-    token: Final = session.replace(address)
-    assert token and "@" not in token and "reader" not in token
-    resumed: Final = ConversationAnonymizer.from_state_dict(session.to_state_dict())
-    assert resumed.replace(address) == token
+    alias: Final = session.replace(address)
+    assert re.fullmatch(r"[a-z]+\+[a-z]+@gmail\.example\.com", alias)
+    resumed: Final = ConversationAnonymizer.from_state_dict(session.snapshot().to_state_dict())
+    assert resumed.replace(address) == alias
     assert resumed.replace("staff@private.example") == "other@mail2.example.com"
-    assert restore_sensitive_text(f"{token}, example.com", resumed.restore_map()) == f"{address}, example.com"
+    assert restore_sensitive_text(f"{legacy}, {alias}, example.com", resumed.restore_map()) == (
+        f"{address}, {address}, example.com"
+    )
 
 
 def test_resumed_session_replaces_legacy_email_domains_without_resetting_other_aliases() -> None:

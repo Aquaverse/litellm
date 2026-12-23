@@ -239,6 +239,18 @@ def _shift_ranges_in_gap(
             target.append((p_start + delta, p_end + delta))
 
 
+def _is_embedded_alias(match: re.Match[str], key: str, left_context: str = "") -> bool:
+    left: Final = match.string[match.start() - 1] if match.start() else left_context[-1:]
+    right: Final = match.string[match.end() : match.end() + 1]
+    if is_latin_token_char(left) or is_latin_token_char(right):
+        return True
+    return "@" in key and (
+        left in (".", "+", "-", "%", "@")
+        or right in ("+", "-", "%", "@")
+        or (right == "." and is_latin_token_char(match.string[match.end() + 1 : match.end() + 2]))
+    )
+
+
 def _restore_text_with_hits(
     text: str,
     restore_map: Mapping[str, str],
@@ -264,12 +276,15 @@ def _restore_text_with_hits(
         idx = match.lastindex
         if idx is None or overlaps_ranges(m_start, m_end, protected_ranges):
             continue
+        key = keys[idx - 1]
+        if "@" in key and _is_embedded_alias(match, key, left_context):
+            continue
         gap = text[cursor:m_start]
         if protected_ranges:
             _shift_ranges_in_gap(protected_ranges, cursor, m_start, out_len - cursor, step2_protected)
         pieces.append(gap)
         out_len += len(gap)
-        repl = restore_map[keys[idx - 1]]
+        repl = restore_map[key]
         pieces.append(repl)
         step2_protected.append((out_len, out_len + len(repl)))
         out_len += len(repl)
@@ -362,13 +377,7 @@ def _restore_arguments_with_hits(arguments: str, restore: Mapping[str, str]) -> 
         if match.lastindex is None:
             return match[0]
         key: Final = keys[match.lastindex - 1]
-        left: Final = match.string[match.start() - 1] if match.start() else ""
-        right: Final = match.string[match.end() : match.end() + 1]
-        if is_latin_token_char(left) or is_latin_token_char(right):
-            return match[0]
-        if "@" in key and (left in (".", "+", "-", "%", "@") or right in ("+", "-", "%", "@")):
-            return match[0]
-        if "@" in key and right == "." and is_latin_token_char(match.string[match.end() + 1 : match.end() + 2]):
+        if _is_embedded_alias(match, key):
             return match[0]
         hits += 1  # rebind-ok: tally authorized matches independently of JSON escaping
         return restore[key]
@@ -753,7 +762,7 @@ def _scan_fake_suffix_lengths(text: str, restore_map: Mapping[str, str]) -> tupl
         core = fake_val.strip()
         if text.endswith(core):
             longest_complete = max(longest_complete, len(core))
-            if restore_key_needs_right_boundary(core):
+            if "@" in core or restore_key_needs_right_boundary(core):
                 longest_boundary_complete = max(longest_boundary_complete, len(core))
         if restore_key_allows_bare_possessive_s(core) and text.endswith(core + "s"):
             longest_boundary_complete = max(longest_boundary_complete, len(core) + 1)
@@ -1094,9 +1103,16 @@ def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]
     )
     # Keep up to 16 words (each at most 5 letters plus 4 separators) to reject longer numbers.
     spoken: Final = _SPOKEN_PREFIX.search(text, max(0, len(text) - (4 + 16 * 9)))
-    if spoken and any(key.startswith("+") for key in restore_map):
-        return max(base, len(spoken[0]))
-    return base
+    hold: Final = max(base, len(spoken[0])) if spoken and any(key.startswith("+") for key in restore_map) else base
+    end: Final = len(text) - hold
+    if "@" not in text or not end:
+        return hold
+    # A pending character may extend the address, including after a period.
+    domain_end: Final = end - int(text[end - 1] == ".")
+    longest: Final = max(
+        (len(key) for key in restore_map if "@" in key and text.endswith(key, 0, domain_end)), default=0
+    )
+    return len(text) - domain_end + longest if longest else hold
 
 
 def _restore_streaming_segment(
