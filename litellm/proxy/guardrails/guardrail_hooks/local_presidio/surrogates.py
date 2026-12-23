@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date, timedelta
@@ -986,6 +987,11 @@ class ConversationAnonymizer:
         if entity_type == "CREDIT_CARD":
             self.allocator.block((original,))
         if entity_type == "EMAIL_ADDRESS":
+            if original.lower().endswith("@gmail.com"):
+                self.entity_map[original] = self.allocator.allocate(
+                    "GMAIL", lambda n: f"[GMAIL_{secrets.token_hex(10)}_{n}]"
+                )
+                return
             domain: Final = self._email_domain(original)
             self.entity_map[original] = self.allocator.allocate(
                 "EMAIL_ADDRESS",
@@ -1255,13 +1261,19 @@ class ConversationAnonymizer:
                 inst.entity_map.pop(source)
                 inst._register_other(source, "CREDIT_CARD", inst.entity_languages.get(source, "en"))
         domains: Final = str_dict("email_domain_map")
-        if all(re.fullmatch(r"mail[0-9]+\.example\.com", target) for target in domains.values()):
+        valid_domains: Final = all(re.fullmatch(r"mail[0-9]+\.example\.com", target) for target in domains.values())
+        if valid_domains:
             inst.email_domain_map.update(domains)
-        else:
-            for original, kind in inst.entity_types.items():
-                if kind == "EMAIL_ADDRESS":
-                    inst.entity_map.pop(original, None)
-                    inst._register_other(original, kind, inst.entity_languages.get(original, "en"))
+        for original, kind in inst.entity_types.items():
+            if kind != "EMAIL_ADDRESS":
+                continue
+            if original.lower().endswith("@gmail.com"):
+                if re.fullmatch(r"\[GMAIL_[0-9a-f]{20}_\d+\]", inst.entity_map.get(original, "")):
+                    continue
+            elif valid_domains:
+                continue
+            inst.entity_map.pop(original, None)
+            inst._register_other(original, kind, inst.entity_languages.get(original, "en"))
         return inst
 
 

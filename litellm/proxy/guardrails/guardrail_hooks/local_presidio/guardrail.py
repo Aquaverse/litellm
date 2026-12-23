@@ -90,7 +90,6 @@ from .notices import (
     notice_value_fingerprint,
     pick_notice_lang,
     range_is_within_any,
-    with_gmail_alias_context,
 )
 from .pdf_processor import enforce_multimodal_admission, finalize_pdf_jobs, prepare_pdf_jobs
 from .protocol_adapter import (
@@ -226,20 +225,13 @@ def _replace_single_segment(
     anonymizer: ConversationAnonymizer,
     policy: EffectiveRequestPolicy | None,
     *,
-    latest_user_idx: int,
     apply_map_to_other_roles: bool = True,
 ) -> tuple[str, tuple[str, ...]]:
     if not seg.analyze:
         return (anonymizer.replace(seg.text, ()), ()) if apply_map_to_other_roles else (seg.text, ())
-    masked, actions = (
-        apply_segment_with_policy(seg, anonymizer=anonymizer, policy=policy)
-        if policy is not None and policy.enabled
-        else (anonymizer.replace(seg.text, seg.spans), ())
-    )
-    if seg.role == "user" and seg.msg_index == latest_user_idx >= 0 and masked != seg.text:
-        emails: Final = (seg.text[start:end] for start, end, kind, _ in seg.spans if kind == "EMAIL_ADDRESS")
-        return with_gmail_alias_context(masked, emails, anonymizer), actions
-    return masked, actions
+    if policy is not None and policy.enabled:
+        return apply_segment_with_policy(seg, anonymizer=anonymizer, policy=policy)
+    return anonymizer.replace(seg.text, seg.spans), ()
 
 
 def _store_receipt_in_metadata(
@@ -623,7 +615,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
         image_jobs: Sequence[ImageJob],
         image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
         *,
-        latest_user_idx: int,
         policy: EffectiveRequestPolicy | None = None,
     ) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
         expected_img_regions: Final = _populate_image_job_edits(anonymizer, image_jobs, image_segments)
@@ -644,7 +635,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 seg,
                 anonymizer,
                 policy,
-                latest_user_idx=latest_user_idx,
                 apply_map_to_other_roles=self._config.apply_map_to_other_roles,
             )
             if used_actions:
@@ -815,7 +805,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             no_retention=effective_no_retention,
             policy=snap.effective_policy,
         )
-        latest_user_idx: Final = latest_direct_user_index(as_object_list(kwargs.get("messages")) or ())
         for seg in view.segments:
             if seg.setter is None:
                 continue
@@ -823,7 +812,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 seg,
                 anonymizer,
                 snap.effective_policy,
-                latest_user_idx=latest_user_idx,
                 apply_map_to_other_roles=self._config.apply_map_to_other_roles,
             )
             if new_text != seg.text:
@@ -1181,7 +1169,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             all_segments,
             image_jobs,
             image_segments,
-            latest_user_idx=latest_direct_user_index(messages),
             policy=policy,
         )
         pdf_paths: Final[tuple[str, ...]] = (
