@@ -235,6 +235,9 @@ async def test_tiered_policy_blocks_unauthorized_relaxations_and_forbidden_recip
     for bad_override, expected_frag in (
         ({"level_actions": {"L3": "allow_raw"}}, "L3_RESTRICTED"),
         ({"level_actions": {"L4": "pseudonymize"}}, "L4 execution secret"),
+        ({"rules": [{"category": "API_KEY", "action": "allow_raw"}]}, "L4 execution secret"),
+        ({"rules": [{"category": "OTP", "action": "pseudonymize"}]}, "L4 execution secret"),
+        ({"rules": [{"category": "SECRET", "action": "partial_mask"}]}, "L4 execution secret"),
         ({"local_only": False}, "LocalOnly"),
         ({"allow_ui_restore": True}, "UI restoration"),
         ({"confirm_risk_bypass": True}, "Personal risk confirmation"),

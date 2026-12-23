@@ -829,7 +829,6 @@ def _fallback_other_entity_value(entity_type: str, n: int, original: str, lang: 
         "US_DRIVER_LICENSE": f"D{1000000 + n:07d}",
         "DE_TAX_ID": f"{70000000000 + n:011d}",
         "DE_SV_NUMBER": f"{70000000 + n:08d}A{100 + n:03d}",
-        "DE_BIRTHDATE": f"01.01.{1950 + (n % 50):04d}",
     }
     if entity_type in formatted:
         return formatted[entity_type]
@@ -864,6 +863,14 @@ def fake_other_value(
         return f"wx_contact_{n + 1:06d}"
     if entity_type == "ORGANIZATION":
         return fake_organization(original, lang, n)
+    if entity_type in {"DATE_OF_BIRTH", "DE_BIRTHDATE"}:
+        seed: Final = hmac.digest(hmac_key, f"birthdate:{original}".encode(), "sha256")
+        fake: Final = date(1950, 1, 1) + timedelta(days=(int.from_bytes(seed[:4], "big") + n) % 21915)
+        if "年" in original:
+            return f"{fake.year}年{fake.month}月{fake.day}日"
+        if "." in original:
+            return fake.strftime("%d.%m.%Y")
+        return fake.strftime("%Y/%m/%d") if "/" in original else fake.isoformat()
     pool: Final = OTHER_FAKE_POOL.get(lang, OTHER_FAKE_POOL["en"]).get(entity_type)
     if pool:
         return _value_from_numeric_pool(pool, n)

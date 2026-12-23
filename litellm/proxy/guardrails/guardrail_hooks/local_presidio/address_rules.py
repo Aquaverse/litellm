@@ -108,6 +108,9 @@ _ZH_BUILDING: Final = (
     rf"(?:{_ZH_GAP}\d{{1,5}}{_ZH_GAP}(?:室|号房))?"
     rf"|{_ZH_GAP}\d{{1,2}}{_ZH_GAP}单元(?:{_ZH_GAP}\d{{1,5}}{_ZH_GAP}(?:室|号房))?)"
 )
+_ZH_UNIT_ROOM_RE: Final = re.compile(
+    rf"(?<=单元){_ZH_GAP}\d{{3,4}}(?=$|[\s，。！？；、,;!?）)\"”’]|[.](?!\d)|即可|请|收件)"
+)
 
 _EN_STREET_WORD: Final = r"(?:Street|Avenue|Road|Boulevard|Lane|Drive|Court|Way|Place|Terrace|Highway|Parkway)"
 _EN_STREET_ABBR: Final = r"(?:St|Ave|Rd|Blvd|Ln|Dr|Ct|Pl|Hwy|Pkwy)"
@@ -272,6 +275,8 @@ def is_non_address_word(
     extra_excluded: AbstractSet[str] = frozenset(),
 ) -> bool:
     span: Final = text[start:end]
+    if span.strip().casefold() == "address":
+        return True
     if _ZH_ADDRESS_HARD_SIGNAL.search(span):
         return False
     compact_span: Final = _ZH_HSPACE_RUN_RE.sub("", span)
@@ -291,6 +296,11 @@ def _trim_de_trailing_labels(text: str, start: int, end: int) -> int:
         if not tail or tail.group(1) not in DE_ADDRESS_TRAILING_LABELS:
             return current_end
         current_end = start + tail.start()
+
+
+def _unit_room_end(text: str, end: int) -> int:
+    match: Final = _ZH_UNIT_ROOM_RE.match(text, end)
+    return match.end() if match else end
 
 
 def trim_address_span(
@@ -332,7 +342,7 @@ def trim_address_span(
         return cur_start, cur_start
     if is_non_address_word(text, cur_start, trimmed_end, extra_excluded):
         return cur_start, cur_start
-    return cur_start, trimmed_end
+    return cur_start, _unit_room_end(text, trimmed_end)
 
 
 def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
@@ -343,7 +353,9 @@ def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
         for pattern in patterns:
             for match in re.finditer(pattern.regex, text, flags):
                 if match.end() > match.start():
-                    yield DetectedEntity(match.start(), match.end(), "STREET_ADDRESS", pattern.score)
+                    yield DetectedEntity(
+                        match.start(), _unit_room_end(text, match.end()), "STREET_ADDRESS", pattern.score
+                    )
 
 
 def find_addresses(text: str, *, enabled: bool = True) -> tuple[DetectedEntity, ...]:

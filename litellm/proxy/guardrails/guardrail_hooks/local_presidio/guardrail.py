@@ -36,10 +36,12 @@ from .config import LocalPresidioConfig
 from .dual_check import (
     DualCheckEngine,
     enforce_local_only_boundaries,
+    ensure_credentials_isolated,
     verify_internal_context_or_raise,
 )
 from .errors import (
     AuditWriteFailure,
+    L4IsolationFailure,
     PolicyRelaxationFailure,
     RecipientPolicyViolationError,
     RecipientPolicyViolationFailure,
@@ -105,7 +107,13 @@ from .recipient_policy import (
     evaluate_recipient_compliance,
     extract_privacy_constraints,
 )
-from .recognizers import PiiDetector, catalog_metadata_ranges, overlaps_ranges
+from .recognizers import (
+    PiiDetector,
+    catalog_metadata_ranges,
+    find_execution_secrets,
+    overlaps_ranges,
+    remote_analysis_budget,
+)
 from .restorer import (
     append_notice_to_response,
     attach_privacy_receipt,
@@ -1046,6 +1054,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
         skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
         image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(messages, skip_pdf_ids)
+        if any(find_execution_secrets(seg.text) for seg in chain(ocr_only_segments, pdf_segments)):
+            raise_guardrail_blocked(L4IsolationFailure("Credential detected in extracted attachment"))
 
         view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
         raw_session_key: Final = (
@@ -1342,10 +1352,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         analyzed: Final[list[tuple[str, str, tuple[tuple[int, int, str, float], ...]]]] = (  # mutable-ok: local batch
             []
         )
-        for txt in texts:
-            cleaned_txt, _ = await asyncio.to_thread(self._redact_and_detect_single, txt)
-            lang, spans, _ = await asyncio.to_thread(self._detector.detect_pii_spans, cleaned_txt)
-            analyzed.append((cleaned_txt, lang, spans))
+        with remote_analysis_budget(self._config):
+            for txt in texts:
+                cleaned_txt, _ = await asyncio.to_thread(self._redact_and_detect_single, txt)
+                lang, spans, _ = await asyncio.to_thread(self._detector.detect_pii_spans, cleaned_txt)
+                ensure_credentials_isolated(cleaned_txt, spans)
+                analyzed.append((cleaned_txt, lang, spans))
 
         blocked: Final = frozenset(chain.from_iterable(_analyzed_span_values(entry) for entry in analyzed))
         excluded: Final = BASE_EXCLUDED_WORDS | self._config.extra_excluded_words

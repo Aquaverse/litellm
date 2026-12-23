@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from typing import Final
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    json_loaded,
+    loads_json_object,
+    set_item,
+)
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, StandardCallbackDynamicParams
 
 from .config import LocalPresidioConfig
@@ -23,7 +29,7 @@ from .notices import (
     is_synthetic_user_message,
     slice_openclaw_user_text,
 )
-from .recognizers import detect_language, find_execution_secrets
+from .recognizers import CREDENTIAL_FIELD_RE, detect_language, find_execution_secrets
 from .surrogates import ConversationAnonymizer
 
 MAX_JSON_DEPTH: Final = 64
@@ -1078,12 +1084,51 @@ def scan_raw_leaves_for_secrets(value: object, depth: int = 0) -> tuple[str, ...
     return ()
 
 
+def _redact_credential_field(container: object, key: str | int, value: object, name: str, depth: int) -> int:
+    if depth > MAX_JSON_DEPTH:
+        raise_guardrail_blocked(
+            UnsupportedProtocolPayloadFailure(f"Payload nesting exceeds maximum depth {MAX_JSON_DEPTH}")
+        )
+    if is_str_keyed_dict(value):
+        return sum(
+            _redact_credential_field(value, field, item, field, depth + 1)
+            for field, item in value.items()
+            if not _is_redacted_thinking_data(value, field)
+        )
+    items: Final = as_object_list(value)
+    if items is not None:
+        return sum(_redact_credential_field(value, i, item, name, depth + 1) for i, item in enumerate(items))
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)) or value == "":
+        return 0
+    if name == "arguments" and isinstance(value, str):
+        arguments: Final = loads_json_object(value)
+        if arguments is None:
+            return 0
+        changed: Final = _redact_credential_field(container, key, arguments, name, depth + 1)
+        if changed:
+            set_item(container, key, json.dumps(arguments, ensure_ascii=False, separators=(",", ":")))
+        return changed
+    match: Final = CREDENTIAL_FIELD_RE.fullmatch(name)
+    if match is None:
+        return 0
+    replacement: Final = f"[REDACTED:{match.lastgroup}]"
+    if value == replacement:
+        return 0
+    set_item(container, key, replacement)
+    return 1
+
+
 def redact_and_verify_l4_secrets(
     data: dict[str, object],  # mutable-ok: mutates payload in place to strip L4 execution secrets
     config: LocalPresidioConfig,
     *,
     call_type: str | None = None,
 ) -> int:
+    native_redactions: Final = sum(
+        _redact_credential_field(data, key, item, key, 0)
+        for key, item in data.items()
+        if key in _SUPPORTED_TOP_LEVEL_KEYS
+    )
     redactor: Final = ConversationAnonymizer(hmac_key=config.scope_hash_key)
     all_segs: Final = _collect_for_mapping(data, config, call_type=call_type, include_all_roles=True)
     secret_segments: Final = tuple(
@@ -1098,7 +1143,7 @@ def redact_and_verify_l4_secrets(
     for segment, spans in secret_segments:
         redactor.register(segment.text, spans, "en")
 
-    changed = 0  # rebind-ok: counts redacted L4 execution secret spans
+    changed = native_redactions  # rebind-ok: counts redacted L4 execution secret spans
     for segment, spans in secret_segments:
         redacted = segment.text
         for start, end, fake in reversed(redactor.find_replacements(segment.text, spans)):

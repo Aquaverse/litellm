@@ -485,6 +485,154 @@ def test_chinese_contact_labels_protect_nonstandard_phone_but_leave_order_number
     }
 
 
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize(
+    ("text", "names"),
+    (
+        ("我叫张三", ("张三",)),
+        ("收件人：张三", ("张三",)),
+        ("📦 客户说“我是邱思泉，新邮箱是quan@example.com”。", ("邱思泉",)),
+        ('tool_result: {"ship_to":"重庆市渝北区春榆路12号","contact":"向林"}', ("向林",)),
+        ("user,phone\n罗小星,+1 202 555 0132\n", ("罗小星",)),
+        ("status,姓名\n李四,王浩\ncontact,欧阳小明\n", ("王浩", "欧阳小明")),
+        ('note,name,status\n, 张三 ,\n"x, ""y""",向林,pending\n', ("张三", "向林")),
+        ('note,name\n"bad,王浩\n', ()),
+        ('{"company":"向林","note":"王浩","contact":"管理员"}', ()),
+        ("status,note\n王浩,向林\n", ()),
+        ("name,count\n张三,1,broken\n", ()),
+        ("user,phone\n全员,unknown\n", ()),
+        ("我是程序员。", ()),
+        ("姓 名  陆 闻 沅\n联 系 人 电 话  138 0000 0002", ("陆 闻 沅",)),
+        ("联 系 人： 欧 阳 小 明\n备 注   李 四", ("欧 阳 小 明",)),
+        ("姓 名  请 填 写\n备 注  陆 闻 沅\n联 系 人 电 话  138 0000 0002", ()),
+        ("姓 名  张 三 和 李 四\n姓 名\n陆 闻 沅", ()),
+        ("请寄给张三，收件人: 欧阳小明先生。", ("张三", "欧阳小明")),
+        ("请寄给管理员，收件人：公司。请寄给广东省。张三的朋友叫我出门。", ()),
+    ),
+)
+def test_remote_misses_do_not_drop_explicit_chinese_names(managed: bool, text: str, names: tuple[str, ...]) -> None:
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[]))) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(),
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url="https://analyzer.example.com", http_client=HTTPHandler(client=client)
+            ),
+        )
+        spans: Final = detector.detect_managed_spans(text) if managed else detector.detect_pii_spans(text)[1]
+    assert tuple(text[start:end] for start, end, kind, _ in spans if kind == "PERSON") == names
+
+
+@pytest.mark.parametrize("value", ("ADDRESS", "address", "42 Address Lane"))
+def test_remote_address_labels_are_ignored_only_as_standalone_words(value: str) -> None:
+    text: Final = f"请解释 src/model/address_rules.py 中的 {value} 常量。"
+    start: Final = text.rindex(value)
+    expected: Final = (value,) if value == "42 Address Lane" else ()
+    rows: Final = [{"entity_type": "STREET_ADDRESS", "start": start, "end": start + len(value), "score": 0.99}]
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=rows))) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(),
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url="https://analyzer.example.com", http_client=HTTPHandler(client=client)
+            ),
+        )
+        for spans in (detector.detect_pii_spans(text)[1], detector.detect_managed_spans(text)):
+            assert tuple(text[s:e] for s, e, kind, _ in spans if kind == "STREET_ADDRESS") == expected
+
+
+@pytest.mark.parametrize("tail", ("2026年交付", "13800000000", " 123456", "502.75元"))
+def test_unit_numbers_stop_before_unrelated_digits(tail: str) -> None:
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    address: Final = "青棋巷18号院6单元"
+    text: Final = address + tail
+    for spans in (detector.detect_pii_spans(text)[1], detector.detect_managed_spans(text)):
+        assert [text[s:e] for s, e, kind, _ in spans if kind == "STREET_ADDRESS"] == [address]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "prefix", "sensitive", "suffix"),
+    (
+        ("tool", 'tool_result: {"ship_to":"office","contact":"', "向林", '","note":"王浩"}'),
+        ("user", '{"联系人": "', "欧阳小明", '","status":"完成"}'),
+        ("user", "user,phone\n", "罗小星", ",pending\n"),
+        ("user", "姓 名  ", "陆 闻 沅", "\n备 注  请 归 档"),
+        ("tool", '"notes","Name",status\r\n"test, row","', "向林", '",ok\r\n'),
+        ("user", "把回执送到", "青棋巷18号院6单元502", "即可。"),
+        ("user", "请送到", "青棋巷18号院2栋6单元1203", "，谢谢！"),
+    ),
+)
+async def test_structured_contacts_and_unit_numbers_round_trip(
+    role: str, prefix: str, sensitive: str, suffix: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, protect
+    from litellm.types.utils import ModelResponse
+
+    text: Final = prefix + sensitive + suffix
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer(), model_replacement_provider=None),
+    )
+    request: Final[dict[str, object]] = {"messages": [{"role": role, "content": text}]}
+    await guard.async_pre_call_hook(data=request)
+    outbound: Final = _first_message_text(request)
+    spans: Final = guard.managed_detector.detect_pii_spans(text)[1]
+    assert tuple(text[start:end] for start, end, _, _ in spans) == (sensitive,)
+    managed: Final = protect((("body", text),), Privacy(scope="all"), Preferences(), detector=guard.managed_detector)
+    for masked in (outbound, managed.texts[0]):
+        assert masked.startswith(prefix) and masked.endswith(suffix)
+        assert sensitive not in masked
+    assert sensitive in managed.restore.values()
+    assert restore_sensitive_text(managed.texts[0], managed.restore) == text
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": outbound}}])
+    restored: Final = await guard.async_post_call_success_hook(
+        data=request, user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == text  # pyright: ignore[reportAttributeAccessIssue]  # StreamingChoices
+
+
+def test_remote_names_are_combined_with_local_contacts_and_respect_disabled_categories() -> None:
+    text: Final = "我叫张三，13800138000，reader@example.com，11010519491231002X。Contact Alice Woods."
+    start: Final = text.index("Alice Woods")
+    rows: Final = [
+        {"start": 2, "end": 4, "entity_type": "PERSON", "score": 0.4},
+        {"start": start, "end": start + len("Alice Woods"), "entity_type": "PERSON", "score": 0.9},
+    ]
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=rows))) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.com", http_client=HTTPHandler(client=client)
+        )
+        cfg: Final = LocalPresidioConfig()
+        spans: Final = PiiDetector(cfg, analyzer=remote).detect_managed_spans(text)
+        limited: Final = PiiDetector(LocalPresidioConfig(entities=("PERSON",)), analyzer=remote)
+        limited_spans: Final = limited.detect_pii_spans(text)[1]
+    names: Final = {("张三", "PERSON"), ("Alice Woods", "PERSON")}
+    assert {(text[s:e], kind) for s, e, kind, score in spans if score >= cfg.min_confidence_threshold} == names | {
+        ("13800138000", "PHONE_NUMBER"),
+        ("reader@example.com", "EMAIL_ADDRESS"),
+        ("11010519491231002X", "CN_ID_CARD"),
+    }
+    assert {(text[s:e], kind) for s, e, kind, _ in limited_spans} == names
+
+
+def test_literal_contacts_are_protected_even_if_they_match_another_gateway_alias() -> None:
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+
+    name: Final = "张三"
+    email: Final = "first@mail1.example.com"
+    text: Final = f"我叫{name}，邮箱是{email}"
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[]))) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(),
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url="https://analyzer.example.com", http_client=HTTPHandler(client=client)
+            ),
+        )
+        with gateway_placeholders((name, email)):
+            _, protected, _ = detector.detect_pii_spans(text)
+    assert {(text[s:e], kind) for s, e, kind, _ in protected} == {(name, "PERSON"), (email, "EMAIL_ADDRESS")}
+
+
 def _first_message_text(data: Mapping[str, object]) -> str:
     messages: Final = data["messages"]
     assert isinstance(messages, list)
@@ -568,6 +716,84 @@ def test_regex_fallback_does_not_treat_explicit_order_numbers_as_us_documents() 
     detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
     _, spans, _ = detector.detect_pii_spans(text)
     assert not any(kind in {"US_SSN", "US_PASSPORT", "US_DRIVER_LICENSE"} for _, _, kind, _ in spans)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_codes_and_environment_credentials_are_removed_before_analysis(enabled: bool) -> None:
+    code: Final = "739" + "251"
+    sample: Final = "sample" + "-value"
+    fields: Final = (
+        f"验证码是{code}，动态码：{code}。订单号：347021。\n"
+        f'export DB_PASSWORD="{sample}-one"\nMY_APP_TOKEN={sample}-two\nsecret: {sample}-three'
+    )
+    expected: Final = (
+        "验证码是[REDACTED:OTP]，动态码：[REDACTED:OTP]。订单号：347021。\n"
+        'export DB_PASSWORD="[REDACTED:PASSWORD]"\nMY_APP_TOKEN=[REDACTED:SECRET]\nsecret: [REDACTED:SECRET]'
+    )
+    sent: Final[list[bytes]] = []  # mutable-ok: capture remote analyzer calls
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(analyze)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.com", http_client=HTTPHandler(client=client)
+        )
+        guard: Final = LocalPresidioGuardrail(
+            config=LocalPresidioConfig(pii_replace_enable="true" if enabled else "false"),
+            dependencies=LocalPresidioDependencies(analyzer=analyzer),
+        )
+        request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": fields}]}
+        await guard.async_pre_call_hook(data=request)
+        assert _first_message_text(request) == expected
+        assert bool(sent) == enabled
+        assert all(code.encode() not in data and sample.encode() not in data for data in sent)
+
+
+@pytest.mark.asyncio
+async def test_native_credential_fields_preserve_schema_order_and_transport_fields() -> None:
+    sample: Final = "demo" + "-value"
+    schema: Final = {"properties": {"secret": {"type": "string"}, "otp": {"type": "integer"}}}
+    fields: Final = {"PGPASSWORD": sample, "access_token": sample, "验证码": 739251, "order_id": 123456}
+    request: Final[dict[str, object]] = {
+        "api_key": sample,
+        "extra_headers": {"X-API-Key": sample},
+        "messages": [{"role": "user", "content": "Process the attached record."}],
+        "extra_body": {"record": fields, "schema": schema},
+    }
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="false"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    await guard.async_pre_call_hook(data=request)
+    assert fields == {
+        "PGPASSWORD": "[REDACTED:PASSWORD]",
+        "access_token": "[REDACTED:SECRET]",
+        "验证码": "[REDACTED:OTP]",
+        "order_id": 123456,
+    }
+    assert request["api_key"] == sample and request["extra_headers"] == {"X-API-Key": sample}
+    assert schema == {"properties": {"secret": {"type": "string"}, "otp": {"type": "integer"}}}
+
+
+@pytest.mark.asyncio
+async def test_tool_arguments_with_numeric_and_escaped_otp_fields_remain_valid_json() -> None:
+    args: Final = {"otp": 731246, "验证码": 481729, "order": 729101}
+    function: Final = {"name": "store", "arguments": json.dumps(args)}
+    tool_call: Final = {"id": "one", "type": "function", "function": function}
+    request: Final[dict[str, object]] = {"messages": [{"role": "assistant", "content": "", "tool_calls": [tool_call]}]}
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="false"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    await guard.async_pre_call_hook(data=request)
+    assert json.loads(function["arguments"]) == {
+        "otp": "[REDACTED:OTP]",
+        "验证码": "[REDACTED:OTP]",
+        "order": 729101,
+    }
 
 
 @pytest.mark.asyncio
@@ -869,6 +1095,89 @@ def test_backward_compatible_custom_presidio_shim_exports(monkeypatch: pytest.Mo
     detected_kinds: Final = {kind for _, _, kind, _ in spans}
     assert "EMAIL_ADDRESS" in detected_kinds
     assert "PHONE_NUMBER" in detected_kinds
+
+
+@pytest.mark.asyncio
+async def test_analyzer_version_isolates_both_positive_and_empty_analysis_cache_entries() -> None:
+    from dataclasses import replace
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache
+
+    shared: Final = DualCache()
+    cfg: Final = LocalPresidioConfig(remote_analyzer_url="https://analyzer.example.org", remote_analyzer_version="v1")
+    previous: Final = AnalysisCache(shared, cfg, "session")
+    current: Final = AnalysisCache(shared, replace(cfg, remote_analyzer_version="v2"), "session")
+    text: Final = "Example Labs"
+    await previous.save(text, ())
+    previous.save_chunk(previous.cache_key("part"), (DetectedEntity(0, len(text), "ORGANIZATION", 0.8),))
+    assert (await previous.load((text,)))[text].cached == ()
+    assert (await current.load((text,)))[text].cached is None
+    assert previous.load_chunk(previous.cache_key("part"))
+    assert current.load_chunk(current.cache_key("part")) is None
+    assert current.load_chunk(previous.cache_key("part")) is None
+
+
+@pytest.mark.asyncio
+async def test_ocr_credentials_block_before_remote_detection() -> None:
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (240, 80), color="white").save(buffer, format="PNG")
+    url: Final = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    value: Final = "".join(("48", "01", "37"))
+    line: Final = OcrLine("验证码：" + value, ((0, 10, (10.0, 20.0, 200.0, 55.0)),))
+    sent: Final[list[bytes]] = []  # mutable-ok: record requests to the in-memory analyzer
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json=[])
+
+    endpoint: Final = "https://analyzer.example.org"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        guard: Final = LocalPresidioGuardrail(
+            config=LocalPresidioConfig(
+                pii_replace_enable="true", non_text_policy="redact", remote_analyzer_url=endpoint
+            ),
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(base_url=endpoint, http_client=HTTPHandler(client=client)),
+                ocr_backend=lambda _image: (line,),
+            ),
+        )
+        part: Final = {"type": "image_url", "image_url": {"url": url}}
+        with pytest.raises(HTTPException) as exc:
+            await guard.async_pre_call_hook(data={"messages": [{"role": "user", "content": [part]}]})
+        assert exc.value.status_code == 400 and "l4_isolation_failed" in str(exc.value.detail)
+        assert value not in str(exc.value.detail) and not sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ("API_KEY", "OTP", "SECRET"))
+async def test_unisolated_credentials_block_before_session_or_response_mapping(kind: str) -> None:
+    birthdate: Final = "1993-06-12"
+    value: Final = "unlabeled" + kind.lower().replace("_", "")
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=_StubAnalyzer({birthdate: "DATE_OF_BIRTH", value: kind})),
+    )
+    request: Final[dict[str, object]] = {"metadata": {}}
+    raw: Final = f"Born {birthdate}, reference {value}"
+    with pytest.raises(HTTPException) as exc:
+        await guard.apply_guardrail(GenericGuardrailAPIInputs(texts=[raw]), request, "request")
+    assert exc.value.detail["code"] == "l4_isolation_failed" and value not in str(exc.value.detail)
+    with pytest.raises(HTTPException) as pre_call:
+        await guard.async_pre_call_hook(data={"session_id": "isolated", "messages": [{"role": "user", "content": raw}]})
+    assert pre_call.value.detail["code"] == "l4_isolation_failed" and value not in str(pre_call.value.detail)
+    isolated: Final = f"Born {birthdate}, password={value}"
+    outbound: Final = await guard.apply_guardrail(GenericGuardrailAPIInputs(texts=[isolated]), request, "request")
+    masked: Final = (outbound.get("texts") or [""])[0]
+    assert birthdate not in masked and value not in masked
+    response: Final = await guard.apply_guardrail(outbound, request, "response")
+    restored: Final = (response.get("texts") or [""])[0]
+    assert birthdate in restored and value not in restored
+
+
+def test_employee_role_is_not_a_name_in_login_records() -> None:
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=_StubAnalyzer({"The employee": "PERSON"}))
+    _, spans, _ = detector.detect_pii_spans("The employee's last login was from 192.0.2.42.")
+    assert {kind for _, _, kind, _ in spans} == {"IP_ADDRESS"}
 
 
 @pytest.mark.asyncio
@@ -1862,6 +2171,69 @@ async def test_remote_presidio_onnx_chunks_large_openclaw_payload_skips_metadata
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code"), ((422, "analysis_incomplete"), (503, "analysis_busy"), (503, "analysis_failed"))
+)
+async def test_explicit_remote_analysis_failures_pause_both_paths_without_cooldown(status: int, code: str) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Preferences, Privacy, protect
+
+    cfg: Final = LocalPresidioConfig(
+        pii_replace_enable="true",
+        remote_analyzer_url="https://analyzer.example.com",
+        remote_analyzer_fallback_to_local=True,
+    )
+    outcomes: Final = iter((status, status, 200))
+
+    def analyze(_: httpx.Request) -> httpx.Response:
+        result: Final = next(outcomes)
+        if result == 200:
+            return httpx.Response(200, json=[{"start": 0, "end": 11, "entity_type": "PERSON", "score": 0.99}])
+        return httpx.Response(result, json={"detail": {"code": code, "message": "raw detector payload"}})
+
+    with httpx.Client(transport=httpx.MockTransport(analyze)) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(
+            base_url=cfg.remote_analyzer_url,
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+            http_client=HTTPHandler(client=client),
+            clock=lambda: 100.0,
+        )
+        guard: Final = LocalPresidioGuardrail(config=cfg, dependencies=LocalPresidioDependencies(analyzer=remote))
+        with pytest.raises(HTTPException) as paused:
+            await guard.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Alice Woods"}]})
+        assert paused.value.status_code == 400
+        assert isinstance(paused.value.detail, dict)
+        assert paused.value.detail["code"] == "detector_unavailable"
+        assert "raw detector payload" not in str(paused.value.detail)
+        parts: Final = (("body", "Alice Woods"),)
+        with pytest.raises(HTTPException) as unavailable:
+            protect(parts, Privacy(scope="all"), Preferences(), detector=guard.managed_detector)
+        assert unavailable.value.status_code == 503
+        assert unavailable.value.detail == "privacy_detector_unavailable"
+        protected: Final = protect(parts, Privacy(scope="all"), Preferences(), detector=guard.managed_detector)
+        assert tuple(protected.restore.values()) == ("Alice Woods",)
+
+
+def test_a_failed_chunk_cannot_hide_an_explicit_rejection_in_another_chunk() -> None:
+    def analyze(request: httpx.Request) -> httpx.Response:
+        if b"last" in request.content:
+            return httpx.Response(422, json={"detail": {"code": "analysis_incomplete"}})
+        return httpx.Response(502)
+
+    with httpx.Client(transport=httpx.MockTransport(analyze)) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.com",
+            max_chunk_chars=256,
+            max_retries=0,
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+            http_client=HTTPHandler(client=client),
+        )
+        with pytest.raises(DetectorExecutionError, match="analysis_incomplete"):
+            remote.analyze(text="a" * 270 + "last", language="auto", score_threshold=0.35, entities=["PERSON"])
+
+
+@pytest.mark.asyncio
 async def test_remote_presidio_onnx_transient_retry_and_opt_in_local_fallback() -> None:
     from litellm.types.utils import ModelResponse
 
@@ -2782,3 +3154,273 @@ async def test_credential_labels_are_irreversible_in_the_standalone_guardrail() 
     )
     assert isinstance(restored, ModelResponse)
     assert restored.choices[0].message.content == masked
+
+
+def test_remote_limits_from_environment_and_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PII_REMOTE_ANALYZER_CONCURRENCY", "3")
+    monkeypatch.setenv("PII_REMOTE_ANALYZER_DEADLINE_SECONDS", "17.5")
+    monkeypatch.setenv("PII_REMOTE_ANALYZER_VERSION", "local-test")
+    monkeypatch.delenv("PII_REMOTE_ANALYZER_MAX_RETRIES", raising=False)
+    config: Final = LocalPresidioConfig.from_env()
+    assert config.remote_analyzer_concurrency == 3
+    assert config.remote_analyzer_deadline_seconds == 17.5
+    assert config.remote_analyzer_version == "local-test"
+    assert config.remote_analyzer_max_retries == 0
+    assert {"PERSON", "DE_BIRTHDATE", "DATE_OF_BIRTH", "SECRET", "API_KEY", "OTP"} <= set(config.entities)
+
+    params: Final = LitellmParams.model_validate(
+        {
+            "guardrail": "local_presidio",
+            "mode": ["pre_call"],
+            "remote_analyzer_concurrency": 1,
+            "remote_analyzer_deadline_seconds": 9,
+            "remote_analyzer_version": "yaml-test",
+        }
+    )
+    resolved: Final = LocalPresidioConfig.from_env(params.model_dump(exclude_none=True))
+    assert resolved.remote_analyzer_concurrency == 1
+    assert resolved.remote_analyzer_deadline_seconds == 9
+    assert resolved.remote_analyzer_version == "yaml-test"
+    assert config.fingerprint() != resolved.fingerprint()
+
+
+@pytest.mark.parametrize("status", (401, 403, 307, 308))
+def test_remote_auth_or_redirect_does_not_retry_or_downgrade(status: int) -> None:
+    urls: Final[list[str]] = []  # mutable-ok: collects attempted destinations
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(status, headers={"location": "https://other.example.org/analyze"})
+
+    with httpx.Client(transport=httpx.MockTransport(reject), follow_redirects=True) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+            max_retries=2,
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+        )
+        with pytest.raises(DetectorExecutionError) as error:
+            analyzer.analyze(text="sample", language="auto", score_threshold=0.35, entities=["PERSON"])
+        assert error.value.code == "detector_unavailable"
+        assert urls == ["https://analyzer.example.org/analyze"]
+
+
+def test_remote_deadline_includes_earlier_chunks_and_rejects_late_results() -> None:
+    from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+    now = 100.0  # rebind-ok: simulated monotonic clock
+    timeouts: Final[list[float]] = []  # mutable-ok: observe remaining HTTP budget
+
+    def delayed(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        extensions: Final = as_str_mapping(request.extensions)
+        assert extensions is not None
+        timeout: Final = as_str_mapping(extensions["timeout"])
+        assert timeout is not None
+        seconds: Final = timeout["read"]
+        assert isinstance(seconds, float)
+        timeouts.append(seconds)
+        now += 2
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(delayed)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+            concurrency=1,
+            deadline_seconds=3.0,
+            timeout_seconds=10.0,
+            max_chunk_chars=256,
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+            clock=lambda: now,
+        )
+        with pytest.raises(DetectorExecutionError) as error:
+            analyzer.analyze(text="x" * 1200, language="auto", score_threshold=0.35, entities=["PERSON"])
+        assert error.value.code == "detector_timeout"
+        assert timeouts == [3.0, 1.0]
+
+
+def test_remote_failed_wave_stops_without_retrying_or_sending_the_rest() -> None:
+    from threading import Barrier
+
+    first_wave: Final = Barrier(2, timeout=5)
+    calls: Final[list[str]] = []  # mutable-ok: record the bounded first wave
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) <= 2:
+            first_wave.wait()
+        return httpx.Response(502)
+
+    with httpx.Client(transport=httpx.MockTransport(reject)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+            max_chunk_chars=256,
+            concurrency=2,
+        )
+        with pytest.raises(DetectorExecutionError):
+            analyzer.analyze(text="x" * 1400, language="auto", score_threshold=0.35, entities=["PERSON"])
+        assert calls == ["/analyze", "/analyze"]
+
+
+def test_remote_cross_separator_match_requires_independent_slice_scans() -> None:
+    from litellm.litellm_core_utils.core_helpers import loads_json_object
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import OnnxAnalysis
+
+    sent: Final[list[str]] = []  # mutable-ok: capture the synthetic input of each analysis
+
+    def mark_whole(request: httpx.Request) -> httpx.Response:
+        body: Final = loads_json_object(request.content)
+        assert body is not None
+        text: Final = str(body["text"])
+        sent.append(text)
+        return httpx.Response(200, json=[{"start": 0, "end": len(text), "entity_type": "PERSON", "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(mark_whole)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+        )
+        rows: Final = analyzer.analyze(
+            text="John[skip]Alex",
+            language="auto",
+            score_threshold=0.35,
+            entities=["PERSON"],
+            analysis=OnnxAnalysis(excluded=((4, 10),)),
+        )
+        assert [(r.start, r.end, r.entity_type) for r in rows] == [(0, 4, "PERSON"), (10, 14, "PERSON")]
+        assert sent == ["John\n\nAlex", "John", "Alex"]
+
+
+def test_remote_nested_budget_cannot_extend_expired_request_and_resets_on_error() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import remote_analysis_budget
+
+    url: Final = "https://analyzer.example.org"
+    calls: Final[list[str]] = []  # mutable-ok: observe calls after leaving request scope
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(accept)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(base_url=url, http_client=HTTPHandler(client=client))
+
+        def nested_scan() -> None:
+            with remote_analysis_budget(
+                LocalPresidioConfig(remote_analyzer_url=url, remote_analyzer_deadline_seconds=0)
+            ):
+                with remote_analysis_budget(LocalPresidioConfig(remote_analyzer_url=url)):
+                    analyzer.analyze(text="sample", language="auto", score_threshold=0.35, entities=["PERSON"])
+
+        with pytest.raises(DetectorExecutionError) as error:
+            nested_scan()
+        assert error.value.code == "detector_timeout"
+        assert calls == []
+        with remote_analysis_budget(LocalPresidioConfig(remote_analyzer_deadline_seconds=0)):
+            assert analyzer.analyze(text="sample", language="auto", score_threshold=0.35, entities=["PERSON"]) == ()
+        assert calls == ["/analyze"]
+
+
+def test_remote_overlap_recovers_address_split_by_single_newline() -> None:
+    from litellm.litellm_core_utils.core_helpers import loads_json_object
+
+    target: Final = "青叶路\n123号"
+    prefix: Final = "x" * 252
+
+    def mark_address(request: httpx.Request) -> httpx.Response:
+        body: Final = loads_json_object(request.content)
+        assert body is not None
+        start: Final = str(body["text"]).find(target)
+        if start < 0:
+            return httpx.Response(200, json=[])
+        row: Final = {"start": start, "end": start + len(target), "entity_type": "STREET_ADDRESS", "score": 0.9}
+        return httpx.Response(200, json=[row])
+
+    with httpx.Client(transport=httpx.MockTransport(mark_address)) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+            max_chunk_chars=256,
+        )
+        rows: Final = analyzer.analyze(
+            text=prefix + target, language="auto", score_threshold=0.35, entities=["STREET_ADDRESS"]
+        )
+        assert [(r.start, r.end) for r in rows] == [(len(prefix), len(prefix + target))]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        b'{"untrusted": "server internal detail"}',
+        b'[{"start": 0, "end": 99, "entity_type": "PERSON", "score": 1.0}]',
+        b'[{"start": 0, "end": 4, "entity_type": "PERSON", "score": -1.0}]',
+    ),
+)
+def test_remote_malformed_success_never_becomes_approved_empty_result(payload: bytes) -> None:
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(200, content=payload))
+    with httpx.Client(transport=transport) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org",
+            http_client=HTTPHandler(client=client),
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+        )
+        with pytest.raises(DetectorExecutionError) as error:
+            analyzer.analyze(text="sample", language="auto", score_threshold=0.35, entities=["PERSON"])
+        assert error.value.code == "detector_unavailable"
+        assert "server internal detail" not in str(error.value)
+
+
+def test_remote_rejected_segment_stops_other_segments_retries_and_later_chunks() -> None:
+    import asyncio
+    from threading import Event
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import DualCheckEngine
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import TextSegment
+
+    started: Final = Event()
+    rejected: Final = Event()
+    late_calls: Final[list[str]] = []  # mutable-ok: record transmissions after rejection
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if rejected.is_set():
+            late_calls.append(request.url.path)
+            return httpx.Response(200, json=[])
+        if b"deny" in request.content:
+            assert started.wait(timeout=5)
+            return httpx.Response(401)
+        if b"hold" in request.content:
+            started.set()
+            assert rejected.wait(timeout=5)
+            return httpx.Response(502)
+        return httpx.Response(200, json=[])
+
+    async def inspect(engine: DualCheckEngine) -> None:
+        segments: Final = (
+            TextSegment("user", "deny", None, True),
+            TextSegment("user", "hold" + "x" * 1400, None, True),
+        )
+        try:
+            with pytest.raises(HTTPException) as error:
+                await engine.inspect_segments(segments=segments, payload_version="v1", is_internal_call=False)
+            assert error.value.status_code == 400
+        finally:
+            rejected.set()
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        cfg: Final = LocalPresidioConfig(remote_analyzer_url="https://analyzer.example.org")
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url=cfg.remote_analyzer_url,
+            http_client=HTTPHandler(client=client),
+            max_chunk_chars=256,
+            max_retries=1,
+            allow_fallback=True,
+            fallback=RegexFallbackAnalyzer(),
+        )
+        # asyncio.run joins the detector's to_thread workers before inspecting the recorded requests.
+        asyncio.run(inspect(DualCheckEngine(cfg, PiiDetector(cfg, analyzer=analyzer))))
+        assert started.is_set()
+        assert late_calls == []

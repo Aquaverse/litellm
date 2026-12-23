@@ -11,9 +11,11 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias
 
@@ -23,11 +25,18 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 from .address_rules import find_addresses, trim_address_span
 from .analysis_cache import AnalysisCache, OnnxAnalysis
-from .config import DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS, LocalPresidioConfig
+from .config import (
+    DEFAULT_PII_ENTITIES,
+    DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
+    DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
+    DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
+    LocalPresidioConfig,
+)
 from .errors import DetectorExecutionError
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
@@ -61,6 +70,7 @@ from .person_rules import (
     clean_latin_person_span,
     extend_cjk_name_left,
     extend_latin_name_right,
+    find_contextual_chinese_names,
     find_contextual_single_latin_names,
     find_de_names,
     fix_misclassified_entities,
@@ -98,6 +108,7 @@ _PHONE_US: Final = (
 )
 _PHONE_INTL: Final = r"\+\d{1,3}(?:[ \t.-]?\d){7,14}"
 _PHONE_DE: Final = r"0[1-9]\d{0,3}(?:[ \t/-]\d{4,8}){1,2}"
+_CN_MOBILE_RE: Final = re.compile(rf"(?<![A-Za-z0-9_])(?:{_PHONE_CN_IOT}|{_PHONE_CN})(?![A-Za-z0-9_@])")
 
 PHONE_PATTERN: Final = PatternSpec(
     name="general_phone_pattern",
@@ -164,15 +175,25 @@ PHONE_CONTEXT: Final[tuple[str, ...]] = (
 _PEM_DASHES: Final = "-" * 5
 _PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
 _PEM_FOOTER: Final = _PEM_DASHES + "END"
+_ENV_PREFIX: Final = r"(?:[a-z][a-z0-9_-]{0,62}[_-])?"
+_TOKEN_FIELD: Final = (
+    rf"(?!(?:max|input|output|total|order|invoice|tracking)[_-]token){_ENV_PREFIX}(?:token|secret(?:[ _-]?key)?)"
+    r"|(?:access|refresh|auth|session|api|bearer|id)[ ]?token|(?:访问|刷新|认证)?令牌"
+)
 _ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
+_OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
 _CREDENTIAL_FIELDS: Final = (
     ("LOGIN_ACCOUNT", r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account"),
     ("PUBLIC_KEY", r"公钥|public[ _-]?key"),
     ("PRIVATE_KEY", r"私钥|private[ _-]?key"),
-    ("PASSWORD", r"密码|口令|password|passwd|pwd"),
-    ("API_KEY", r"密钥|api[ _-]?key|access[ _-]?key|client[ _-]?secret"),
+    ("PASSWORD", rf"密码|口令|pgpassword|{_ENV_PREFIX}(?:password|passwd|pwd|(?:db|mysql|postgres|redis)[_-]pass)"),
+    ("API_KEY", rf"密钥|{_ENV_PREFIX}(?:api[ _-]?key|access[ _-]?key|client[ _-]?secret)"),
+    ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})"),
 )
-CREDENTIAL_FIELD_RE: Final = re.compile("|".join(expr for _, expr in _CREDENTIAL_FIELDS) + "|" + _ZH_OTP_FIELD, re.I)
+CREDENTIAL_FIELD_RE: Final = re.compile(
+    "|".join(f"(?P<{kind}>{expr})" for kind, expr in (*_CREDENTIAL_FIELDS, ("OTP", rf"{_ZH_OTP_FIELD}|{_OTP_FIELD}"))),
+    re.I,
+)
 _CREDENTIAL_VALUE: Final = (
     r"""["']?[ \t]*(?:[:：=]|(?:是(?!否|什么)|为)[ \t]*[:：]?)[ \t]*"""
     r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
@@ -218,11 +239,11 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
         0,
     ),
     ("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0),
-    ("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{12,})"), 1),
+    ("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"), 1),
     (
         "SECRET",
         re.compile(
-            r"(?i)[?&#](?:token|access_token|auth_token|reset_token|"
+            rf"(?i)[?&#](?:{_TOKEN_FIELD}|"
             r"sig|signature|x-amz-signature|x-amz-security-token|x-goog-signature)"
             r"""=([^&#\s<>"']+)"""
         ),
@@ -231,8 +252,14 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
     (
         "OTP",
         re.compile(
-            r"(?i)\b(?:otp|one[ -]?time[ -]?password|verification[ -]?code)['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9-]{3,16})"
+            rf"""(?i)(?<![a-z0-9_])(?:{_OTP_FIELD})['"]?[ \t]*[:：=][ \t]*['"“]?"""
+            r"([A-Za-z0-9-]{3,16})(?![A-Za-z0-9_-])"
         ),
+        1,
+    ),
+    (
+        "OTP",
+        re.compile(rf"(?i)(?<![a-z0-9_])(?:{_OTP_FIELD})[ \t]+(?:is[ \t]+)?(\d{{4,8}})(?![a-z0-9_-])"),
         1,
     ),
     (
@@ -998,10 +1025,38 @@ class _RemoteAnalyzeRow(BaseModel):
 
 _ChunkRows: TypeAlias = Sequence[_RemoteAnalyzeRow | DetectedEntity]
 _REMOTE_ANALYZE_ADAPTER: Final = TypeAdapter(tuple[_RemoteAnalyzeRow, ...])
-_REMOTE_CHUNK_CONCURRENCY: Final = 2
 _DEFAULT_FALLBACK_COOLDOWN_SECONDS: Final = 30.0
 _REMOTE_TRANSIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 429, 500, 502, 503, 504})
 _CHUNK_BREAK_CHARS: Final = " \t。！？.!?;；,，"
+
+
+@dataclass(frozen=True, slots=True)
+class _RemoteBudget:
+    deadline: float
+    cancelled: threading.Event
+
+
+_REMOTE_BUDGET: Final[ContextVar[_RemoteBudget | None]] = ContextVar("presidio_remote_budget", default=None)
+
+
+@contextmanager
+def remote_analysis_budget(config: LocalPresidioConfig) -> Generator[None, None, None]:
+    if not config.remote_analyzer_url:
+        yield
+        return
+    outer: Final = _REMOTE_BUDGET.get()
+    limit: Final = time.monotonic() + config.remote_analyzer_deadline_seconds
+    budget: Final = _RemoteBudget(
+        min(outer.deadline, limit) if outer else limit, outer.cancelled if outer else threading.Event()
+    )
+    token: Final = _REMOTE_BUDGET.set(budget)
+    try:
+        yield
+    except BaseException:
+        budget.cancelled.set()
+        raise
+    finally:
+        _REMOTE_BUDGET.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1079,8 +1134,8 @@ def _iter_interval_pieces(
         raw_back = max(cursor + 1, sub_end - overlap)
         if clean_nl:
             prev_nl = text.rfind("\n", raw_back, sub_end - 1)
-            cursor = (prev_nl + 1) if prev_nl >= raw_back else sub_end
-            cut_left = False
+            cursor = (prev_nl + 1) if prev_nl >= raw_back else raw_back
+            cut_left = prev_nl < raw_back
         else:
             cursor = raw_back
             cut_left = True
@@ -1147,6 +1202,27 @@ def _build_remote_chunks(
     return tuple(_iter_packed_chunks(text, pieces, eff_max))
 
 
+def _within_slice(row: _RemoteAnalyzeRow | DetectedEntity, slices: Sequence[_ChunkSlice]) -> bool:
+    return any(sl.packed_start <= row.start and row.end <= sl.packed_end for sl in slices)
+
+
+def _rescan_slices(chunk: _PackedChunk, rows: _ChunkRows, fetch: Callable[[_PackedChunk], _ChunkRows]) -> _ChunkRows:
+    # A span crossing an artificial separator has no unique mapping to the original text.
+    ambiguous: Final = tuple(row for row in rows if not _within_slice(row, chunk.slices))
+    if not ambiguous:
+        return rows
+    recovered: Final[list[_RemoteAnalyzeRow | DetectedEntity]] = [  # mutable-ok: retain unambiguous detections
+        row for row in rows if _within_slice(row, chunk.slices)
+    ]
+    for sl in chunk.slices:
+        if not any(row.start <= sl.packed_end and sl.packed_start <= row.end for row in ambiguous):
+            continue
+        text = chunk.text[sl.packed_start : sl.packed_end]
+        isolated = _PackedChunk(text, (_ChunkSlice(0, len(text), sl.packed_start),))
+        recovered.extend(row for row, _ in _map_chunk_rows(isolated, fetch(isolated)))
+    return tuple(recovered)
+
+
 def _map_chunk_rows(
     chunk: _PackedChunk,
     rows: Sequence[_RemoteAnalyzeRow | DetectedEntity],
@@ -1186,7 +1262,7 @@ def _is_strictly_covered(ent: DetectedEntity, candidates: Sequence[tuple[Detecte
 def _merge_chunk_entities(tagged: Sequence[tuple[DetectedEntity, bool]]) -> tuple[DetectedEntity, ...]:
     best: Final[dict[tuple[int, int, str], DetectedEntity]] = {}  # mutable-ok: deduplicates overlapping chunk hits
     for ent, touches_cut in tagged:
-        if touches_cut and _is_strictly_covered(ent, tagged):
+        if touches_cut and ent.entity_type not in IRREVERSIBLE_ENTITY_TYPES and _is_strictly_covered(ent, tagged):
             continue
         key = (ent.start, ent.end, ent.entity_type)
         existing = best.get(key)
@@ -1256,15 +1332,42 @@ class _LazyLocalFallbackAnalyzer:
         )
 
 
+class _RemoteAnalysisRejected(DetectorExecutionError):
+    @classmethod
+    def check(cls, response: httpx.Response) -> None:
+        if response.status_code in (401, 403) or response.is_redirect:
+            raise cls("Analyzer authentication or redirect rejected", detector="remote_presidio_onnx")
+        if response.status_code not in (422, 503):
+            return
+        payload: Final = loads_json_object(response.content)
+        detail: Final = as_str_mapping(payload.get("detail")) if payload else None
+        code: Final = detail.get("code") if detail else None
+        if isinstance(code, str) and code in ("analysis_incomplete", "analysis_busy", "analysis_failed"):
+            raise cls(code, detector="remote_presidio_onnx")
+
+
+class _RemoteAnalysisCancelled(_RemoteAnalysisRejected):
+    def __init__(self) -> None:
+        super().__init__("Remote analysis cancelled", detector="remote_presidio_onnx")
+
+
+def _deadline_exceeded() -> _RemoteAnalysisRejected:
+    return _RemoteAnalysisRejected(
+        "Remote analysis deadline exceeded", code="detector_timeout", detector="remote_presidio_onnx"
+    )
+
+
 class RemotePresidioOnnxAnalyzer:
     def __init__(
         self,
         *,
         base_url: str,
         api_key: str = "",
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float = 10.0,
+        deadline_seconds: float = DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
+        concurrency: int = DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
         max_chunk_chars: int = DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
-        max_retries: int = 1,
+        max_retries: int = 0,
         allow_fallback: bool = False,
         fallback_cooldown_seconds: float = _DEFAULT_FALLBACK_COOLDOWN_SECONDS,
         mixed_script_analysis: bool = True,
@@ -1275,23 +1378,36 @@ class RemotePresidioOnnxAnalyzer:
         self._endpoint: Final = f"{base_url.rstrip('/')}/analyze"
         self._api_key: Final = api_key
         self._timeout: Final = timeout_seconds
+        if not 0 < deadline_seconds <= threading.TIMEOUT_MAX or concurrency < 1:
+            raise ValueError("Invalid remote analyzer deadline or concurrency")
+        self._deadline_seconds: Final = deadline_seconds
+        self._concurrency: Final = concurrency
         self._max_chunk_chars: Final = max(256, max_chunk_chars)
         self._max_retries: Final = max(0, max_retries)
         self._allow_fallback: Final = allow_fallback
         self._fallback_cooldown: Final = max(0.0, fallback_cooldown_seconds)
         self._mixed_script_analysis: Final = mixed_script_analysis
         self._fallback: Final = fallback
-        self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds)
-        self._inflight_sem: Final = threading.BoundedSemaphore(_REMOTE_CHUNK_CONCURRENCY)
+        self._client: Final = http_client or HTTPHandler(timeout=timeout_seconds, follow_redirects=False)
+        self._inflight_sem: Final = threading.BoundedSemaphore(concurrency)
+        self._pool: Final = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="presidio-remote")
         self._pending_lock: Final = threading.Lock()
         self._pending: Final[dict[str, Future[_ChunkRows]]] = {}  # mutable-ok: in-flight requests only
         self._clock: Final = clock
         self._fallback_until: float = 0.0
 
+    def _remaining(self, deadline: float) -> float:
+        remaining: Final = deadline - self._clock()
+        if remaining <= 0:
+            raise _deadline_exceeded()
+        return remaining
+
     def _post_chunk(
         self,
         *,
         chunk_text: str,
+        deadline: float,
+        cancelled: threading.Event,
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: JSON request payload list matching AnalyzerProtocol
@@ -1309,19 +1425,25 @@ class RemotePresidioOnnxAnalyzer:
         }
         total_attempts: Final = 1 + self._max_retries
         for attempt in range(total_attempts):
+            if cancelled.is_set():
+                raise _RemoteAnalysisCancelled()
             is_last = (attempt + 1) >= total_attempts
             try:
-                with self._inflight_sem:
-                    resp = self._client.client.post(
-                        self._endpoint,
-                        json=payload,
-                        headers=headers,
-                        timeout=self._timeout,
-                    )
+                resp = self._client.client.post(
+                    self._endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=min(self._timeout, self._remaining(deadline)),
+                    follow_redirects=False,
+                )
+                self._remaining(deadline)
+                _RemoteAnalysisRejected.check(resp)
                 if resp.status_code in _REMOTE_TRANSIENT_STATUS_CODES and not is_last:
                     continue
                 resp.raise_for_status()
                 return _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
+            except _RemoteAnalysisRejected:
+                raise
             except (httpx.TimeoutException, LiteLLMTimeout) as exc:
                 if not is_last:
                     continue
@@ -1334,7 +1456,9 @@ class RemotePresidioOnnxAnalyzer:
                 raise DetectorExecutionError(
                     str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
                 ) from exc
-            except (httpx.HTTPError, ValidationError, ValueError, OSError, RuntimeError) as exc:
+            except ValidationError:
+                raise _RemoteAnalysisRejected("Invalid analyzer response", detector="remote_presidio_onnx") from None
+            except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
                 raise DetectorExecutionError(
                     str(exc), code="detector_unavailable", detector="remote_presidio_onnx"
                 ) from exc
@@ -1344,12 +1468,19 @@ class RemotePresidioOnnxAnalyzer:
         self,
         key: str,
         load: Callable[[], _ChunkRows],
+        deadline: float,
     ) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
         task: Final = Future[_ChunkRows]()
         with self._pending_lock:
             existing: Final = self._pending.setdefault(key, task)
         if existing is not task:
-            return existing.result()
+            try:
+                return existing.result(timeout=self._remaining(deadline))
+            except _RemoteAnalysisCancelled:
+                # Another request may have owned this shared operation and cancelled its own retry.
+                return load()
+            except TimeoutError as exc:
+                raise _deadline_exceeded() from exc
         try:
             result: Final = load()
         except BaseException as exc:
@@ -1362,6 +1493,59 @@ class RemotePresidioOnnxAnalyzer:
             with self._pending_lock:
                 del self._pending[key]
 
+    def _can_fallback(self, error: BaseException) -> bool:
+        return (
+            self._allow_fallback
+            and self._fallback is not None
+            and isinstance(error, DetectorExecutionError)
+            and not isinstance(error, _RemoteAnalysisRejected)
+        )
+
+    def _fetch_wave(
+        self,
+        chunks: Sequence[_PackedChunk],
+        fetch: Callable[[_PackedChunk], _ChunkRows],
+        deadline: float,
+        cancelled: threading.Event,
+    ) -> tuple[_ChunkRows, ...]:
+        def release(task: Future[_ChunkRows]) -> None:
+            # Signal peers before releasing the slot to a waiting segment of the same request.
+            error: Final = None if task.cancelled() else task.exception()
+            if error is not None and not self._can_fallback(error):
+                cancelled.set()
+            self._inflight_sem.release()
+
+        futures: Final[list[Future[_ChunkRows]]] = []  # mutable-ok: track partially submitted work for cancellation
+        try:
+            for chunk in chunks:
+                if cancelled.is_set():
+                    break
+                if not self._inflight_sem.acquire(timeout=self._remaining(deadline)):
+                    raise _deadline_exceeded()
+                if cancelled.is_set():
+                    self._inflight_sem.release()
+                    break
+                try:
+                    task = self._pool.submit(fetch, chunk)
+                except BaseException:
+                    self._inflight_sem.release()
+                    raise
+                task.add_done_callback(release)
+                futures.append(task)
+            for completed in as_completed(futures, timeout=self._remaining(deadline)):
+                error = completed.exception()
+                # With local fallback enabled, a transient failure cannot hide another worker's explicit rejection.
+                if error is not None and not self._can_fallback(error):
+                    raise error
+            if cancelled.is_set():
+                raise _RemoteAnalysisCancelled()
+            return tuple(future.result() for future in futures)
+        except TimeoutError as exc:
+            raise _deadline_exceeded() from exc
+        finally:
+            for future in futures:
+                future.cancel()
+
     def _analyze_remote(
         self,
         *,
@@ -1369,11 +1553,17 @@ class RemotePresidioOnnxAnalyzer:
         history: AnalysisCache | None,
         excluded: tuple[tuple[int, int], ...],
         packed: bool,
+        deadline: float,
+        cancelled: threading.Event,
         language: str,
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
     ) -> tuple[DetectedEntity, ...]:
-        skip_metadata: Final = not bool(frozenset(entities) & IRREVERSIBLE_ENTITY_TYPES)
+        requested: Final = frozenset(entities)
+        # Default runs already isolate credentials locally. Keep explicit secret scans over all metadata.
+        skip_metadata: Final = requested.isdisjoint(IRREVERSIBLE_ENTITY_TYPES) or requested.issuperset(
+            DEFAULT_PII_ENTITIES
+        )
         chunks: Final = _build_remote_chunks(
             text, self._max_chunk_chars, skip_metadata=skip_metadata, excluded=excluded
         )
@@ -1381,14 +1571,22 @@ class RemotePresidioOnnxAnalyzer:
             return ()
 
         def valid(chunk: _PackedChunk, rows: _ChunkRows) -> bool:
-            return all(0 <= r.start < r.end <= len(chunk.text) and r.entity_type in entities for r in rows)
+            return all(
+                0 <= r.start < r.end <= len(chunk.text) and r.entity_type in entities and 0 <= r.score <= 1
+                for r in rows
+            )
 
         def load(chunk: _PackedChunk, key: str) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
             cached: Final = history.load_chunk(key) if history else None
             if cached is not None:
                 return cached
             rows: Final = self._post_chunk(
-                chunk_text=chunk.text, language=language, score_threshold=score_threshold, entities=entities
+                chunk_text=chunk.text,
+                language=language,
+                score_threshold=score_threshold,
+                entities=entities,
+                deadline=deadline,
+                cancelled=cancelled,
             )
             if history and len(rows) <= 128 and valid(chunk, rows):
                 history.save_chunk(key, tuple(DetectedEntity(r.start, r.end, r.entity_type, r.score) for r in rows))
@@ -1396,21 +1594,26 @@ class RemotePresidioOnnxAnalyzer:
 
         def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
             key: Final = history.cache_key(chunk.text) if history else ""
-            rows: Final = self._shared_chunk(key, lambda: load(chunk, key)) if history else load(chunk, key)
+            rows: Final = self._shared_chunk(key, lambda: load(chunk, key), deadline) if history else load(chunk, key)
             # Check before mapping: dropped rows would become signed negative results for individual fields.
-            if packed and not valid(chunk, rows):
-                raise DetectorExecutionError(
-                    "Invalid packed analyzer result", code="detector_unavailable", detector="remote_presidio_onnx"
+            if not valid(chunk, rows):
+                raise _RemoteAnalysisRejected(
+                    "Invalid packed analyzer result" if packed else "Invalid analyzer result",
+                    detector="remote_presidio_onnx",
                 )
-            return rows
-
-        if len(chunks) == 1:
-            return _merge_chunk_entities(tuple(_map_chunk_rows(chunks[0], fetch(chunks[0]))))
+            return _rescan_slices(chunk, rows, fetch) if len(chunk.slices) > 1 else rows
 
         tagged: Final[list[tuple[DetectedEntity, bool]]] = []  # mutable-ok: collects mapped spans across chunks
-        with ThreadPoolExecutor(max_workers=min(_REMOTE_CHUNK_CONCURRENCY, len(chunks))) as pool:
-            for chunk, rows in zip(chunks, pool.map(fetch, chunks), strict=True):
-                tagged.extend(_map_chunk_rows(chunk, rows))
+        try:
+            for start in range(0, len(chunks), self._concurrency):
+                wave = chunks[start : start + self._concurrency]
+                results = self._fetch_wave(wave, fetch, deadline, cancelled)
+                for chunk, rows in zip(wave, results, strict=True):
+                    tagged.extend(_map_chunk_rows(chunk, rows))
+        except BaseException as exc:
+            if not self._can_fallback(exc):
+                cancelled.set()
+            raise
         return _merge_chunk_entities(tagged)
 
     def _analyze_with_fallback(
@@ -1458,6 +1661,16 @@ class RemotePresidioOnnxAnalyzer:
         analysis: OnnxAnalysis | None = None,
         packed: bool = False,
     ) -> Sequence[RecognizerResultProtocol]:
+        started: Final = self._clock()
+        outer: Final = _REMOTE_BUDGET.get()
+        cancelled: Final = outer.cancelled if outer else threading.Event()
+        if cancelled.is_set():
+            raise _RemoteAnalysisCancelled()
+        budget: Final = (
+            self._deadline_seconds if outer is None else min(self._deadline_seconds, outer.deadline - time.monotonic())
+        )
+        deadline: Final = started + budget
+        self._remaining(deadline)
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
         if self._allow_fallback and self._fallback is not None and self._clock() < self._fallback_until:
@@ -1470,6 +1683,8 @@ class RemotePresidioOnnxAnalyzer:
         try:
             remote: Final = self._analyze_remote(
                 history=analysis.chunks if analysis else None,
+                deadline=deadline,
+                cancelled=cancelled,
                 packed=packed,
                 excluded=analysis.excluded if analysis else (),
                 text=text,
@@ -1477,14 +1692,16 @@ class RemotePresidioOnnxAnalyzer:
                 score_threshold=score_threshold,
                 entities=entities,
             )
+        except _RemoteAnalysisRejected:
+            raise
         except DetectorExecutionError as exc:
+            self._remaining(deadline)
             if self._allow_fallback and self._fallback is not None:
                 if self._fallback_cooldown > 0:
                     self._fallback_until = self._clock() + self._fallback_cooldown
                 verbose_proxy_logger.warning(
-                    "[LocalPresidio] Remote ONNX analyzer %s (%s); falling back to local analyzer",
+                    "[LocalPresidio] Remote ONNX analyzer %s; falling back to local analyzer",
                     exc.code,
-                    exc,
                 )
                 return self._analyze_with_fallback(
                     text=text,
@@ -1493,6 +1710,7 @@ class RemotePresidioOnnxAnalyzer:
                     entities=entities,
                 )
             raise
+        self._remaining(deadline)
         if analysis is not None:
             analysis.record(remote)
         return remote
@@ -1506,6 +1724,30 @@ def _analyzer_entities(
     if is_remote and cfg.detect_address and "STREET_ADDRESS" not in cfg.entities:
         return [*cfg.entities, "STREET_ADDRESS"]
     return list(cfg.entities)
+
+
+def _local_contact_candidates(
+    text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool
+) -> Iterator[DetectedEntity]:
+    if "PERSON" in cfg.entities:
+        yield from find_contextual_chinese_names(text)
+        if name_lines:
+            for match in _NAME_LINE.finditer(text):
+                yield DetectedEntity(*match.span(1), "PERSON", 0.85)
+    if "PHONE_NUMBER" in cfg.entities:
+        for match in _LABELED_MOBILE_RE.finditer(text):
+            yield DetectedEntity(*match.span(1), "PHONE_NUMBER", 1.0)
+        if is_remote:
+            for match in _CN_MOBILE_RE.finditer(text):
+                yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
+    if not is_remote:
+        return
+    if "EMAIL_ADDRESS" in cfg.entities and "@" in text and CJK_CHAR_RE.search(text):
+        for match in re.finditer(EMAIL_PATTERN.regex, text):
+            yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
+    if cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:
+        for match in re.finditer(CN_ID_PATTERN.regex, text):
+            yield DetectedEntity(*match.span(), "CN_ID_CARD", CN_ID_PATTERN.score)
 
 
 class PiiDetector:
@@ -1542,6 +1784,8 @@ class PiiDetector:
                 base_url=self._config.remote_analyzer_url,
                 api_key=self._config.remote_analyzer_api_key,
                 timeout_seconds=self._config.remote_analyzer_timeout_seconds,
+                deadline_seconds=self._config.remote_analyzer_deadline_seconds,
+                concurrency=self._config.remote_analyzer_concurrency,
                 max_chunk_chars=self._config.remote_analyzer_chunk_chars,
                 max_retries=self._config.remote_analyzer_max_retries,
                 allow_fallback=self._config.remote_analyzer_fallback_to_local,
@@ -1849,17 +2093,8 @@ class PiiDetector:
             else ((primary_lang, "en") if run_en_second else (primary_lang,))
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
-        if name_lines and "PERSON" in cfg.entities:
-            collected.extend(DetectedEntity(*match.span(1), "PERSON", 0.85) for match in _NAME_LINE.finditer(text))
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
-        if "PHONE_NUMBER" in cfg.entities:
-            collected.extend(DetectedEntity(*m.span(1), "PHONE_NUMBER", 1.0) for m in _LABELED_MOBILE_RE.finditer(text))
-        if is_remote_engine and "EMAIL_ADDRESS" in cfg.entities and "@" in text:
-            collected.extend(
-                DetectedEntity(*m.span(), "EMAIL_ADDRESS", 1.0)
-                for m in re.finditer(EMAIL_PATTERN.regex, text)
-                if CJK_CHAR_RE.match(text, m.end())
-            )
+        collected.extend(_local_contact_candidates(text, cfg, name_lines=name_lines, is_remote=is_remote_engine))
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:

@@ -55,6 +55,7 @@ class AnalysisCache:
                 config.detect_address,
                 self._ttl,
                 config.remote_analyzer_url,
+                config.remote_analyzer_version,
                 config.remote_analyzer_chunk_chars,
                 config.remote_analyzer_api_key,
                 config.policy_version,

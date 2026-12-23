@@ -15,6 +15,7 @@ from litellm.proxy.guardrails.keyword_match import SearchText
 
 from .config import LocalPresidioConfig
 from .errors import PolicyRelaxationFailure, TaskFidelityPausedFailure, raise_guardrail_blocked
+from .lexicons import IRREVERSIBLE_ENTITY_TYPES
 from .models import SpanTuple, TextSegment
 from .surrogates import ConversationAnonymizer
 
@@ -37,6 +38,7 @@ class PolicyAction(IntEnum):
     PAUSE = 6
 
 
+_SECRET_CATEGORIES: Final = IRREVERSIBLE_ENTITY_TYPES | {"EXECUTION_SECRET"}
 DEFAULT_ENTITY_LEVELS: Final[Mapping[str, SensitivityLevel]] = MappingProxyType(
     {
         "PUBLIC_ENTITY": SensitivityLevel.L0_PUBLIC,
@@ -45,6 +47,7 @@ DEFAULT_ENTITY_LEVELS: Final[Mapping[str, SensitivityLevel]] = MappingProxyType(
         "PHONE_NUMBER": SensitivityLevel.L2_CONFIDENTIAL,
         "WECHAT_ID": SensitivityLevel.L2_CONFIDENTIAL,
         "DE_BIRTHDATE": SensitivityLevel.L2_CONFIDENTIAL,
+        "DATE_OF_BIRTH": SensitivityLevel.L2_CONFIDENTIAL,
         "ORGANIZATION": SensitivityLevel.L2_CONFIDENTIAL,
         "NRP": SensitivityLevel.L2_CONFIDENTIAL,
         "IP_ADDRESS": SensitivityLevel.L2_CONFIDENTIAL,
@@ -61,7 +64,7 @@ DEFAULT_ENTITY_LEVELS: Final[Mapping[str, SensitivityLevel]] = MappingProxyType(
         "US_DRIVER_LICENSE": SensitivityLevel.L3_RESTRICTED,
         "US_BANK_NUMBER": SensitivityLevel.L3_RESTRICTED,
         "MEDICAL_LICENSE": SensitivityLevel.L3_RESTRICTED,
-        "EXECUTION_SECRET": SensitivityLevel.L4_SECRET,
+        **dict.fromkeys(_SECRET_CATEGORIES, SensitivityLevel.L4_SECRET),
         "FILENAME": SensitivityLevel.L2_CONFIDENTIAL,
     }
 )
@@ -115,6 +118,7 @@ _DEFAULT_CALC_FIELDS: Final[frozenset[str]] = frozenset({"quantity", "market_val
 _DEFAULT_ID_FIELDS: Final[frozenset[str]] = frozenset({"account", "account_id", "beneficiary", "owner", "holder"})
 _CHINESE_CITY_RE: Final = re.compile(r"([\u4e00-\u9fff]{2,6}(?:省|市|自治区|特别行政区))")
 _DATE_ISO_RE: Final = re.compile(r"^(\d{4})[-/](\d{1,2})[-/]\d{1,2}$")
+_DATE_ZH_RE: Final = re.compile(r"^(\d{4})年(\d{1,2})月\d{1,2}日?$")
 _DATE_DE_RE: Final = re.compile(r"^\d{1,2}\.(\d{1,2})\.(\d{4})$")
 _AMOUNT_RE: Final = re.compile(r"^\s*([A-Z]{0,3}[$¥€£]?)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*$")
 
@@ -412,7 +416,7 @@ def _validate_rule_and_recipient_invariants(
     policy_version: str,
 ) -> None:
     for rule in spec.scoped_rules:
-        if (rule.category == "EXECUTION_SECRET" or rule.level == SensitivityLevel.L4_SECRET) and (
+        if (rule.category in _SECRET_CATEGORIES or rule.level == SensitivityLevel.L4_SECRET) and (
             rule.action < PolicyAction.DELETE
         ):
             raise_guardrail_blocked(
@@ -755,7 +759,7 @@ def resolve_effective_action(
     text_context: str = "",
 ) -> PolicyAction:
     norm_cat: Final = category.strip().upper()
-    if norm_cat == "EXECUTION_SECRET":
+    if norm_cat in _SECRET_CATEGORIES:
         return PolicyAction.DELETE
     base_lvl = DEFAULT_ENTITY_LEVELS.get(norm_cat, SensitivityLevel.L2_CONFIDENTIAL)  # rebind-ok: tier/context upgrades
     for tier in (policy.tenant, policy.app, policy.request):
@@ -810,7 +814,7 @@ def policy_defines_explicit_action(policy: EffectiveRequestPolicy, category: str
     if not policy.enabled:
         return False
     norm_cat: Final = category.strip().upper()
-    if norm_cat == "EXECUTION_SECRET":
+    if norm_cat in _SECRET_CATEGORIES:
         return True
     base_lvl: Final = DEFAULT_ENTITY_LEVELS.get(norm_cat, SensitivityLevel.L2_CONFIDENTIAL)
     for tier in (policy.tenant, policy.app, policy.request):
@@ -891,8 +895,8 @@ def _partial_mask_value(raw: str) -> str:
 
 def _generalize_value(raw: str, entity_type: str) -> str:
     stripped: Final = raw.strip()
-    if entity_type in {"DE_BIRTHDATE", "DATE"}:
-        iso_m: Final = _DATE_ISO_RE.match(stripped)
+    if entity_type in {"DE_BIRTHDATE", "DATE_OF_BIRTH", "DATE"}:
+        iso_m: Final = _DATE_ISO_RE.match(stripped) or _DATE_ZH_RE.match(stripped)
         if iso_m:
             iso_q: Final = ((int(iso_m.group(2)) - 1) // 3) + 1
             return f"{iso_m.group(1)}-Q{iso_q}"

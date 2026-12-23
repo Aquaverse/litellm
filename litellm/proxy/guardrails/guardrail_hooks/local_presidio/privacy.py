@@ -24,7 +24,7 @@ from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
-from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS
+from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
 from .notices import turn_notice, user_replacements
 from .recognizers import (
@@ -33,6 +33,7 @@ from .recognizers import (
     detect_language,
     is_non_entity_label,
     iter_execution_secret_candidates,
+    remote_analysis_budget,
 )
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
@@ -43,7 +44,20 @@ ClientCategory: TypeAlias = Literal[
     "EMAIL", "PHONE", "ID", "CARD", "IP", "SECRET", "ACCOUNT", "PUBLIC_KEY", "PRIVATE_KEY"
 ]
 Category: TypeAlias = Literal[
-    "EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "SECRET", "ACCOUNT", "PUBLIC_KEY", "PRIVATE_KEY", "TERM"
+    "EMAIL",
+    "PHONE",
+    "PERSON",
+    "ID",
+    "CARD",
+    "ADDRESS",
+    "IP",
+    "SECRET",
+    "ACCOUNT",
+    "PUBLIC_KEY",
+    "PRIVATE_KEY",
+    "TERM",
+    "ORGANIZATION",
+    "DATE_OF_BIRTH",
 ]
 _CREDENTIALS: Final[Mapping[str, Category]] = MappingProxyType(
     {"LOGIN_ACCOUNT": "ACCOUNT", "PUBLIC_KEY": "PUBLIC_KEY", "PRIVATE_KEY": "PRIVATE_KEY"}
@@ -59,6 +73,8 @@ _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
         "EMAIL": "EMAIL_ADDRESS",
         "PHONE": "PHONE_NUMBER",
         "PERSON": "PERSON",
+        "ORGANIZATION": "ORGANIZATION",
+        "DATE_OF_BIRTH": "DATE_OF_BIRTH",
         "ID": "CN_ID_CARD",
         "CARD": "CREDIT_CARD",
         "ADDRESS": "STREET_ADDRESS",
@@ -66,7 +82,9 @@ _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
         "TERM": "ENTERPRISE_TERM",
     }
 )
-_CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType({kind: cat for cat, kind in _ENTITIES.items()})
+_CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType(
+    {**{kind: cat for cat, kind in _ENTITIES.items()}, "DE_BIRTHDATE": "DATE_OF_BIRTH"}
+)
 _OCTET: Final = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填写|提供|设置|录入|补充)")
 _CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
@@ -91,7 +109,9 @@ _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
         "IP": re.compile(
             rf"(?<![\d.])(?:10\.{_OCTET}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.{_OCTET}){{2}}(?!\d|\.\d)"
         ),
-        "SECRET": re.compile(r"(?:api[_ -]?key|password|密码)[ \t]*[:：=][ \t]*[^\s,，;；。'\"“]+", re.I),
+        "SECRET": re.compile(
+            r"(?<![A-Za-z0-9_])(?:api[_ -]?key|password|密码)[ \t]*[:：=][ \t]*[^\s,，;；。'\"“]+", re.I
+        ),
     }
 )
 
@@ -183,7 +203,7 @@ class Privacy(PrivacyRules):
         enabled: Final = self.enabled("attachment", prefs)
         return any(
             self.mode(category) == "block" or (enabled and self.mode(category) != "off")
-            for category in (*_PATTERNS, *_CREDENTIALS.values())
+            for category in (*_PATTERNS, *_CREDENTIALS.values(), "ORGANIZATION", "DATE_OF_BIRTH")
         ) or any(self.keyword_action(keyword, enabled) != "off" for keyword in self.keywords)
 
     def mode(self, category: Category) -> Action:
@@ -346,6 +366,10 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
 
     def mapped() -> Iterator[Match]:
         for start, end, kind, _ in spans:
+            if kind in IRREVERSIBLE_ENTITY_TYPES:
+                secret_category = _CREDENTIALS.get(kind, "SECRET")
+                yield Match(start, end, secret_category, secret_category, "mask")
+                continue
             category = _CATEGORIES.get(kind)
             if category is None or category == "TERM":
                 continue
@@ -482,7 +506,9 @@ def _scan(
         extra: Final = (
             Match(m.start, m.end, m.category, m.rule, policy.mode(m.category))
             for m in cache[text]
-            if m.category in active and (enabled or policy.mode(m.category) == "block")
+            if (m.category in active or m.category in _MASK_ONLY)
+            and policy.mode(m.category) != "off"
+            and (enabled or policy.mode(m.category) == "block")
         )
         return tuple(dict.fromkeys((*baseline, *extra)))
 
@@ -611,7 +637,8 @@ def protect(
     }
     tier: Final = evaluate_policy_intersection({"metadata": restrictions}, cfg)
     scan: Final = context or ScanContext()
-    spans: Final = _scan_with_files(parts, policy, prefs, analyzer, scan, tier)
+    with remote_analysis_budget(cfg):
+        spans: Final = _scan_with_files(parts, policy, prefs, analyzer, scan, tier)
 
     def blocks() -> Iterator[Hit]:
         for (src, _), matches in zip(parts, spans, strict=True):

@@ -112,6 +112,7 @@ NER_NON_ENTITY_LABELS: Final[frozenset[str]] = frozenset(
         "digital",
         "internship",
         "student union office",
+        "the employee",
         "visual communication",
         "visual communication design",
         "markdown",

@@ -115,9 +115,23 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Maximum characters sent per remote Presidio ONNX analyze chunk (default 1800).",
     )
+    remote_analyzer_concurrency: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum concurrent ONNX analysis requests per detector (default 2).",
+    )
+    remote_analyzer_deadline_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Total budget for remote analysis including queueing, chunks, and retries (default 30 seconds).",
+    )
+    remote_analyzer_version: str | None = Field(
+        default=None,
+        description="Analyzer revision used to separate cached detections across model and rule updates.",
+    )
     remote_analyzer_max_retries: int | None = Field(
         default=None,
-        description="Number of transient timeout or 5xx retries per remote Presidio ONNX chunk (default 1).",
+        description="Number of transient timeout or 5xx retries per remote Presidio ONNX chunk (default 0).",
     )
     remote_analyzer_fallback_to_local: bool | None = Field(
         default=None,

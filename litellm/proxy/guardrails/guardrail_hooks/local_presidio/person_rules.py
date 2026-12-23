@@ -8,6 +8,7 @@ from typing import Final
 from .address_rules import DE_STREET_SUFFIX
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
+    BASE_ZH_PERSON_EXCLUDED_WORDS,
     CHINESE_COMPOUND_SURNAMES,
     CHINESE_SINGLE_SURNAMES,
     COMMON_LATIN_SURNAMES,
@@ -111,6 +112,26 @@ DE_PERSON_PATTERNS: Final[tuple[PatternSpec, ...]] = (
 )
 
 _LATIN_WORD: Final = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’\-][A-Za-zÀ-ÖØ-öø-ÿ]+)*")
+_ZH_EXPLICIT_NAME_RE: Final = re.compile(
+    r"(?:我叫|我是|本人叫|寄给|(?:姓名|联系人|收件人|负责人|客户|患者|员工)[ \t]*[：:是为])[ \t]*"
+    r"([\u4e00-\u9fff]{2,4}?)(?=(?:先生|女士|老师|博士|教授|主任|经理|同学)?(?:$|[\s，。！？；：、,.;!?:）)\"”’<]))"
+)
+_JSON_CONTACT_RE: Final = re.compile(
+    r'[{,]\s*"(?:contact|contact_name|full_name|联系人|姓名|收件人|负责人)"\s*:\s*"[ \t]*'
+    r'([\u4e00-\u9fff]{2,4})[ \t]*"(?=\s*[,}])',
+    re.IGNORECASE,
+)
+_OCR_SPACE: Final = r"[ \t\u00a0\u3000]"
+_OCR_GAP: Final = rf"{_OCR_SPACE}{{0,3}}"
+_OCR_LABEL: Final = (
+    rf"(?:姓{_OCR_GAP}名|联{_OCR_GAP}系{_OCR_GAP}人|收{_OCR_GAP}件{_OCR_GAP}人|负{_OCR_GAP}责{_OCR_GAP}人)"
+    rf"(?:{_OCR_GAP}[：:]{_OCR_GAP}|{_OCR_SPACE}{{1,8}})"
+)
+_OCR_LABEL_END_RE: Final = re.compile(rf"{_OCR_LABEL}\Z")
+_OCR_VALUE: Final = rf"[\u4e00-\u9fff](?:{_OCR_SPACE}{{1,3}}[\u4e00-\u9fff]){{1,3}}"
+_OCR_NAME_RE: Final = re.compile(rf"{_OCR_LABEL}({_OCR_VALUE})(?={_OCR_SPACE}{{0,8}}(?:$|[\r\n，。；;、,]))")
+_CSV_NAME_FIELDS: Final = frozenset({"user", "name", "contact", "full_name", "姓名", "联系人", "收件人", "负责人"})
+_CSV_FIELD_RE: Final = re.compile(r'(?:^|,)(?:[ \t]*"((?:[^"]|"")*)"[ \t]*|([^",]*))(?=,|$)')
 _ZH_PERSON_PREFIX_RE: Final = re.compile(
     r"(?:我是|我叫|姓名是|姓名为|本人叫|联系人是|联系人：|联系人:|"
     r"用户叫|用户是|同事是|同事叫|朋友是|朋友叫|"
@@ -264,7 +285,9 @@ def _chinese_surname_length(name: str) -> int:
 
 
 def is_plausible_chinese_name(name: str) -> bool:
-    if not name or not all("\u4e00" <= ch <= "\u9fff" for ch in name):
+    if not name or name in {"公司", "管理员", "经理", "程序员", "全员", "全部", "家里", "家人", "家中", "家属"}:
+        return False
+    if not all("\u4e00" <= ch <= "\u9fff" for ch in name):
         return False
     surname_len: Final = _chinese_surname_length(name)
     if surname_len == 1:
@@ -274,11 +297,60 @@ def is_plausible_chinese_name(name: str) -> bool:
     return False
 
 
+def _csv_cells(row: str) -> tuple[tuple[int, int], ...]:
+    """Keep source offsets for a single CSV record, rejecting malformed quoting."""
+    matches: Final = tuple(_CSV_FIELD_RE.finditer(row))
+    if sum(match.end() - match.start() for match in matches) != len(row):
+        return ()
+    return tuple(match.span(1 if match[1] is not None else 2) for match in matches)
+
+
+def _csv_name_ranges(text: str) -> Iterator[tuple[int, int]]:
+    if "," not in text or "\n" not in text or not CJK_CHAR_RE.search(text):
+        return
+    columns: tuple[int, ...] = ()  # rebind-ok: track header columns until the next table
+    width = 0  # rebind-ok: reject rows with a different number of fields
+    for line in re.finditer(r"(?m)^[^\r\n]*", text):
+        row = line[0]
+        cells = _csv_cells(row) if "," in row else ()
+        if not columns or len(cells) != width:
+            columns = tuple(
+                i
+                for i, (start, end) in enumerate(cells)
+                if row[start:end].strip(" \t\ufeff").lower() in _CSV_NAME_FIELDS
+            )
+            width = len(cells)
+            continue
+        for col in columns:
+            start, end = cells[col]
+            field = row[start:end]
+            if is_plausible_chinese_name(field.strip()):
+                offset = line.start() + start
+                yield offset + len(field) - len(field.lstrip()), offset + len(field.rstrip())
+
+
+def _is_ocr_name(value: str) -> bool:
+    compact: Final = "".join(value.split())
+    return compact not in BASE_ZH_PERSON_EXCLUDED_WORDS and is_plausible_chinese_name(compact)
+
+
+def find_contextual_chinese_names(text: str) -> Iterator[DetectedEntity]:
+    for pattern in (_ZH_EXPLICIT_NAME_RE, _JSON_CONTACT_RE):
+        for match in pattern.finditer(text):
+            if is_plausible_chinese_name(match[1]):
+                yield DetectedEntity(*match.span(1), "PERSON", 0.95, context_validated=True)
+    for match in _OCR_NAME_RE.finditer(text):
+        if _is_ocr_name(match[1]):
+            yield DetectedEntity(*match.span(1), "PERSON", 0.95, context_validated=True)
+    for start, end in _csv_name_ranges(text):
+        yield DetectedEntity(start, end, "PERSON", 0.95, context_validated=True)
+
+
 def has_chinese_person_evidence(text: str, start: int, end: int) -> bool:
     name: Final = text[start:end].strip()
-    if not is_plausible_chinese_name(name):
-        return False
     before: Final = text[max(0, start - 20) : start]
+    if not is_plausible_chinese_name(name):
+        return bool(_OCR_LABEL_END_RE.search(before) and re.fullmatch(_OCR_VALUE, name)) and _is_ocr_name(name)
     after: Final = text[end : min(len(text), end + 10)]
     if _ZH_PERSON_PREFIX_RE.search(before) or _ZH_PERSON_SUFFIX_RE.search(after):
         return True

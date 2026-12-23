@@ -1831,6 +1831,8 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
                     "EMAIL": "mask",
                     "PHONE": "replace",
                     "PERSON": "replace",
+                    "ORGANIZATION": "replace",
+                    "DATE_OF_BIRTH": "replace",
                     "ID": "replace",
                     "CARD": "replace",
                     "ADDRESS": "replace",

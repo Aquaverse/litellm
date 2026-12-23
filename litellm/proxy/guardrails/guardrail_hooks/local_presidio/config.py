@@ -27,12 +27,19 @@ DEFAULT_PII_ENTITIES: Final[tuple[str, ...]] = (
     "DE_TAX_ID",
     "DE_SV_NUMBER",
     "DE_BIRTHDATE",
+    "DATE_OF_BIRTH",
+    "API_KEY",
+    "SECRET",
+    "OTP",
 )
 
 DEFAULT_ANALYZE_ROLES: Final[frozenset[str]] = frozenset({"user", "tool", "function"})
 VALID_POLICIES: Final[frozenset[str]] = frozenset({"redact", "pass", "drop", "block"})
 DEFAULT_OCR_LANGS: Final = "chi_sim+eng"
 DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS: Final = 1800
+DEFAULT_REMOTE_ANALYZER_CONCURRENCY: Final = 2
+DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS: Final = 30.0
+DEFAULT_REMOTE_ANALYZER_VERSION: Final = "cluener-v2"
 _FALLBACK_PROCESS_SALT: Final = os.urandom(32)
 
 
@@ -178,8 +185,11 @@ class LocalPresidioConfig:
     remote_analyzer_url: str = ""
     remote_analyzer_api_key: str = ""
     remote_analyzer_timeout_seconds: float = 10.0
+    remote_analyzer_deadline_seconds: float = DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS
+    remote_analyzer_concurrency: int = DEFAULT_REMOTE_ANALYZER_CONCURRENCY
+    remote_analyzer_version: str = DEFAULT_REMOTE_ANALYZER_VERSION
     remote_analyzer_chunk_chars: int = DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS
-    remote_analyzer_max_retries: int = 1
+    remote_analyzer_max_retries: int = 0
     remote_analyzer_fallback_to_local: bool = False
     public_persons_path: str = ""
     extra_excluded_words: frozenset[str] = frozenset({"json", "openclaw"})
@@ -223,7 +233,7 @@ class LocalPresidioConfig:
             bool(self.remote_analyzer_url),
         )
         bits: Final = "".join("1" if flag else "0" for flag in flags)
-        return f"{'|'.join(self.entities)}#{bits}"
+        return f"{'|'.join(self.entities)}#{bits}#{self.remote_analyzer_version}"
 
     @classmethod
     def from_env(cls, overrides: Mapping[str, object] | None = None) -> LocalPresidioConfig:
@@ -378,6 +388,22 @@ class LocalPresidioConfig:
                 "remote_analyzer_api_key", "PII_REMOTE_ANALYZER_API_KEY", remote_key_fallback
             ),
             remote_analyzer_timeout_seconds=remote_timeout_seconds,
+            remote_analyzer_deadline_seconds=pick_float(
+                "remote_analyzer_deadline_seconds",
+                "PII_REMOTE_ANALYZER_DEADLINE_SECONDS",
+                DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
+                0.1,
+            ),
+            remote_analyzer_concurrency=pick_int(
+                "remote_analyzer_concurrency",
+                "PII_REMOTE_ANALYZER_CONCURRENCY",
+                DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
+                1,
+            ),
+            remote_analyzer_version=pick_str(
+                "remote_analyzer_version", "PII_REMOTE_ANALYZER_VERSION", DEFAULT_REMOTE_ANALYZER_VERSION
+            )
+            or DEFAULT_REMOTE_ANALYZER_VERSION,
             remote_analyzer_chunk_chars=pick_int(
                 "remote_analyzer_chunk_chars",
                 "PII_REMOTE_ANALYZER_CHUNK_CHARS",
@@ -387,7 +413,7 @@ class LocalPresidioConfig:
             remote_analyzer_max_retries=pick_int(
                 "remote_analyzer_max_retries",
                 "PII_REMOTE_ANALYZER_MAX_RETRIES",
-                1,
+                0,
                 0,
             ),
             remote_analyzer_fallback_to_local=pick_bool(

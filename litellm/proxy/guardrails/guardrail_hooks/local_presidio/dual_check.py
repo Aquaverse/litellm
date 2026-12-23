@@ -25,6 +25,7 @@ from .errors import (
     DetectorUnavailableFailure,
     DualCheckConflictFailure,
     ForgedInternalContextFailure,
+    L4IsolationFailure,
     LocalOnlyViolationFailure,
     UnlocatableSpanFailure,
     raise_guardrail_blocked,
@@ -37,6 +38,7 @@ from .recognizers import (
     PHONE_PATTERN,
     PiiDetector,
     find_execution_secrets,
+    remote_analysis_budget,
     resolve_overlaps,
 )
 
@@ -563,6 +565,12 @@ def _locate_semantic_span(text: str, span: SemanticSpan) -> tuple[int, int]:
     raise_guardrail_blocked(UnlocatableSpanFailure(span.entity_type, span.matched_text))
 
 
+def ensure_credentials_isolated(text: str, spans: Sequence[SpanTuple]) -> None:
+    for start, end, kind, _ in spans:
+        if kind in IRREVERSIBLE_ENTITY_TYPES and not re.fullmatch(r"\[REDACTED:[A-Z_]+\]", text[start:end]):
+            raise_guardrail_blocked(L4IsolationFailure("Credential detected after local isolation"))
+
+
 def _effective_rule_decision(entity_type: str) -> SpanDecision:
     return "redact" if entity_type in IRREVERSIBLE_ENTITY_TYPES else "anonymize"
 
@@ -680,28 +688,35 @@ class DualCheckEngine:
     ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: assembled detector output by unique text
         analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
 
-        sem: Final = asyncio.Semaphore(_SEGMENT_INSPECT_CONCURRENCY)
-
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
-            async with sem:
-                analysis: Final = analyses.get(txt) if history is not None else None
-                res: Final = await asyncio.to_thread(
-                    self._detector.detect_pii_spans,
-                    txt,
-                    analysis=analysis,
-                    use_local_cache=not self._config.remote_analyzer_url,
-                )
-                if history is not None and analysis is not None and analysis.completed is not None:
-                    await history.save(txt, analysis.completed)
-                return txt, res
+            analysis: Final = analyses.get(txt) if history is not None else None
+            res: Final = await asyncio.to_thread(
+                self._detector.detect_pii_spans,
+                txt,
+                analysis=analysis,
+                use_local_cache=not self._config.remote_analyzer_url,
+            )
+            if history is not None and analysis is not None and analysis.completed is not None:
+                await history.save(txt, analysis.completed)
+            return txt, res
 
+        results: Final[dict[str, tuple[str, tuple[SpanTuple, ...], bool]]] = {}  # mutable-ok: bounded detector batches
         try:
-            pairs: Final = await asyncio.gather(*(_run_one(txt) for txt in unique_texts))
+            for start in range(0, len(unique_texts), _SEGMENT_INSPECT_CONCURRENCY):
+                batch = unique_texts[start : start + _SEGMENT_INSPECT_CONCURRENCY]
+                tasks = tuple(asyncio.create_task(_run_one(txt)) for txt in batch)
+                try:
+                    results.update(await asyncio.gather(*tasks))
+                finally:
+                    # gather propagates a peer's exception without cancelling pending segments.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
         except DetectorExecutionError as err:
             if err.code == "detector_timeout":
                 raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))
             raise_guardrail_blocked(DetectorUnavailableFailure(str(err), err.detector))
-        return dict(pairs)
+        return results
 
     async def inspect_segments(
         self,
@@ -716,13 +731,23 @@ class DualCheckEngine:
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
-        detected_by_text: Final = await self._detect_unique_texts(segments, history)
+        with remote_analysis_budget(cfg):
+            try:
+                detected_by_text: Final = await asyncio.wait_for(
+                    self._detect_unique_texts(segments, history),
+                    timeout=cfg.remote_analyzer_deadline_seconds if cfg.remote_analyzer_url else None,
+                )
+            except asyncio.TimeoutError:
+                raise_guardrail_blocked(
+                    DetectorTimeoutFailure("Remote analysis deadline exceeded", "remote_presidio_onnx")
+                )
         seen_texts: Final[set[str]] = set()  # mutable-ok: marks first vs repeated occurrences in request
 
         for seg in segments:
             if not seg.analyze or not seg.text.strip():
                 continue
             lang, rule_spans, initial_hit = detected_by_text[seg.text]
+            ensure_credentials_isolated(seg.text, rule_spans)
             hit = True if seg.text in seen_texts else initial_hit
             seen_texts.add(seg.text)
 
@@ -774,6 +799,7 @@ class DualCheckEngine:
                 field_path=seg.field_path,
                 min_confidence=cfg.min_confidence_threshold,
             )
+            ensure_credentials_isolated(seg.text, merged)
             seg.spans = merged
 
         return rule_span_count, semantic_span_count, cache_hits, char_len

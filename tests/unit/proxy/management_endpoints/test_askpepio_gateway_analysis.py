@@ -32,6 +32,53 @@ class _Payload(BaseModel):
     text: str
 
 
+def _analyze_entity(kind: str, value: str, policy: Privacy, prefix: str = "") -> privacy.Protection:
+    def respond(request: httpx.Request) -> httpx.Response:
+        text: Final = _Payload.model_validate_json(request.content).text
+        start: Final = text.index(value)
+        return httpx.Response(200, json=[dict(start=start, end=start + len(value), entity_type=kind, score=0.96)])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(remote_analyzer_url=_URL, scope_hash_key=os.urandom(32)),
+            analyzer=RemotePresidioOnnxAnalyzer(base_url=_URL, http_client=HTTPHandler(client=client)),
+        )
+        return privacy.protect((("attachment", prefix + value),), policy, privacy.Preferences(), detector=detector)
+
+
+@pytest.mark.parametrize(
+    ("kind", "prefix", "value", "pattern"),
+    (
+        ("DATE_OF_BIRTH", "出生日期", "1992年3月18日", r"\d{4}年\d{1,2}月\d{1,2}日"),
+        ("DATE_OF_BIRTH", "Date of birth: ", "1993-06-12", r"\d{4}-\d{2}-\d{2}"),
+        ("DE_BIRTHDATE", "Geburtsdatum: ", "04.07.1994", r"\d{2}\.\d{2}\.\d{4}"),
+        ("ORGANIZATION", "所属公司：", "云帆测试有限公司", r".+"),
+    ),
+)
+def test_remote_birthdates_and_organizations_follow_attachment_policy(
+    kind: str, prefix: str, value: str, pattern: str
+) -> None:
+    category: Final[privacy.Category] = "ORGANIZATION" if kind == "ORGANIZATION" else "DATE_OF_BIRTH"
+    result: Final = _analyze_entity(kind, value, Privacy(scope="attachments"), prefix)
+    assert [(hit.category, hit.action) for hit in result.hits] == [(category, "replace")]
+    assert value not in result.texts[0]
+    assert re.fullmatch(pattern, result.texts[0].removeprefix(prefix))
+    assert restore_sensitive_text(result.texts[0], result.restore) == prefix + value
+    assert _analyze_entity(kind, value, Privacy(rules={category: "block"}), prefix).blocked
+    disabled: Final = _analyze_entity(kind, value, Privacy(scope="all", rules={category: "off"}), prefix)
+    assert disabled.texts == (prefix + value,) and not disabled.restore
+
+
+@pytest.mark.parametrize("kind", ("API_KEY", "SECRET", "OTP"))
+def test_remote_only_credentials_are_never_reversible(kind: str) -> None:
+    value: Final = "opaque" + os.urandom(6).hex()
+    blocked: Final = _analyze_entity(kind, value, Privacy(scope="all"))
+    assert blocked.blocked and not blocked.restore and not blocked.texts
+    masked: Final = _analyze_entity(kind, value, Privacy(scope="all", rules={"SECRET": "replace"}))
+    assert masked.texts == ("[REDACTED]",) and not masked.restore
+    assert [(hit.category, hit.action) for hit in masked.hits] == [("SECRET", "mask")]
+
+
 @pytest.fixture()
 def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     calls: Final[list[str]] = []  # mutable-ok: capture the remote API inputs
@@ -624,6 +671,58 @@ def test_concurrent_retries_share_scoped_recognition(sent: list[str]) -> None:
     sent.clear()
     _run(_LABEL, system=prompt)
     assert not sent
+
+
+@pytest.mark.parametrize(
+    "label",
+    (
+        "验证码为",
+        "短信验证码 ",
+        "动态码：",
+        "OTP ",
+        "verification code is ",
+        "MYSQL_PASSWORD=",
+        "GITLAB_TOKEN=",
+        "secret=",
+        "AWS_SECRET_ACCESS_KEY=",
+    ),
+)
+def test_managed_codes_and_environment_credentials_never_reach_the_analyzer(label: str, sent: list[str]) -> None:
+    secret: Final = "731" + "246"
+    text: Final = f"{label}{secret}，订单号：371824。"
+    assert _run(text, enabled=False).protected.blocked and not sent
+    masked: Final = _run(text, policy=Privacy(rules={"SECRET": "replace"}))
+    assert sent and all(secret not in item for item in sent)
+    assert not masked.protected.restore
+    assert secret not in masked.messages[-1].content
+    assert masked.messages[-1].content.endswith("[REDACTED]，订单号：371824。")
+
+
+def test_managed_tool_arguments_mask_nested_credentials_before_remote_analysis(sent: list[str]) -> None:
+    import json
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+
+    value: Final = "mock" + "-value"
+    args: Final = {"db_password": value, "refresh_token": value, "验证码": 481729, "order": 729101}
+    function: Final = {"name": "store", "arguments": json.dumps({"fields": args})}
+    msg: Final = Message.model_validate(
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function", "function": function}]}
+    )
+    policy: Final = Privacy(scope="all", rules={"SECRET": "replace"})
+    protected, messages, _ = protect_chat((msg,), None, ("body",), policy, privacy.Preferences())
+    assert sent and all(value not in text and "481729" not in text for text in sent)
+    assert not protected.restore and messages[0].tool_calls
+    assert json.loads(messages[0].tool_calls[0].function.arguments) == {
+        "fields": {"db_password": "[REDACTED]", "refresh_token": "[REDACTED]", "验证码": "[REDACTED]", "order": 729101}
+    }
+
+
+def test_order_numbers_token_counts_and_code_instructions_are_not_credentials(sent: list[str]) -> None:
+    text: Final = "订单号：731246，验证码有效期为5分钟。max_tokens=5000 input_token=20 token_count=18"
+    result: Final = _run(text)
+    assert not result.protected.blocked and result.messages[-1].content == text
+    assert text in sent
 
 
 def test_remote_analysis_never_receives_credential_values_and_retains_name_offsets(sent: list[str]) -> None:
