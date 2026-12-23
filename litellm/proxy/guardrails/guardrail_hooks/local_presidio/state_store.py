@@ -172,7 +172,9 @@ class PresidioStateStore:
         if auth_context is not None and not auth_tenant:
             return ""
 
-        if for_analysis and not session_val and not any(ident for ns, ident in auth_pairs if ns in ("user", "key")):
+        # A shared team and a caller-chosen conversation ID cannot authorize access to prior originals.
+        has_principal: Final = any(ident for ns, ident in auth_pairs if ns in ("user", "key"))
+        if not has_principal and (not for_analysis or not session_val):
             return ""
 
         scope: Final = {
@@ -201,8 +203,10 @@ class PresidioStateStore:
                 )
             ),
         }
-        if for_analysis:
-            scope.update(auth_pairs)
+        scope.update(auth_pairs)
+        if not for_analysis:
+            scope["restore_version"] = "2"
+            scope["end_user"] = _nonempty_str(api_key_data.get("end_user_id"))
         if not any(scope.values()):
             return f"session:{session_val}"
         material: Final = json.dumps(

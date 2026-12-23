@@ -360,7 +360,7 @@ async def test_gmail_replacement_only_changes_the_address_and_round_trips_across
         dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
     )
     email: Final = "reader.qa39@gmail.com"
-    auth: Final = UserAPIKeyAuth(team_id="test")
+    auth: Final = UserAPIKeyAuth(team_id="test", user_id="reader")
 
     async def turn(prompt: str) -> tuple[str, str]:
         messages: Final = [{"role": "tool", "content": email}, {"role": "user", "content": prompt}]
@@ -1022,7 +1022,7 @@ async def test_session_consistency_across_workers_via_dual_cache_and_tenant_isol
         dependencies=LocalPresidioDependencies(analyzer=analyzer, dual_cache=shared_cache),
     )
 
-    tenant_a: Final = UserAPIKeyAuth(team_id="tenant-a")
+    tenant_a: Final = UserAPIKeyAuth(team_id="tenant-a", user_id="member-a")
     turn_1: dict[str, object] = {
         "session_id": "conv-99",
         "model": "gpt-5",
@@ -1043,6 +1043,59 @@ async def test_session_consistency_across_workers_via_dual_cache_and_tenant_isol
     alice_fake_turn_2: Final = t2_text.removeprefix("Now only ").removesuffix(" speaks.")
     assert alice_fake_turn_1 != "Alice"
     assert alice_fake_turn_1 == alice_fake_turn_2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_session_restoration_is_bound_to_the_authenticated_principal() -> None:
+    import asyncio
+
+    from litellm.types.utils import Choices, ModelResponse
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", scope_hash_key=b"shared-cluster-key-32-bytes-long")
+    dependencies: Final = LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer(), dual_cache=DualCache())
+    first: Final = LocalPresidioGuardrail(config=cfg, dependencies=dependencies)
+    second: Final = LocalPresidioGuardrail(config=cfg, dependencies=dependencies)
+    original: Final = "reader.qa39@gmail.com"
+    owner: Final = UserAPIKeyAuth(team_id="a", user_id="alice", api_key="device-a", end_user_id="first")
+
+    async def turn(
+        worker: LocalPresidioGuardrail, auth: UserAPIKeyAuth, alias: str = "", session: str = "same"
+    ) -> tuple[str, str]:
+        request: Final[dict[str, object]] = {
+            "metadata": {"session_id": session, "user_id": "alice"},
+            "messages": [{"role": "user", "content": "writer.qa20@gmail.com" if alias else original}],
+        }
+        await worker.async_pre_call_hook(user_api_key_dict=auth, data=request)
+        outbound: Final = _first_message_text(request)
+        response: Final = ModelResponse(
+            choices=[{"index": 0, "message": {"role": "assistant", "content": alias or outbound}}]
+        )
+        restored: Final = await worker.async_post_call_success_hook(request, auth, response)
+        assert isinstance(restored, ModelResponse)
+        choice: Final = restored.choices[0]
+        assert isinstance(choice, Choices) and isinstance(choice.message.content, str)
+        return outbound, choice.message.content
+
+    alias, reply = await turn(first, owner)
+    assert alias != original and reply == original
+    other: Final = UserAPIKeyAuth(team_id="a", user_id="bob", api_key="device-a", end_user_id="first")
+    results: Final = await asyncio.gather(
+        turn(second, owner, alias),
+        turn(first, other, alias),
+        turn(second, other, alias),
+        turn(first, owner, alias, session="elsewhere"),
+        turn(first, UserAPIKeyAuth(team_id="a", user_id="alice", api_key="device-b", end_user_id="first"), alias),
+        turn(first, UserAPIKeyAuth(team_id="a", user_id="alice", api_key="device-a", end_user_id="second"), alias),
+        turn(first, UserAPIKeyAuth(team_id="b", user_id="alice", api_key="device-a", end_user_id="first"), alias),
+    )
+    assert results[0][1] == original
+    assert all(value == alias for _, value in results[1:])
+
+    team_only: Final = UserAPIKeyAuth(team_id="a")
+    anonymous_alias, anonymous_reply = await turn(first, team_only)
+    assert anonymous_alias != original and anonymous_reply == original
+    assert (await turn(first, team_only, anonymous_alias))[1] == anonymous_alias
+    assert (await turn(second, team_only, anonymous_alias))[1] == anonymous_alias
 
 
 @pytest.mark.asyncio
@@ -2814,7 +2867,7 @@ async def test_spaced_chinese_address_boundary_isolation_and_compact_session_reu
             dual_cache=DualCache(),
         ),
     )
-    auth: Final = UserAPIKeyAuth(team_id="team-spaced-addr")
+    auth: Final = UserAPIKeyAuth(team_id="team-spaced-addr", user_id="member")
 
     turn1: dict[str, object] = {
         "metadata": {"session_id": "sess-spaced-addr"},
@@ -2860,7 +2913,7 @@ async def test_phone_tail_and_derived_format_restoration_in_batch_and_streaming(
             dual_cache=DualCache(),
         ),
     )
-    auth: Final = UserAPIKeyAuth(team_id="team-phone-tail")
+    auth: Final = UserAPIKeyAuth(team_id="team-phone-tail", user_id="member")
 
     turn1: dict[str, object] = {
         "metadata": {"session_id": "sess-phone-tail"},
