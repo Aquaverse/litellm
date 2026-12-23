@@ -164,6 +164,7 @@ PHONE_CONTEXT: Final[tuple[str, ...]] = (
 _PEM_DASHES: Final = "-" * 5
 _PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
 _PEM_FOOTER: Final = _PEM_DASHES + "END"
+_ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
 _CREDENTIAL_FIELDS: Final = (
     ("LOGIN_ACCOUNT", r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account"),
     ("PUBLIC_KEY", r"公钥|public[ _-]?key"),
@@ -171,7 +172,7 @@ _CREDENTIAL_FIELDS: Final = (
     ("PASSWORD", r"密码|口令|password|passwd|pwd"),
     ("API_KEY", r"密钥|api[ _-]?key|access[ _-]?key|client[ _-]?secret"),
 )
-CREDENTIAL_FIELD_RE: Final = re.compile("|".join(expr for _, expr in _CREDENTIAL_FIELDS), re.I)
+CREDENTIAL_FIELD_RE: Final = re.compile("|".join(expr for _, expr in _CREDENTIAL_FIELDS) + "|" + _ZH_OTP_FIELD, re.I)
 _CREDENTIAL_VALUE: Final = (
     r"""["']?[ \t]*(?:[:：=]|(?:是(?!否|什么)|为)[ \t]*[:：]?)[ \t]*"""
     r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
@@ -231,6 +232,15 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
         "OTP",
         re.compile(
             r"(?i)\b(?:otp|one[ -]?time[ -]?password|verification[ -]?code)['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9-]{3,16})"
+        ),
+        1,
+    ),
+    (
+        "OTP",
+        re.compile(
+            rf"""{_ZH_OTP_FIELD}['"]?[^\S\r\n]*(?:[是为][^\S\r\n]*)?(?:[:：=][^\S\r\n]*)?['"“「【(（]?"""
+            r"(\d{3,4}[ -]\d{3,4}|(?=[A-Za-z]{0,7}\d)[A-Za-z\d]{4,8})"
+            r"(?![A-Za-z\d_-]|[./]\d|[ \t]*(?:年|月|秒|分钟|小时|毫秒|位数))"
         ),
         1,
     ),
@@ -555,7 +565,36 @@ def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     return _PLATFORM_LIST_END_RE.match(text[end : end + 130]) is not None
 
 
+_EMAIL_PASSWORD_LINE: Final = re.compile(
+    r"^[ \t\u3000]*(?:(?:(?P<login>(?:请)?(?:帮我)?(?:登录|登陆)|login)|邮箱|email)[:： \t][ \t]*)?"
+    rf"{EMAIL_PATTERN.regex}[ \t\u00a0\u3000]+"
+    r"(?P<value>[!-~]{8,128})(?:[ \t，,]+(?P<action>(?:请)?(?:帮我)?(?:登录|登陆)))?。?[ \t\u3000]*\r?$",
+    re.MULTILINE | re.IGNORECASE | re.ASCII,
+)
+_CONTACT_REFERENCE: Final = re.compile(
+    r"[A-Z]{2,}\d+[A-Z]*|[A-Za-z]+(?:19|20)\d{2}(?:\d{4}|[Qq][1-4])?"
+    r"|(?i:order|invoice|ticket|issue|tracking|ref|build|version|report|room|project)[-_]?\d+\w*"
+)
+
+
+def _looks_like_password(pair: re.Match[str]) -> bool:
+    value: Final = pair["value"]
+    if not re.search(r"[A-Za-z]", value) or not re.search(r"\d", value):
+        return False
+    if re.search(EMAIL_PATTERN.regex, value) or "://" in value or re.search(r"\.[A-Za-z]\w*$", value):
+        return False
+    if pair["login"] or pair["action"]:
+        return True
+    if _CONTACT_REFERENCE.fullmatch(value):
+        return False
+    return bool(re.search(r"[!@#$%^&*?~+]|[A-Za-z]\d{2,}[A-Za-z]", value) or re.fullmatch(r"[A-Za-z]{2,}\d{3,}", value))
+
+
 def iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
+    if "@" in text:
+        for pair in _EMAIL_PASSWORD_LINE.finditer(text):
+            if _looks_like_password(pair):
+                yield DetectedEntity(*pair.span("value"), "PASSWORD", 1.0)
     for entity_type, pattern, group in EXECUTION_SECRET_PATTERNS:
         for match in pattern.finditer(text):
             raw_start, raw_end = match.span(group)

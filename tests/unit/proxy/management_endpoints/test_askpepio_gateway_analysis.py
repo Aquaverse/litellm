@@ -16,6 +16,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RemotePresidioOnnxAnalyzer
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
 from litellm.proxy.management_endpoints.askpepio.gateway_policy import Keyword, Privacy
@@ -636,6 +637,80 @@ def test_remote_analysis_never_receives_credential_values_and_retains_name_offse
     assert all("sample" not in request for request in sent)
     masked: Final = result.messages[-1].content
     assert masked.count("[REDACTED]") == 4 and "sample" not in masked and _LABEL not in masked
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value", "suffix"),
+    (
+        ("验证码：", "095" + "123", "，订单号 123456"),
+        ("短信验证码是 ", "406" + "521", "，请勿泄露。"),
+        ("登录验证码为“", "A7" + "x9", "”"),
+        ("验证码 ", "123 " + "456", "，五分钟内有效"),
+        ("验证码：\u3000【", "458" + "041", "】"),
+        ("验证码为「", "1749 " + "026", "」"),
+        ('{"验证码":"', "065" + "321", '"}'),
+        ("验证码", "０３２" + "９８７", "。"),
+        ("qa+test@studio.example ", "tstx" + "8877" + "uuuu", ""),
+        ("前一行\nqa@studio.example\t", "Test@" + "1234", "\r\n下一行"),
+        ("登录：qa@studio.example ", "abc" + "123456", "。"),
+        ("qa@studio.example ", "Abcd" + "1234", "  "),
+        ("请帮我登录 qa@studio.example ", "test_" + "1234", ""),
+        ("qa@studio.example\u3000", "04563" + "xxa", " 帮我登录"),
+    ),
+)
+def test_unlabelled_passwords_and_chinese_codes_never_reach_analyzer(
+    prefix: str, value: str, suffix: str, sent: list[str]
+) -> None:
+    text: Final = prefix + value + suffix
+    for enabled in (False, True):
+        blocked = _run(text, enabled=enabled).protected
+        assert blocked.blocked and not blocked.texts and not blocked.restore and not blocked.tool_restore
+        assert {hit.category for hit in blocked.hits} == {"SECRET"}
+    assert not sent
+    checked: Final = _run(text, policy=Privacy(rules={"SECRET": "replace"}))
+    assert sent and all(value not in sample for sample in sent)
+    outbound: Final = checked.messages[-1].content
+    assert value not in outbound and value not in checked.protected.tool_restore.values()
+    assert restore_sensitive_text(outbound, checked.protected.restore) == prefix + "[REDACTED]" + suffix
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "请解释验证码是什么，短信验证码有效期为 5 分钟。",
+        "验证码 API 文档，验证码 120 秒后过期，验证码 2026-10-05 更新。",
+        "验证码是 6 位数字，验证码：HTTP 接口说明",
+        "qa@studio.example 请帮我写一封邮件",
+        "qa@studio.example tomorrow",
+        "qa@studio.example 13800001111",
+        "qa@studio.example other1234@company.example",
+        "qa@studio.example https://example.org/a2026",
+        "qa@studio.example report2026.xlsx",
+        "qa@studio.example INV-20261234",
+        "qa@studio.example ORD12345678",
+        "qa@studio.example invoice123456",
+        "qa@studio.example Ticket12345",
+        "qa@studio.example AB123456789CN",
+        "qa@studio.example report20261223",
+        "qa@studio.example Part2Draft",
+        "qa@studio.example FY2026Q4",
+        "qa@studio.example build1234beta",
+        "qa@studio.example 2026-12-23",
+        "qa@studio.example 09:30:00",
+        "qa@studio.example 12345678",
+        "qa@studio.example v2026.12.23",
+        "qa@studio.example Project2026",
+        "qa@studio.example\nbuild1234beta",
+        "Please contact qa@studio.example about the Q4 report.",
+        "qa@studio.example updated2026plan today",
+    ),
+)
+def test_code_instructions_and_contact_details_pass_without_credential_blocks(text: str, sent: list[str]) -> None:
+    result: Final = _run(text)
+    assert not result.protected.blocked
+    assert restore_sensitive_text(result.messages[-1].content, result.protected.restore) == text
+    if "@" in text:
+        assert "qa@studio.example" not in result.messages[-1].content
 
 
 def test_invalid_standalone_results_cannot_bypass_a_block_or_cache_a_miss(sent: list[str]) -> None:

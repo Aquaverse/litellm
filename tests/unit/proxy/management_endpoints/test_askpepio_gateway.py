@@ -548,7 +548,8 @@ def test_mandatory_privacy_rules_cover_tools_without_user_opt_in(location: str) 
     assert result.blocked and not messages and tools is None
 
 
-def test_structured_secret_is_blocked_or_masked_without_shifting_following_values() -> None:
+@pytest.mark.parametrize(("key", "value"), (("password", "synthetic"), ("短信验证码", int("437" + "126"))))
+def test_structured_secret_is_blocked_or_masked_without_shifting_following_values(key: str, value: str | int) -> None:
     import json
 
     from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
@@ -558,7 +559,7 @@ def test_structured_secret_is_blocked_or_masked_without_shifting_following_value
         "type": "function",
         "function": {
             "name": "demo",
-            "arguments": json.dumps({"params": {"password": "synthetic", "visible": "after"}, "limit": 3}),
+            "arguments": json.dumps({"params": {key: value, "visible": "after"}, "limit": 3}),
         },
     }
     message: Final = Message.model_validate({"role": "assistant", "content": "", "tool_calls": [call]})
@@ -569,7 +570,7 @@ def test_structured_secret_is_blocked_or_masked_without_shifting_following_value
     )
     assert not masked.restore and messages[0].tool_calls
     assert json.loads(messages[0].tool_calls[0].function.arguments) == {
-        "params": {"password": "[REDACTED]", "visible": "after"},
+        "params": {key: "[REDACTED]", "visible": "after"},
         "limit": 3,
     }
 
