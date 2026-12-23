@@ -832,7 +832,7 @@ def test_opted_in_chinese_mail_request_round_trips_only_the_contact_details(spac
     aliases: Final = {raw: alias for alias, raw in result.restore.items()}
     assert set(aliases) == {email, phone}
     assert result.texts == (prompt.replace(email, aliases[email]).replace(phone, aliases[phone]),)
-    assert "gamil.com" not in result.texts[0] and phone not in result.texts[0]
+    assert aliases[email].endswith("@gamil.com") and email not in result.texts[0] and phone not in result.texts[0]
     reply: Final = f"收件人是 **{aliases[email]}**，联系电话是 {aliases[phone]}。"
     assert restore_sensitive_text(reply, result.restore) == f"收件人是 **{email}**，联系电话是 {phone}。"
 
@@ -1434,7 +1434,7 @@ def test_gmail_login_replaces_only_the_address_without_appending_instructions(re
     )
     result, sent, _ = protect_chat(messages, None, ("body",) * len(messages), Privacy(scope="all"), Preferences())
     (alias,) = result.restore
-    assert re.fullmatch(r"[a-z]+\.[a-z]+\d{2}\+[a-z]+@gmail\.example\.com", alias)
+    assert re.fullmatch(r"[a-z0-9]+\.[a-z0-9]+\+[a-z]+@GMAIL\.com", alias)
     assert "reader" not in alias and "tag" not in alias
     assert result.texts == tuple(m.content.replace(address, alias) for m in messages)
     assert tuple(m.content for m in sent) == result.texts
@@ -1463,8 +1463,8 @@ def test_mixed_mailboxes_use_distinct_reversible_aliases_without_provider_notes(
     assert tuple(result.restore.values()) == addresses
     assert tuple(aliases) == tuple(result.restore)
     domains: Final = tuple(alias.split("@")[1] for alias in aliases)
-    assert all(re.fullmatch(r"mail\d+\.example\.com", domain) for domain in domains[:3])
-    assert domains[3:] == ("gmail.example.com", "gmail.example.com")
+    assert domains == tuple(address.split("@")[1] for address in addresses)
+    assert set(aliases).isdisjoint(addresses)
     assert len(set(aliases)) == len(addresses)
     assert restore_sensitive_text(sent[0].content, result.restore) == prompt
 
@@ -1508,7 +1508,7 @@ def test_email_comparison_keeps_the_question_verbatim_and_restores_both_addresse
     assert content == result.texts[0]
     first_alias, second_alias = result.restore
     assert content == prompt.replace(first, first_alias).replace(second, second_alias)
-    assert "tester42" not in content and "exmaple.org" not in content
+    assert "tester42" not in content and first_alias.endswith("@exmaple.org") and second_alias.endswith("@example.org")
     assert tuple(result.restore.values()) == (first, second)
     assert restore_sensitive_text("\n".join(result.restore), result.restore) == f"{first}\n{second}"
 
@@ -1824,9 +1824,9 @@ async def test_gmail_address_round_trips_across_tool_fragments_then_appears_in_f
 
     email: Final = "alice.qa39+tag@GMAIL.com"
     managed, alias = _managed_reply(email, key="active", ui=True)
-    assert alias.endswith("@gmail.example.com") and "alice" not in alias
-    args: Final = json.dumps({"to": alias})
-    split: Final = args.index(alias) + len(alias) // 2
+    assert alias.endswith("@GMAIL.com") and "alice" not in alias
+    args: Final = json.dumps({"to": alias.lower()})
+    split: Final = args.index("@") + 3
     deltas: Final = await _managed_deltas(
         managed,
         (

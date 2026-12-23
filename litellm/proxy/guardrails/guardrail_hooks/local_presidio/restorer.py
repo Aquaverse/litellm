@@ -4,7 +4,7 @@ import copy
 import json
 import re
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import StringIO
@@ -17,7 +17,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
 
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
-from .recognizers import PHONE_PATTERN, json_value_ranges, overlaps_ranges
+from .recognizers import EMAIL_PATTERN, PHONE_PATTERN, json_value_ranges, overlaps_ranges
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
     is_latin_token_char,
@@ -69,6 +69,18 @@ _OBJECT_TEXT_FIELD_FALLBACKS: Final[frozenset[str]] = frozenset(
 _CompiledRegex: TypeAlias = tuple[re.Pattern[str], tuple[str, ...]]
 
 
+def _lower_email_domain(value: str) -> str:
+    local, at, domain = value.rpartition("@")
+    return f"{local}@{domain.lower()}" if at and domain.isascii() else value
+
+
+def _alias_pattern(core: str, email_counts: Mapping[str, int]) -> str:
+    if "@" in core and email_counts.get(_lower_email_domain(core)) == 1 and re.fullmatch(EMAIL_PATTERN.regex, core):
+        local, _, domain = core.partition("@")
+        return rf"{re.escape(local)}@(?ai:{re.escape(domain)})"
+    return re.escape(core)
+
+
 class _RestoreRegexCache:
     def __init__(self) -> None:
         self._lock: Final = threading.Lock()
@@ -84,10 +96,11 @@ class _RestoreRegexCache:
                 return cached
             if len(self._cache) > 256:
                 self._cache.clear()
+            email_counts: Final = Counter(_lower_email_domain(k.strip()) for k in keys if "@" in k)
             pieces: Final[list[str]] = []  # mutable-ok: regex group union pieces
             for key in keys:
                 core = key.strip()
-                escaped = re.escape(core)
+                escaped = _alias_pattern(core, email_counts)
                 token_boundary = restore_key_needs_right_boundary(core)
                 with_left = rf"(?<![{LATIN_LOWER_TOKEN_CHAR_CLASS}]){escaped}" if token_boundary else escaped
                 with_lspace = r"(?:(?<=[^\x00-\x7f\s]) )?" + with_left if key.startswith(" ") else with_left
@@ -755,19 +768,24 @@ def append_notice_to_stream_chunk(
 
 
 def _scan_fake_suffix_lengths(text: str, restore_map: Mapping[str, str]) -> tuple[int, int, int]:
+    normalized: Final = _lower_email_domain(text)
+
+    def ends_with(prefix: str) -> bool:
+        return (normalized if "@" in prefix else text).endswith(prefix)
+
     max_len = 0  # rebind-ok: tracks longest partial prefix match at end of text
     longest_complete = 0  # rebind-ok: tracks longest complete fake value suffix
     longest_boundary_complete = 0  # rebind-ok: tracks complete token requiring right-boundary check
     for fake_val in restore_map:
-        core = fake_val.strip()
-        if text.endswith(core):
+        core = _lower_email_domain(fake_val.strip())
+        if ends_with(core):
             longest_complete = max(longest_complete, len(core))
             if "@" in core or restore_key_needs_right_boundary(core):
                 longest_boundary_complete = max(longest_boundary_complete, len(core))
         if restore_key_allows_bare_possessive_s(core) and text.endswith(core + "s"):
             longest_boundary_complete = max(longest_boundary_complete, len(core) + 1)
         for prefix_len in range(1, len(core)):
-            if prefix_len > max_len and text.endswith(core[:prefix_len]):
+            if prefix_len > max_len and ends_with(core[:prefix_len]):
                 max_len = prefix_len
     return max_len, longest_complete, longest_boundary_complete
 
@@ -1109,8 +1127,9 @@ def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]
         return hold
     # A pending character may extend the address, including after a period.
     domain_end: Final = end - int(text[end - 1] == ".")
+    normalized: Final = _lower_email_domain(text[:domain_end])
     longest: Final = max(
-        (len(key) for key in restore_map if "@" in key and text.endswith(key, 0, domain_end)), default=0
+        (len(key) for key in restore_map if "@" in key and normalized.endswith(_lower_email_domain(key))), default=0
     )
     return len(text) - domain_end + longest if longest else hold
 

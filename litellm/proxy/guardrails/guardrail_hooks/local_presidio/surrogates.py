@@ -54,8 +54,8 @@ from .recognizers import (
 )
 
 _DOC_IP_BLOCKS: Final[tuple[str, ...]] = ("192.0.2", "198.51.100", "203.0.113")
-_GMAIL_DOMAIN: Final = "gmail.example.com"
 _LEGACY_GMAIL_TOKEN: Final = re.compile(r"\[GMAIL_[0-9a-f]{20}_\d+\]")
+_LEGACY_EMAIL_DOMAIN: Final = re.compile(r"(?:mail[0-9]+|gmail)\.example\.com")
 _EN_ONES: Final[tuple[str, ...]] = (
     "zero",
     "one",
@@ -579,16 +579,20 @@ def _valid_email_alias_local(local: str, original: str) -> bool:
     )
 
 
+def _legacy_email_alias(alias: str, original: str) -> bool:
+    if _LEGACY_GMAIL_TOKEN.fullmatch(alias):
+        return original.lower().endswith("@gmail.com")
+    local, _, domain = alias.partition("@")
+    return bool(_LEGACY_EMAIL_DOMAIN.fullmatch(domain)) and _valid_email_alias_local(local, original)
+
+
 def _fake_email_local(n: int, original: str, hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
     local: Final = original.rsplit("@", 1)[0] if "@" in original else original
     main, plus, original_tag = local.partition("+")
     word_index: Final = n * 3
 
     def next_word(offset: int = 0) -> str:
-        idx: Final = word_index + offset
-        base_word: Final = EMAIL_FAKE_WORDS[idx % len(EMAIL_FAKE_WORDS)]
-        round_no: Final = idx // len(EMAIL_FAKE_WORDS)
-        return f"{base_word}-{en_number_word(round_no).replace(' ', '-')}" if round_no else base_word
+        return EMAIL_FAKE_WORDS[(word_index + offset) % len(EMAIL_FAKE_WORDS)]
 
     pieces: Final = re.split(r"([._-])", main)
     component_index = 0  # rebind-ok: tracks fake word slot per email token
@@ -620,13 +624,16 @@ def _fake_email_local(n: int, original: str, hmac_key: bytes = _DEFAULT_HMAC_KEY
     tag: Final = (
         f"+{next_word(component_index + 1)}" if plus and tag_word == original_tag.casefold() else plus + tag_word
     )
-    if _valid_email_alias_local(core + tag, original):
-        return core + tag
-    return f"{EMAIL_FAKE_WORDS[(n + 1) % len(EMAIL_FAKE_WORDS)]}{n + 1}{tag}"
+    # Put the disambiguator before '+' because mail providers may ignore the tag for delivery.
+    suffix: Final = hmac.new(hmac_key, f"mailbox:{original}:{n}".encode(), hashlib.sha256).hexdigest()[:12]
+    candidate: Final = core + suffix + tag
+    if _valid_email_alias_local(candidate, original) and core.casefold() != main.casefold():
+        return candidate
+    return next_word(1) + suffix + tag
 
 
 def fake_email(n: int, original: str = "", domain: str = "", hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
-    target_domain: Final = domain or "example.com"
+    target_domain: Final = original.rpartition("@")[2] if "@" in original else domain or "example.com"
     if not original:
         base_word: Final = EMAIL_FAKE_WORDS[n % len(EMAIL_FAKE_WORDS)]
         round_no: Final = n // len(EMAIL_FAKE_WORDS)
@@ -844,7 +851,7 @@ def fake_other_value(
     if entity_type == "IBAN_CODE":
         return fake_iban(n, lang, original)
     if entity_type == "EMAIL_ADDRESS":
-        return fake_email(n, hmac_key=hmac_key)
+        return fake_email(n, original, hmac_key=hmac_key)
     if entity_type == "IP_ADDRESS":
         return fake_ip(n, original)
     if entity_type == "MAC_ADDRESS":
@@ -935,7 +942,6 @@ class ConversationAnonymizer:
         self.suffixed: Final[set[str]] = set()  # mutable-ok: tracks number-word suffixed names
         self.first_name_map: Final[dict[str, str]] = {}  # mutable-ok: first-name consistency map
         self.last_name_map: Final[dict[str, str]] = {}  # mutable-ok: surname consistency map
-        self.email_domain_map: Final[dict[str, str]] = {}  # mutable-ok: email domain consistency map
         self.legacy_email_tokens: Final[dict[str, str]] = {}  # mutable-ok: restore pre-migration replies
         self._literal_regex: re.Pattern[str] | None = None
         self._literal_regex_size: int = -1
@@ -1012,19 +1018,6 @@ class ConversationAnonymizer:
         self.first_name_map.setdefault(original, single_fake)
         self.entity_map[original] = single_fake
 
-    def _email_domain(self, original: str) -> str:
-        source: Final = original.rsplit("@", 1)[1].lower().rstrip(".")
-        existing: Final = self.email_domain_map.get(source)
-        if existing:
-            return existing
-        target: Final = (
-            _GMAIL_DOMAIN
-            if source == "gmail.com"
-            else self.allocator.allocate("EMAIL_DOMAIN", lambda n: f"mail{n + 1}.example.com")
-        )
-        self.email_domain_map[source] = target
-        return target
-
     def _register_other(self, original: str, entity_type: str, lang: str) -> None:
         if original in self.entity_map:
             return
@@ -1033,13 +1026,6 @@ class ConversationAnonymizer:
             return
         if entity_type == "CREDIT_CARD":
             self.allocator.block((original,))
-        if entity_type == "EMAIL_ADDRESS":
-            domain: Final = self._email_domain(original)
-            self.entity_map[original] = self.allocator.allocate(
-                "EMAIL_ADDRESS",
-                lambda n: fake_email(n, original, domain, self._hmac_key),
-            )
-            return
         if entity_type == "STREET_ADDRESS":
             country: Final = detect_address_country(original)
             if is_locality_only_address(country, original):
@@ -1246,7 +1232,6 @@ class ConversationAnonymizer:
         clone.suffixed.update(self.suffixed)
         clone.first_name_map.update(self.first_name_map)
         clone.last_name_map.update(self.last_name_map)
-        clone.email_domain_map.update(self.email_domain_map)
         clone.legacy_email_tokens.update(self.legacy_email_tokens)
         return clone
 
@@ -1263,7 +1248,6 @@ class ConversationAnonymizer:
             "suffixed": sorted(self.suffixed),
             "first_name_map": dict(self.first_name_map),
             "last_name_map": dict(self.last_name_map),
-            "email_domain_map": dict(self.email_domain_map),
             "legacy_email_tokens": dict(self.legacy_email_tokens),
         }
 
@@ -1305,27 +1289,21 @@ class ConversationAnonymizer:
             if inst.entity_types.get(source) == "CREDIT_CARD" and re.sub(r"\D", "", source) == re.sub(r"\D", "", alias):
                 inst.entity_map.pop(source)
                 inst._register_other(source, "CREDIT_CARD", inst.entity_languages.get(source, "en"))
-        domains: Final = str_dict("email_domain_map")
-        inst.email_domain_map.update(
-            (source, target)
-            for source, target in domains.items()
-            if re.fullmatch(r"mail[0-9]+\.example\.com", target) or (source == "gmail.com" and target == _GMAIL_DOMAIN)
-        )
         inst.legacy_email_tokens.update(
             (token, email)
             for token, email in str_dict("legacy_email_tokens").items()
-            if _LEGACY_GMAIL_TOKEN.fullmatch(token) and inst.entity_types.get(email) == "EMAIL_ADDRESS"
+            if inst.entity_types.get(email) == "EMAIL_ADDRESS" and _legacy_email_alias(token, email)
         )
-        inst.allocator.used.update(inst.email_domain_map.values())
+        inst.allocator.used.update(token.lower() for token in inst.legacy_email_tokens)
         inst.allocator.used.update(alias.lower() for alias in inst.entity_map.values())
         for original, kind in inst.entity_types.items():
             if kind != "EMAIL_ADDRESS":
                 continue
             alias = inst.entity_map.get(original, "")
             local, _, domain = alias.partition("@")
-            if _valid_email_alias_local(local, original) and domain == inst._email_domain(original):
+            if _valid_email_alias_local(local, original) and domain == original.rpartition("@")[2]:
                 continue
-            if original.lower().endswith("@gmail.com") and _LEGACY_GMAIL_TOKEN.fullmatch(alias):
+            if _legacy_email_alias(alias, original):
                 inst.legacy_email_tokens[alias] = original
             inst.entity_map.pop(original, None)
             inst._register_other(original, kind, inst.entity_languages.get(original, "en"))
