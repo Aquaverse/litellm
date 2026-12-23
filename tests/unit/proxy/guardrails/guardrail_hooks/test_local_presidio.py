@@ -753,6 +753,21 @@ async def test_codes_and_environment_credentials_are_removed_before_analysis(ena
 
 
 @pytest.mark.asyncio
+async def test_analyzer_reclassifying_an_isolated_token_keeps_only_the_marker() -> None:
+    marker: Final = "[REDACTED:SECRET]"
+    prefix: Final = "MY_APP_TOKEN="
+    value: Final = "synthetic" + "-example"
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=_StubAnalyzer({marker: "SECRET"})),
+    )
+    request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": prefix + value}]}
+    await guard.async_pre_call_hook(data=request)
+    assert _first_message_text(request) == prefix + marker
+    assert not guard.stream_restore_map_for_request(request)
+
+
+@pytest.mark.asyncio
 async def test_native_credential_fields_preserve_schema_order_and_transport_fields() -> None:
     sample: Final = "demo" + "-value"
     schema: Final = {"properties": {"secret": {"type": "string"}, "otp": {"type": "integer"}}}

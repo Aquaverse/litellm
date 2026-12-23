@@ -83,6 +83,7 @@ from .person_rules import (
     looks_like_place,
 )
 
+_REDACTION_MARKERS: Final = frozenset(f"[REDACTED:{kind}]" for kind in IRREVERSIBLE_ENTITY_TYPES)
 HORIZONTAL_WHITESPACE: Final = r"[ \t\u00a0\u202f]+"
 HORIZONTAL_WHITESPACE_RE: Final = re.compile(HORIZONTAL_WHITESPACE)
 ORG_EDUCATION_RE: Final = re.compile(
@@ -722,6 +723,9 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
         while end > start and text[end - 1].isspace():
             end -= 1
         if start >= end:
+            continue
+        # A remote recognizer can flag a placeholder in an assignment such as MY_APP_TOKEN=...
+        if res.entity_type in IRREVERSIBLE_ENTITY_TYPES and text[start:end] in _REDACTION_MARKERS:
             continue
         if res.entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(start, end, metadata_ranges):
             continue
