@@ -574,6 +574,16 @@ def _compute_policy_version(config: LocalPresidioConfig, tiers: Sequence[TierPol
     return f"{config.policy_version}:{digest.hexdigest()[:12]}"
 
 
+def tool_restore_authorized(
+    metadata: Mapping[str, object] | None, config: LocalPresidioConfig, policy: EffectiveRequestPolicy
+) -> bool:
+    """A request can opt out of tool restoration, never grant permission over a policy denial."""
+    value: Final = (metadata or {}).get(config.tool_restore_metadata_key, True)
+    return policy.allow_tool_restore and (
+        value is True or (isinstance(value, str) and value.strip().lower() in {"true", "1", "yes"})
+    )
+
+
 def evaluate_policy_intersection(
     data: Mapping[str, object] | None,
     config: LocalPresidioConfig,

@@ -13,9 +13,10 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RemotePresidioOnnxAnalyzer
-from litellm.proxy.management_endpoints.askpepio import gateway_policy, gateway_runtime
+from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
 from litellm.proxy.management_endpoints.askpepio.gateway_policy import Keyword, Privacy
 from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat
@@ -65,7 +66,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
             ),
             analyzer=remote,
         )
-        monkeypatch.setattr(gateway_policy, "gateway_detector", lambda: detector)
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
         yield calls
 
 

@@ -19,6 +19,7 @@ from .address_rules import (
     normalize_zh_address,
     zh_address_replay_regex,
 )
+from .config import LocalPresidioConfig
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     COMMON_LATIN_SURNAMES,
@@ -869,6 +870,25 @@ class FakeValueAllocator:
             self.used.add(low)
             return candidate
         raise RuntimeError(f"unable to allocate a unique fake value for {key!r} after {self.MAX_ATTEMPTS} attempts")
+
+
+def request_anonymizer(
+    config: LocalPresidioConfig,
+    blocked_values: Iterable[str],
+    segments: Iterable[tuple[str, Sequence[SpanTuple], str]],
+    *,
+    gender_detector: GenderDetectorProtocol | None = None,
+) -> ConversationAnonymizer:
+    """Reserve all originals before allocating a single alias space for the request."""
+    engine: Final = ConversationAnonymizer(
+        blocked_values,
+        hmac_key=config.scope_hash_key,
+        excluded_words=BASE_EXCLUDED_WORDS | config.extra_excluded_words,
+        gender_detector=gender_detector,
+    )
+    for text, spans, lang in segments:
+        engine.register(text, spans, lang)
+    return engine
 
 
 class ConversationAnonymizer:

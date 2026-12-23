@@ -80,16 +80,14 @@ from .models import (
 from .notices import (
     OPENCLAW_IMAGE_RESULT_PREFIX,
     apply_mandatory_request_protection,
-    build_replacement_notice,
     clean_request_history,
-    direct_user_notice_ranges,
     is_synthetic_user_message,
     latest_direct_user_index,
     message_text_values,
     notice_turn_key,
     notice_value_fingerprint,
-    pick_notice_lang,
-    range_is_within_any,
+    turn_notice,
+    user_replacements,
 )
 from .pdf_processor import enforce_multimodal_admission, finalize_pdf_jobs, prepare_pdf_jobs
 from .protocol_adapter import (
@@ -117,7 +115,7 @@ from .restorer import (
     restore_stream_chunk_with_state,
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
-from .surrogates import ConversationAnonymizer
+from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import (
     EffectiveRequestPolicy,
     PolicyAction,
@@ -128,6 +126,7 @@ from .tiered_policy import (
     prepare_structured_records_if_aggregated,
     process_structured_records_in_payload,
     resolve_effective_action,
+    tool_restore_authorized,
 )
 
 if TYPE_CHECKING:
@@ -419,23 +418,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             return True
         return isinstance(val, str) and val.strip().lower() in {"true", "1", "yes"}
 
-    def _tool_restore_authorized(self, data: object) -> bool:
-        payload: Final = as_str_mapping(data)
-        if payload is None:
-            return True
-        metadata: Final = as_str_mapping(payload.get("metadata"))
-        if metadata is None:
-            return True
-        key: Final = self._config.tool_restore_metadata_key
-        if key not in metadata:
-            return True
-        val: Final = metadata.get(key)
-        if val is False:
-            return False
-        if isinstance(val, str):
-            return val.strip().lower() not in {"false", "0", "no"}
-        return True
-
     async def _build_anonymizer_for_request(
         self,
         session_key: str,
@@ -446,16 +428,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
         policy: EffectiveRequestPolicy | None = None,
     ) -> ConversationAnonymizer:
         cfg: Final = self._config
-        excluded: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
         if no_retention or not session_key:
-            ephemeral: Final = ConversationAnonymizer(
+            ephemeral: Final = request_anonymizer(
+                cfg,
                 blocked_values,
-                hmac_key=cfg.scope_hash_key,
-                excluded_words=excluded,
+                ((seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang) for seg in analyze_segments),
                 gender_detector=self._gender_detector,
             )
-            for seg in analyze_segments:
-                ephemeral.register(seg.text, _pseudonymize_spans_for_segment(seg, policy), seg.lang)
             overrides, expected = await generate_model_replacements(
                 self._model_provider,
                 ephemeral,
@@ -491,44 +470,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 stable.record_model_attempt(s_expected, s_overrides, cfg.replace_model_max_attempts)
             await self._state_store.persist_session_anonymizer(session_key, stable)
             return stable.snapshot()
-
-    def _populate_notice(
-        self,
-        restore_map: RestoreMap,
-        anonymizer: ConversationAnonymizer,
-        segments: Sequence[TextSegment],
-        messages: Sequence[object],
-        image_jobs: Sequence[ImageJob],
-    ) -> tuple[str, dict[str, str]]:  # mutable-ok: builds shown original->fake mapping
-        cfg: Final = self._config
-        latest_user_idx: Final = latest_direct_user_index(messages)
-        notice_users: Final[frozenset[int]] = frozenset({latest_user_idx}) if latest_user_idx >= 0 else frozenset()
-        ocr_seg_ids: Final = frozenset(id(seg) for seg in segments if seg.setter is None)
-        notice_ranges: Final = {
-            id(seg): direct_user_notice_ranges(seg.text)
-            for seg in segments
-            if seg.msg_index in notice_users and id(seg) not in ocr_seg_ids
-        }
-        turn_pieces: Final[list[str]] = []  # mutable-ok: joins direct user turn text
-        for seg in segments:
-            for r_start, r_end in notice_ranges.get(id(seg), ()):
-                turn_pieces.append(seg.text[r_start:r_end])
-        turn_text: Final = "\n".join(turn_pieces)
-
-        if cfg.show_replacements_scope == "all":
-            return turn_text, dict(anonymizer.entity_map)
-
-        shown: Final[dict[str, str]] = {}  # mutable-ok: preserves first-seen order of user-turn replacements
-        for seg in segments:
-            if seg.msg_index not in notice_users:
-                continue
-            seg_ranges = notice_ranges.get(id(seg), ())
-            for start, end, fake_val in anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()):
-                if range_is_within_any(start, end, seg_ranges):
-                    shown.setdefault(anonymizer.replacement_key(seg.text[start:end]), fake_val)
-
-        _ = (restore_map, image_jobs)
-        return turn_text, shown
 
     def _attach_tool_notice_entries(
         self,
@@ -661,7 +602,18 @@ class LocalPresidioGuardrail(CustomGuardrail):
         turn_key: str,
     ) -> RestoreMap:
         cfg: Final = self._config
-        turn_text, shown = self._populate_notice(base_map, anonymizer, all_segments, messages, image_jobs)
+        latest: Final = latest_direct_user_index(messages)
+        turn_text, shown = user_replacements(
+            (
+                (seg.text, anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()))
+                for seg in all_segments
+                if seg.msg_index == latest >= 0 and seg.setter is not None
+            ),
+            anonymizer,
+        )
+        if cfg.show_replacements_scope == "all":
+            shown.clear()
+            shown.update(anonymizer.entity_map)
         merged_fps: Final[frozenset[bytes]] = (
             self._state_store.merge_tool_notice_fingerprints(
                 session_key,
@@ -676,12 +628,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 if notice_value_fingerprint(orig, cfg.scope_hash_key) in merged_fps:
                     shown.setdefault(orig, fake)
         notice_turn: Final = (session_key, turn_key, merged_fps) if turn_key and merged_fps else None
-        notice_text: Final = build_replacement_notice(
-            shown,
-            pick_notice_lang(turn_text, cfg.notice_lang),
-            original_mode=cfg.show_replacements_original,
-            max_items=cfg.notice_max_items,
-        )
+        notice_text: Final = turn_notice(cfg, turn_text, shown)
         return RestoreMap(
             base_map,
             notice=notice_text,
@@ -1187,7 +1134,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if scan_raw_leaves_for_secrets(data):
             raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
 
-        allow_tool_restore: Final = self._tool_restore_authorized(data) and policy.allow_tool_restore
+        allow_tool_restore: Final = tool_restore_authorized(as_str_mapping(data.get("metadata")), cfg, policy)
         pdf_actions: Final[tuple[str, ...]] = ("pdf_sanitize",) if pdf_paths else ()
         receipt: Final = self._build_policy_receipt(
             policy=policy,
@@ -1294,7 +1241,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         detached: Final = detach_response(response)
         restored: Final = (
             restore_response(detached, restore_map, "async_post_call_success_hook")
-            if restore_map and restore_map.allow_ui_restore
+            if restore_map and (restore_map.allow_ui_restore or restore_map.allow_tool_restore)
             else detached
         )
         if restore_map and restore_map.allow_ui_restore:

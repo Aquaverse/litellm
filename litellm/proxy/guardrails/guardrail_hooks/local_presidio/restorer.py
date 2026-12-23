@@ -4,8 +4,10 @@ import copy
 import json
 import re
 import threading
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from io import StringIO
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
 
@@ -14,8 +16,8 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
 
-from .models import PrivacyPolicyReceipt, RestoreMap
-from .recognizers import PHONE_PATTERN, overlaps_ranges
+from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
+from .recognizers import PHONE_PATTERN, json_value_ranges, overlaps_ranges
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
     is_latin_token_char,
@@ -348,6 +350,70 @@ def count_restore_hits(text: object, restore_map: Mapping[str, str], *, left_con
     return hits
 
 
+def _restore_arguments_with_hits(arguments: str, restore: Mapping[str, str]) -> tuple[str, int]:
+    compiled: Final = _REGEX_CACHE.get(restore)
+    if compiled is None:
+        return arguments, 0
+    pattern, keys = compiled
+    hits = 0  # rebind-ok: count only literal aliases in complete JSON string values
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal hits
+        if match.lastindex is None:
+            return match[0]
+        key: Final = keys[match.lastindex - 1]
+        left: Final = match.string[match.start() - 1] if match.start() else ""
+        right: Final = match.string[match.end() : match.end() + 1]
+        if is_latin_token_char(left) or is_latin_token_char(right):
+            return match[0]
+        if "@" in key and (left in (".", "+", "-", "%", "@") or right in ("+", "-", "%", "@")):
+            return match[0]
+        if "@" in key and right == "." and is_latin_token_char(match.string[match.end() + 1 : match.end() + 2]):
+            return match[0]
+        hits += 1  # rebind-ok: tally authorized matches independently of JSON escaping
+        return restore[key]
+
+    # Decode only values. Keep keys, number precision and incomplete JSON verbatim.
+    pieces: Final[list[str]] = []  # mutable-ok: assemble disjoint JSON edits
+    cursor = 0  # rebind-ok: end of the last edited string
+    for start, end in json_value_ranges(arguments) or ():
+        value = json_loaded(arguments[start - 1 : end + 1])
+        if isinstance(value, str):
+            restored = pattern.sub(replace, value)
+            if restored != value:
+                pieces.extend((arguments[cursor : start - 1], json.dumps(restored)))
+                cursor = end + 1
+    return ("".join((*pieces, arguments[cursor:])) if pieces else arguments), hits
+
+
+def restore_arguments(arguments: str, restore: Mapping[str, str]) -> str:
+    return _restore_arguments_with_hits(arguments, restore)[0]
+
+
+def _declared(name: object, tool_names: frozenset[str] | None) -> bool:
+    return tool_names is None or (isinstance(name, str) and bool(name) and name in tool_names)
+
+
+def chat_argument_edits(
+    message: object, tool_restore: Mapping[str, str], tool_names: frozenset[str] | None = None
+) -> Iterator[tuple[object, str, str]]:
+    if not tool_restore:
+        return
+    for call in object_items(get_container_field(message, "tool_calls")):
+        function = get_container_field(call, "function")
+        arguments = get_container_field(function, "arguments")
+        if isinstance(arguments, str) and _declared(get_container_field(function, "name"), tool_names):
+            raw = restore_arguments(arguments, tool_restore)
+            if raw != arguments:
+                yield function, "arguments", raw
+
+
+def _restore_field(field_name: str, value: str, restore: Mapping[str, str]) -> tuple[str, int]:
+    if field_name == "arguments":
+        return _restore_arguments_with_hits(value, restore)
+    return _restore_text_with_hits(value, restore)
+
+
 def get_container_field(container: object, field_name: str) -> object:
     mapping: Final = as_str_mapping(container)
     if mapping is not None:
@@ -429,8 +495,7 @@ def _restore_dict_in_place(
         if isinstance(item, str):
             if _is_unauthorized_tool_argument_field(value, key, restore_map):
                 continue
-            hits = count_restore_hits(item, restore_map)
-            restored = restore_sensitive_text(item, restore_map)
+            restored, hits = _restore_field(key, item, restore_map)
             value[key] = restored  # rebind-ok: mutates response dict field in place
             total_hits += hits
             changed = changed or (restored != item)
@@ -481,8 +546,7 @@ def _restore_attrs_in_place(
         if isinstance(item, str):
             if _is_unauthorized_tool_argument_field(value, field_name, restore_map):
                 continue
-            hits = count_restore_hits(item, restore_map)
-            restored = restore_sensitive_text(item, restore_map)
+            restored, hits = _restore_field(field_name, item, restore_map)
             if set_container_field(value, field_name, restored):
                 o_hits += hits
                 o_changed = o_changed or (restored != item)
@@ -570,9 +634,18 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
         restored_choices = 0  # rebind-ok: counts modified choices
         total_hits = 0  # rebind-ok: counts total fake->real replacements
         for choice in choices:
-            c_hits, c_changed, _ = restore_object_strings_in_place(choice, restore_map)
-            total_hits += c_hits
-            if c_changed:
+            message = get_container_field(choice, "message")
+            calls = get_container_field(message, "tool_calls")
+            edits = tuple(chat_argument_edits(message, restore_map)) if _allow_tool_restore(restore_map) else ()
+            for target, key, replacement in edits:
+                set_container_field(target, key, replacement)
+            c_hits, c_changed, _ = (
+                restore_object_strings_in_place(choice, restore_map, {id(calls)})
+                if not isinstance(restore_map, RestoreMap) or restore_map.allow_ui_restore
+                else (0, False, False)
+            )
+            total_hits += c_hits + len(edits)
+            if c_changed or edits:
                 restored_choices += 1
         verbose_proxy_logger.info(
             "[LocalPresidio Restore Done] hook=%s | choices=%d | restored_choices=%d | total_hits=%d",
@@ -583,6 +656,8 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
         )
         return response
 
+    if isinstance(restore_map, RestoreMap) and not restore_map.allow_ui_restore:
+        return response
     hits, changed, _ = restore_object_strings_in_place(response, restore_map)
     if hits or changed:
         verbose_proxy_logger.info(
@@ -804,6 +879,62 @@ def _raw_stream_has_finish_signal(raw: str) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _Tool:
+    name: StringIO = field(default_factory=StringIO)
+    arguments: StringIO = field(default_factory=StringIO)
+
+
+@dataclass(frozen=True, slots=True)
+class ChatToolBuffer:
+    """One choice's parallel calls. Parse JSON only once all argument fragments have arrived."""
+
+    calls: defaultdict[int, _Tool] = field(  # mutable-ok: accumulate interleaved fragments by tool index
+        default_factory=lambda: defaultdict[int, _Tool](_Tool)
+    )
+
+    def collect(self, delta: object) -> None:
+        tools: Final = self.calls
+        for call in object_items(get_container_field(delta, "tool_calls")):
+            index = get_container_field(call, "index")
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < MAX_TOOL_CALLS:
+                continue
+            tool = tools[index]
+            if tool.arguments.closed:
+                continue
+            function = get_container_field(call, "function")
+            name = get_container_field(function, "name")
+            fragment = name if isinstance(name, str) else ""
+            value = get_container_field(function, "arguments")
+            args = value if isinstance(value, str) else ""
+            used = sum(t.arguments.tell() for t in tools.values() if not t.arguments.closed)
+            limit = min(MAX_ARGUMENT_CHARS - tool.arguments.tell(), MAX_CHAT_CHARS - used)
+            if len(args) > limit or tool.name.tell() + len(fragment) > 64:
+                # Once an argument exceeds the chat limits, replay it verbatim and pass subsequent fragments through.
+                set_container_field(function, "arguments", tool.arguments.getvalue() + args)
+                tool.arguments.close()
+                tool.name.close()
+                continue
+            tool.name.write(fragment)
+            if args:
+                tool.arguments.write(args)
+                set_container_field(function, "arguments", "")
+
+    def finish(
+        self, restore: Mapping[str, str], tool_names: frozenset[str] | None = None
+    ) -> tuple[Mapping[int, str], Mapping[int, str]]:
+        tools: Final = self.calls
+        original: Final = {
+            i: t.arguments.getvalue() for i, t in tools.items() if not t.arguments.closed and t.arguments.tell()
+        }
+        converted: Final = {
+            i: restore_arguments(args, restore) if _declared(tools[i].name.getvalue(), tool_names) else args
+            for i, args in original.items()
+        }
+        tools.clear()
+        return original, converted
+
+
 @dataclass(slots=True)
 class StreamRestoreState:
     restore_map: RestoreMap
@@ -816,6 +947,21 @@ class StreamRestoreState:
     responses_tool_indexes: dict[str, int] = field(default_factory=dict)  # mutable-ok: Responses API tool index map
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
     last_chunk_kind: str = ""
+    tool_buffers: dict[int, ChatToolBuffer] = field(default_factory=dict)  # mutable-ok: isolate streaming choices
+
+    def _chat_tools(self, choices: Sequence[object]) -> None:
+        if not self.restore_map or not self.restore_map.allow_tool_restore:
+            return
+        for position, choice in enumerate(choices):
+            index = get_container_field(choice, "index")
+            key = index if isinstance(index, int) else position
+            delta = get_container_field(choice, "delta")
+            if get_container_field(delta, "tool_calls"):
+                self.tool_buffers.setdefault(key, ChatToolBuffer()).collect(delta)
+            if get_container_field(choice, "finish_reason") is not None and key in self.tool_buffers:
+                _, arguments = self.tool_buffers.pop(key).finish(self.restore_map)
+                for i, args in arguments.items():
+                    _ensure_standard_tool_delta({"choices": [choice]}, i, args)
 
     def _passthrough_chunk(self, chunk: object) -> tuple[object, bool]:
         self.chunks += 1
@@ -832,6 +978,8 @@ class StreamRestoreState:
         chunk: object,
         on_finish_notice: Callable[[RestoreMap], None] | None = None,
     ) -> tuple[object, bool]:
+        choices: Final = object_items(get_container_field(chunk, "choices"))
+        self._chat_tools(choices)
         if not self.restore_map.allow_ui_restore:
             return self._passthrough_chunk(chunk)
         if isinstance(chunk, bytes):
@@ -864,7 +1012,6 @@ class StreamRestoreState:
                 self.changed_chunks += 1
             return restored_s, s_fin
 
-        choices: Final = object_items(get_container_field(chunk, "choices"))
         if choices:
             self.last_chunk_kind = "chat"
         elif get_container_field(chunk, "type") in {"content_block_delta", "message_delta"}:
@@ -879,7 +1026,8 @@ class StreamRestoreState:
             restore_map=self.restore_map,
             buffers=self.buffers,
             tail_contexts=self.tail_contexts,
-            seen=set(),
+            # Chat tool arguments have a distinct policy. Never rewrite their JSON as display text.
+            seen={id(get_container_field(get_container_field(c, "delta"), "tool_calls")) for c in choices},
             flush=finished,
         )
         hits, changed = _restore_buffered_fields(chunk, walk_ctx)
@@ -900,9 +1048,15 @@ class StreamRestoreState:
         return chunk, finished
 
     def flush_remaining(self) -> tuple[object, ...]:
-        if not self.buffers:
+        if not self.buffers and not self.tool_buffers:
             return ()
         emitted: Final[list[object]] = []  # mutable-ok: builds tail delta chunks on stream end
+        for index, buffer in self.tool_buffers.items():
+            _, arguments = buffer.finish(self.restore_map)
+            if arguments:
+                calls = [{"index": i, "function": {"arguments": args}} for i, args in arguments.items()]
+                emitted.append({"choices": [{"index": index, "delta": {"tool_calls": calls}}]})
+        self.tool_buffers.clear()
         for path, tail in list(self.buffers.items()):
             self.buffers.pop(path, None)
             if not tail:

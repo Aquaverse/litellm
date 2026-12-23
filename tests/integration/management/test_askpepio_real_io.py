@@ -490,7 +490,11 @@ async def test_gateway_console_isolates_tenants_and_does_not_bill_previews(
     payload: Final = {
         "operation_id": "edit",
         "expected_version": 0,
-        "privacy": {"scope": "attachments", "keywords": [{"rule_id": "k", "term": "星辰计划", "mandatory": True}]},
+        "privacy": {
+            "scope": "attachments",
+            "rules": {"SECRET": "mask"},
+            "keywords": [{"rule_id": "k", "term": "星辰计划", "mandatory": True}],
+        },
     }
     async with await _console_client(db, scopes) as http:
         monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
@@ -1166,6 +1170,7 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
 
     from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
     from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+    from litellm.types.utils import ModelResponse
 
     store: Final = await _managed_chat_store(db, Privacy(scope="all"))
     text: Final = "contact@example.org"
@@ -1220,9 +1225,27 @@ async def test_managed_tool_replay_respects_member_access_and_privacy(db: Prisma
         assert events[-1] == "data: [DONE]\n\n"
         return "".join(json.loads(chunk[5:])["choices"][0]["delta"]["content"] for chunk in events[:-1])
 
+    reply: Final = ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{**call, "function": {"name": "lookup", "arguments": json.dumps({"q": alias})}}],
+                },
+            }
+        ]
+    )
+
+    async def tool_argument() -> str:
+        result: Final = await managed.restored(reply)
+        return json.loads(result.choices[0].message.tool_calls[0].function.arguments)["q"]
+
     assert await visible_text() == text
+    assert await tool_argument() == text
     await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
     assert await visible_text() == alias
+    assert await tool_argument() == alias
     assert managed.tools and managed.tools[0].function.description == alias
     assert managed.messages[1].tool_calls
     assert json.loads(managed.messages[1].tool_calls[0].function.arguments) == {"q": alias}

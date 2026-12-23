@@ -1,4 +1,4 @@
-"""Admission and display-only restoration for opt-in managed chat."""
+"""Managed chat admission and client authorization for local_presidio."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from typing import Final, Literal, Self
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import Field, TypeAdapter, ValidationError, model_validator
+from pydantic import Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from litellm._logging import verbose_proxy_logger
@@ -26,17 +26,25 @@ from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text, stream_holdback
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
+    MAX_CHAT_CHARS,
+    Message,
+    Tool,
+    ToolChoice,
+    phone_tail_requested,
+    protect_chat,
+)
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, Protection, Source
 from litellm.types.utils import ModelResponse
 
-from .gateway_analysis import ManagedSession
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import ImagePart, Incoming, Layout, expand
 from .gateway_ledger import Context, Entry, Identity, Settings, Snapshot, can_restore, denial, record, resolve, revision
-from .gateway_policy import Catalog, Contract, ModelRule, Preferences, Privacy, Protection, Source
+from .gateway_policy import Catalog, Contract, ModelRule
 from .gateway_providers import Providers, RouterModel, router_model, usd_cny_rate
-from .gateway_tools import MAX_CHAT_CHARS, Message, Tool, ToolChoice, protect_chat
 from .store import GatewayDB, PrismaAskPepioStore
 
 
@@ -80,12 +88,6 @@ async def allowed_models(auth: UserAPIKeyAuth) -> Mapping[str, int] | None:
     }
 
 
-_PHONE_CONTEXT: Final = re.compile(r"(?:电话|手机|主号|副号|备用号|联系号码|\b(?:phone|mobile|tel)\b)", re.I)
-_TAIL_QUESTION: Final = re.compile(
-    r"(?:尾号|尾数|(?:最后|后|末)\s*(?:四|4)\s*位|\blast\s+(?:four|4)\s+digits?\b)", re.I
-)
-
-
 class Chat(Contract):
     messages: tuple[Message, ...] = Field(min_length=1, max_length=512)
     model: str = Field(min_length=1, max_length=256)
@@ -113,11 +115,7 @@ class Chat(Contract):
         return saved
 
     def phone_tail_requested(self) -> bool:
-        latest: Final = self.messages[-1]
-        if latest.role != "user":
-            return False
-        question: Final = latest.content[-512:]
-        return bool(_PHONE_CONTEXT.search(question) and _TAIL_QUESTION.search(question))
+        return phone_tail_requested(self.messages[-1])
 
     @model_validator(mode="after")
     def validate_chat(self) -> Self:
@@ -156,6 +154,19 @@ class Managed:
     tools: tuple[Tool, ...] | None = field(default=None, repr=False)
     legacy_binding: bool = False
     phone_tail_requested: bool = False
+    tool_restore: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
+    notice: str = field(default="", repr=False)
+
+    @property
+    def needs_restoration(self) -> bool:
+        return bool(self.restore or self.tool_restore or self.notice)
+
+    @property
+    def _tool_names(self) -> frozenset[str]:
+        return frozenset(t.function.name for t in self.tools or ())
+
+    async def _allowed(self) -> bool:
+        return await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key)
 
     def sanitized(self) -> Mapping[str, object]:
         return {
@@ -166,76 +177,43 @@ class Managed:
                 else {}
             ),
             "disable_fallbacks": True,
-            **({"caching": False} if self.legacy_binding or self.restore else {}),
+            **({"caching": False} if self.legacy_binding or self.needs_restoration else {}),
             "metadata": {"turn_off_message_logging": True},
         }
 
     async def display(self, text: str, *, left_context: str = "", final: bool = True) -> str:
-        if not self.restore or not text:
-            return text
-        restored: Final = restore_sensitive_text(
-            text, self.restore, left_context=left_context, allow_bare_tail=final and self.phone_tail_requested
+        return await privacy_response.display(
+            text,
+            restore=self.restore,
+            allowed=self._allowed,
+            left_context=left_context,
+            final=final,
+            phone_tail_requested=self.phone_tail_requested,
         )
-        if restored == text:
-            return text
-        if not await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key):
-            return text
-        return restored
 
     async def restored(self, response: ModelResponse) -> ModelResponse:
         copy: Final = response.model_copy(deep=True)
-        for choice in copy.choices:
-            if isinstance(choice.message.content, str):
-                choice.message.content = await self.display(choice.message.content)
+        await privacy_response.restore_response(
+            copy,
+            restore=self.restore,
+            tool_restore=self.tool_restore,
+            notice=self.notice,
+            phone_tail_requested=self.phone_tail_requested,
+            allowed=self._allowed,
+            tool_names=self._tool_names,
+        )
         return copy
 
-    async def stream(self, source: AsyncGenerator[str | bytes, None]) -> AsyncGenerator[str | bytes, None]:
-        pending = ""  # rebind-ok: partial alias across events for the single managed choice
-        context = ""  # rebind-ok: restore contextual identifier tails
-        last: Mapping[str, object] = {}  # rebind-ok: preserve stream identifiers when flushing without a finish event
-        try:
-            async for chunk in source:
-                line = chunk.decode() if isinstance(chunk, bytes) else chunk
-                if not self.restore or not line.startswith("data:") or line[5:].strip() == "[DONE]":
-                    if pending and line.startswith("data:") and line[5:].strip() == "[DONE]":
-                        yield await self._flush(last, pending, context)
-                        pending = ""
-                    yield chunk
-                    continue
-                event = TypeAdapter(dict[str, object]).validate_json(line[5:])
-                choices = event.get("choices")
-                if not choices:
-                    yield chunk
-                    continue
-                parts = TypeAdapter(tuple[Mapping[str, object], ...]).validate_python(choices)
-                delta = TypeAdapter(Mapping[str, object]).validate_python(parts[0].get("delta") or {})
-                content = delta.get("content")
-                if not isinstance(content, str) and not pending:
-                    yield chunk
-                    continue
-                value = pending + (content if isinstance(content, str) else "")
-                final = bool(parts[0].get("finish_reason"))
-                held_tail = self.phone_tail_requested and not context and len(value) <= 32
-                if held_tail and not final and re.fullmatch(r"\s*[0-9]{0,4}\s*", value):
-                    hold = len(value)
-                else:
-                    hold = 0 if final else stream_holdback(value, context, self.restore)
-                ready = value[:-hold] if hold else value
-                pending = value[-hold:] if hold else ""
-                last = event
-                visible = await self.display(ready, left_context=context, final=final)
-                context = (context + visible)[-128:]
-                updated = {**parts[0], "delta": {**delta, "content": visible}}
-                yield "data: " + json.dumps({**event, "choices": [updated]}) + "\n\n"
-            if pending:
-                yield await self._flush(last, pending, context)
-        finally:
-            await source.aclose()
-
-    async def _flush(self, event: Mapping[str, object], pending: str, context: str) -> str:
-        visible: Final = await self.display(pending, left_context=context)
-        choice: Final = {"index": 0, "delta": {"content": visible}, "finish_reason": None}
-        return "data: " + json.dumps({**event, "choices": [choice]}) + "\n\n"
+    def stream(self, source: AsyncGenerator[str | bytes, None]) -> AsyncGenerator[str, None]:
+        return privacy_response.restore_stream(
+            source,
+            restore=self.restore,
+            tool_restore=self.tool_restore,
+            notice=self.notice,
+            phone_tail_requested=self.phone_tail_requested,
+            allowed=self._allowed,
+            tool_names=self._tool_names,
+        )
 
 
 def current(request: Request) -> Managed | None:
@@ -343,6 +321,12 @@ class _Access:
     policy: Settings
     saved: Settings
 
+    def effective_policy(self, chat: Chat) -> tuple[Privacy, Preferences]:
+        return (
+            Privacy.model_validate(self.policy.payload).for_member(self.owner.member_id),
+            chat.preferences(Preferences.model_validate(self.saved.payload)),
+        )
+
 
 async def _access(db: GatewayDB, org: str, key: str, context_id: str | None) -> _Access:
     owner, context = await resolve(db, org, key, context_id)
@@ -396,11 +380,15 @@ def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | 
 
 
 def _check(
-    chat: Chat, layout: Layout | None, access: _Access, org: str = "", cache: DualCache | None = None
+    chat: Chat,
+    layout: Layout | None,
+    access: _Access,
+    org: str = "",
+    cache: DualCache | None = None,
+    decision: tuple[Privacy, Preferences] | None = None,
 ) -> _Checked:
     context: Final = access.context
-    privacy: Final = Privacy.model_validate(access.policy.payload).for_member(access.owner.member_id)
-    prefs: Final = chat.preferences(Preferences.model_validate(access.saved.payload))
+    privacy, prefs = decision or access.effective_policy(chat)
     digest: Final = (
         layout.digest
         if layout
@@ -435,6 +423,8 @@ def _check(
         prefs,
         tuple(line.text for line in scans),
         session=_analysis_session(org, chat, access, cache),
+        metadata=chat.metadata,
+        message_indexes=layout.indexes if layout else (),
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)
@@ -501,15 +491,14 @@ async def admit(
     access: Final = snapshot.access
     owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
     catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
-    privacy: Final = Privacy.model_validate(policy.payload).for_member(owner.member_id)
+    privacy, prefs = access.effective_policy(chat)
     pref_key: Final = context.preference_key() if context else None
-    prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
     options: Final[tuple[Source, ...]] = ("body", "attachment")
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
     pool: Final = _PRIVACY_POOL if effective or privacy.requires_attachment_scan(prefs) else None
     ctx: Final = copy_context()
     checked: Final = await asyncio.get_running_loop().run_in_executor(
-        pool, lambda: ctx.run(_check, chat, layout, access, org, cache)
+        pool, lambda: ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
     )
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
@@ -613,8 +602,8 @@ async def admit(
         key,
         pref_key,
         tools,
+        notice=protected.notice,
+        tool_restore=protected.tool_restore if chat.tools and chat.tool_choice != "none" else {},
         legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
-        phone_tail_requested=chat.phone_tail_requested()
-        and any(h.category == "PHONE" and h.action == "replace" for h in protected.hits)
-        and not any(h.category in {"CARD", "ID"} and h.action == "replace" for h in protected.hits),
+        phone_tail_requested=chat.phone_tail_requested() and protected.can_restore_phone_tail(),
     )

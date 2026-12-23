@@ -14,9 +14,10 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache, OnnxAnalysis
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import DetectedEntity
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
+
+from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .models import DetectedEntity
+from .recognizers import (
     PiiDetector,
     catalog_metadata_ranges,
     iter_non_metadata_intervals,
@@ -56,6 +57,8 @@ class ScanContext:
     instructions: frozenset[int] = frozenset()
     dialogue: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
+    notice_users: frozenset[int] = frozenset()
+    tool_inputs: frozenset[int] = frozenset()
     acknowledgements: frozenset[int] = frozenset()
 
 

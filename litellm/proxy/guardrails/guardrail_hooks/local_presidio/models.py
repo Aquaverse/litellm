@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypeAlias
+from typing import Final, Literal, Protocol, TypeAlias
+
+# Bound the text scanned for privacy independently of model and billing limits.
+MAX_CHAT_CHARS: Final = 1_200_000
+MAX_ARGUMENT_CHARS: Final = 200_000
+MAX_TOOL_CALLS: Final = 128
 
 SpanTuple: TypeAlias = tuple[int, int, str, float]
 BoundingBox: TypeAlias = tuple[float, float, float, float]

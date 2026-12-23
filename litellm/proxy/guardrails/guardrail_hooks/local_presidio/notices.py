@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from .config import LocalPresidioConfig
 from .image_redactor import enforce_non_text_policy, is_text_part
 from .lexicons import FIXED_INSTRUCTION_ROLES
-from .models import TextSegment
+from .models import ReplacementEdit, TextSegment
 from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
 from .surrogates import ConversationAnonymizer
 
@@ -783,6 +783,30 @@ def mask_for_log(value: str) -> str:
 
 def notice_value_fingerprint(value: str, hmac_key: bytes) -> bytes:
     return hmac.digest(hmac_key, value.encode("utf-8", "surrogatepass"), "sha256")
+
+
+def user_replacements(
+    segments: Iterable[tuple[str, Sequence[ReplacementEdit]]],
+    anonymizer: ConversationAnonymizer,
+) -> tuple[str, dict[str, str]]:  # mutable-ok: callers merge authorized turn entries in first-seen order
+    pieces: Final[list[str]] = []  # mutable-ok: concatenate only human-authored ranges
+    shown: Final[dict[str, str]] = {}  # mutable-ok: preserve first occurrence across message parts
+    for text, edits in segments:
+        ranges = direct_user_notice_ranges(text)
+        pieces.extend(text[start:end] for start, end in ranges)
+        for start, end, alias in edits:
+            if range_is_within_any(start, end, ranges):
+                shown.setdefault(anonymizer.replacement_key(text[start:end]), alias)
+    return "\n".join(pieces), shown
+
+
+def turn_notice(config: LocalPresidioConfig, text: str, shown: Mapping[str, str]) -> str:
+    return build_replacement_notice(
+        shown,
+        pick_notice_lang(text, config.notice_lang),
+        original_mode=config.show_replacements_original,
+        max_items=config.notice_max_items,
+    )
 
 
 def build_replacement_notice(

@@ -5140,7 +5140,7 @@ class ProxyBaseLLMRequestProcessing:
                 if selected_data_generator is not None:
                     return await create_response(
                         generator=managed.stream(selected_data_generator)
-                        if managed and managed.restore
+                        if managed and managed.needs_restoration
                         else selected_data_generator,
                         media_type="text/event-stream",
                         headers=custom_headers,
@@ -5353,7 +5353,7 @@ class ProxyBaseLLMRequestProcessing:
             response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
                 response, computed_cost_for_headers, logging_obj
             )
-        if managed and managed.restore and isinstance(response, ModelResponse):
+        if managed and managed.needs_restoration and isinstance(response, ModelResponse):
             response = await managed.restored(response)  # rebind-ok: restore a client-only copy
         await check_response_size_is_safe(response=response)
 

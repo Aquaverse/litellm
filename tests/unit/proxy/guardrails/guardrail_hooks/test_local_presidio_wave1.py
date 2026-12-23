@@ -764,3 +764,40 @@ async def test_spaced_longer_block_cannot_be_hidden_by_shorter_match_or_ner() ->
                 },
             },
         )
+
+
+@pytest.mark.parametrize(("ui", "tools"), [(False, True), (True, False), (True, True)])
+def test_chat_tools_only_restore_complete_argument_values_under_the_tool_policy(ui: bool, tools: bool) -> None:
+    import json
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_response
+
+    alias: Final = "contact@example.org"
+    raw: Final = r'Quoted "name" \folder'
+    mapping: Final = RestoreMap(
+        {alias: raw, "13600009876": "13500001234"}, allow_ui_restore=ui, allow_tool_restore=tools, notice="notice"
+    )
+    args: Final = json.dumps({alias: [alias, "last four digits 9876"]}).replace("@", r"\u0040")
+    expected: Final = {alias: [raw if tools else alias, "last four digits 9876"]}
+    function: Final = {"name": "lookup", "arguments": args}
+    message: Final = {"content": alias, "tool_calls": [{"id": alias, "function": function}]}
+    restore_response({"choices": [{"message": message}]}, mapping, "test")
+    assert message["content"] == (raw if ui else alias)
+    assert message["tool_calls"][0]["id"] == alias
+    assert json.loads(function["arguments"]) == expected
+
+    state: Final = StreamRestoreState(mapping)
+    split: Final = args.rindex(r"\u0040") + 3
+    pieces: Final[list[str]] = []  # mutable-ok: reconstruct wire arguments from two fragments and a finish event
+    for fragment, finish in ((args[:split], None), (args[split:], None), ("", "tool_calls")):
+        calls = [{"index": 0, "function": {"arguments": fragment}}] if fragment else []
+        chunk, _ = state.process_chunk(
+            {"choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": finish}]}
+        )
+        assert isinstance(chunk, dict)
+        delta = chunk["choices"][0]["delta"]
+        assert not delta.get("content")
+        pieces.extend(call["function"]["arguments"] for call in delta["tool_calls"])
+    assert json.loads("".join(pieces)) == expected
+    assert not state.flush_remaining()
