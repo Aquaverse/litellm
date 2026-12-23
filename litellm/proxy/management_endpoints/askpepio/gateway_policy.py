@@ -29,6 +29,8 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
     PiiDetector,
     detect_language,
     find_execution_secrets,
+    is_non_entity_label,
+    iter_execution_secret_candidates,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import ConversationAnonymizer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.tiered_policy import evaluate_policy_intersection
@@ -38,7 +40,17 @@ from .gateway_analysis import ManagedSession, ScanContext, dialogue_analyses, st
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
-Category: TypeAlias = Literal["EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "SECRET", "TERM"]
+Category: TypeAlias = Literal[
+    "EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "SECRET", "ACCOUNT", "PUBLIC_KEY", "PRIVATE_KEY", "TERM"
+]
+_CREDENTIALS: Final[Mapping[str, Category]] = MappingProxyType(
+    {"LOGIN_ACCOUNT": "ACCOUNT", "PUBLIC_KEY": "PUBLIC_KEY", "PRIVATE_KEY": "PRIVATE_KEY"}
+)
+_MASK_ONLY: Final = frozenset(("SECRET", *_CREDENTIALS.values()))
+_ARITHMETIC: Final = re.compile(
+    r"^\s*(?:请)?(?:计算|算一下|求值|calculate)\s*[:：]?\s*(\d+)\s*[-+*/×÷]\s*(\d+)(?=\s*(?:的结果|等于|[。?？=]|$))",
+    re.I,
+)
 Source: TypeAlias = Literal["body", "attachment"]
 _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
     {
@@ -56,16 +68,16 @@ _CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType({kind: cat for cat
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
         "EMAIL": re.compile(
-            r"(?:(?:请|麻烦)?(?:转发给|发送给|发给|给|联系|邮箱是|收件人是)(?=[a-zA-Z0-9]))?"
+            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|联系|邮箱|收件人|记下|记住|抄送|密送)(?=[a-zA-Z0-9]))?"
             r"(?P<email>[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,})"
         ),
         "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
         "PERSON": re.compile(r"(?:(?<=联系)|(?<=姓名[：:])|(?<=收件人[：:]))[\u4e00-\u9fff]{2,4}(?=[，,。；;\s]|$)"),
         "ID": re.compile(CN_ID_PATTERN.regex),
-        "CARD": re.compile(r"(?<!\d)\d{16,19}(?![\dXx])"),
+        "CARD": re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4}(?!\d)|(?<!\d)\d{16,19}(?![\dXx])"),
         "ADDRESS": re.compile(r"(?<=地址[：:])[^\n，,；;。]{3,100}"),
         "IP": re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2}(?![\d.])"),
-        "SECRET": re.compile(r"(?:api[_ -]?key|password|密码)\s*[:：=]\s*[^\s,，;；。]+", re.I),
+        "SECRET": re.compile(r"(?:api[_ -]?key|password|密码)[ \t]*[:：=][ \t]*[^\s,，;；。'\"“]+", re.I),
     }
 )
 
@@ -134,11 +146,18 @@ class Privacy(PrivacyRules):
     def requires_image_scan(self, prefs: Preferences) -> bool:
         enabled: Final = self.enabled("attachment", prefs)
         return any(
-            self.mode(category) == "block" or (enabled and self.mode(category) != "off") for category in _PATTERNS
+            self.mode(category) == "block" or (enabled and self.mode(category) != "off")
+            for category in (*_PATTERNS, *_CREDENTIALS.values())
         ) or any(self.keyword_action(keyword, enabled) != "off" for keyword in self.keywords)
 
     def mode(self, category: Category) -> Action:
-        return self.rules.get(category, "mask" if category == "SECRET" else "replace")
+        if category in _MASK_ONLY:
+            default: Final = self.rules.get("SECRET", "mask")
+            action: Final = self.rules.get(category, default)
+            if default == "block" or action == "block":
+                return "block"
+            return "off" if action == "off" else "mask"
+        return self.rules.get(category, "replace")
 
 
 class ModelRule(Contract):
@@ -273,11 +292,15 @@ def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
                     if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
                         continue
                     start, end = m.span("email") if cat == "EMAIL" else m.span()
+                    if cat == "PERSON" and is_non_entity_label(text, start, end, m[0]):
+                        continue
                     yield Match(start, end, cat, cat, action)
-        secret: Final = policy.mode("SECRET")
-        if secret == "block" or (enabled and secret != "off"):
-            for item in find_execution_secrets(text):
-                yield Match(item.start, item.end, "SECRET", "SECRET", secret)
+        if enabled or any(policy.mode(kind) == "block" for kind in _MASK_ONLY):
+            for item in iter_execution_secret_candidates(text):
+                category = _CREDENTIALS.get(item.entity_type, "SECRET")
+                mode = policy.mode(category)
+                if mode == "block" or (enabled and mode != "off"):
+                    yield Match(item.start, item.end, category, category, mode)
         if policy.keywords:
             search: Final = SearchText.from_text(text)
             for k in policy.keywords:
@@ -297,7 +320,7 @@ def _matches(text: str, policy: Privacy, enabled: bool) -> tuple[Match, ...]:
 
 def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
     result: Final[list[Match]] = []  # mutable-ok: coalesce sorted overlaps in place
-    for item in sorted(matches, key=lambda m: (m.start, -m.end)):
+    for item in sorted(matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY)):
         if result and result[-1].end > item.start:
             prev = result[-1]
             if item.end > prev.end or item.action == "mask" or item.category != prev.category:
@@ -323,6 +346,9 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
         for start, end, kind, _ in spans:
             category = _CATEGORIES.get(kind)
             if category is None or category == "TERM":
+                continue
+            if category == "EMAIL" and (email := _PATTERNS["EMAIL"].fullmatch(text, start, end)):
+                yield Match(*email.span("email"), category, category, "replace")
                 continue
             raw = text[start:end]
             if category == "IP" and not _PATTERNS["IP"].fullmatch(raw):
@@ -371,7 +397,7 @@ def _scan(
         matches: Final = _matches(text, policy, policy.enabled(src, prefs))
         if index not in trusted:
             return matches
-        return tuple(m for m in matches if m.action == "block" or m.category in ("TERM", "SECRET"))
+        return tuple(m for m in matches if m.action == "block" or m.category == "TERM" or m.category in _MASK_ONLY)
 
     local: Final = tuple(baseline(i, src, text) for i, (src, text) in enumerate(parts))
     if any(any(m.action == "block" for m in matches) for matches in local):
@@ -454,7 +480,21 @@ def protect(
     rejected: Final = tuple(blocks())
     if rejected:
         return Protection((), rejected, MappingProxyType({}), True)
-    merged: Final = tuple(_merge(matches) for matches in spans)
+
+    def merge(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
+        expression: Final = _ARITHMETIC.match(text)
+        if not expression:
+            return _merge(matches)
+        operands: Final = (expression.span(1), expression.span(2))
+        return _merge(
+            tuple(
+                m
+                for m in matches
+                if not (m.category == "PHONE" and m.action == "replace" and (m.start, m.end) in operands)
+            )
+        )
+
+    merged: Final = tuple(merge(text, matches) for (_, text), matches in zip(parts, spans, strict=True))
 
     def originals() -> Iterator[str]:
         for (_, text), matches in zip(parts, merged, strict=True):
@@ -465,7 +505,7 @@ def protect(
         replace = tuple(
             (m.start, m.end, _ENTITIES[m.category], 1.0)
             for m in matches
-            if m.action == "replace" and m.category != "SECRET"
+            if m.action == "replace" and m.category not in _MASK_ONLY
         )
         if replace:
             engine.register(text, replace, detect_language(text))
@@ -482,7 +522,7 @@ def protect(
             raw = text[m.start : m.end]
             alias = (
                 engine.entity_map.get(engine.replacement_key(raw))
-                if m.action == "replace" and m.category != "SECRET"
+                if m.action == "replace" and m.category not in _MASK_ONLY
                 else None
             )
             if alias and alias != raw and restore.get(alias, raw) == raw:

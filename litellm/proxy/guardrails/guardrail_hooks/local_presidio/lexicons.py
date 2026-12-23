@@ -22,6 +22,8 @@ IRREVERSIBLE_ENTITY_TYPES: Final[frozenset[str]] = frozenset(
         "API_KEY",
         "SECRET",
         "PRIVATE_KEY",
+        "PUBLIC_KEY",
+        "LOGIN_ACCOUNT",
         "JWT",
         "RECOVERY_CODE",
         "CVV_CVC",
@@ -1644,11 +1646,6 @@ OTHER_FAKE_POOL: Final[Mapping[str, Mapping[str, tuple[str, ...]]]] = MappingPro
                     "198.51.100.10",
                     "198.51.100.11",
                 ),
-                "CREDIT_CARD": (
-                    "4111 1111 1111 1111",
-                    "5555 5555 5555 4444",
-                    "4000 0000 0000 0002",
-                ),
                 "IBAN_CODE": (
                     "GB82 WEST 1234 5698 7654 32",
                     "DE89 3704 0044 0532 0130 00",
@@ -1674,11 +1671,6 @@ OTHER_FAKE_POOL: Final[Mapping[str, Mapping[str, tuple[str, ...]]]] = MappingPro
                     "192.0.2.3",
                     "198.51.100.10",
                     "198.51.100.11",
-                ),
-                "CREDIT_CARD": (
-                    "4111 1111 1111 1111",
-                    "5555 5555 5555 4444",
-                    "4000 0000 0000 0002",
                 ),
                 "IBAN_CODE": (
                     "GB82 WEST 1234 5698 7654 32",

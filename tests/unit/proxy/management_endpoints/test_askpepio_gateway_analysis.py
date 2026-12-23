@@ -519,3 +519,12 @@ def test_concurrent_retries_share_scoped_recognition(sent: list[str]) -> None:
     sent.clear()
     _run(_LABEL, system=prompt)
     assert not sent
+
+
+def test_remote_analysis_never_receives_credential_values_and_retains_name_offsets(sent: list[str]) -> None:
+    fields: Final = "账号：sample_user，密码是“sample pass”，公钥：sample_pub，私钥：sample_priv。"
+    result: Final = _run(fields + _LABEL)
+    assert any(_LABEL in request for request in sent)
+    assert all("sample" not in request for request in sent)
+    masked: Final = result.messages[-1].content
+    assert masked.count("[REDACTED]") == 4 and "sample" not in masked and _LABEL not in masked

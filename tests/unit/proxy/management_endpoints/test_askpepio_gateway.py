@@ -1109,3 +1109,109 @@ async def test_admission_checks_protected_text_before_lock_and_rejects_stale_set
     managed: Final = await gateway_runtime.admit(store, "org", "bound", chat, "context")
     assert managed.messages[0].content == "[REDACTED]"
     assert events == ["pii", "tokens", "begin", "lock", "reconcile", "budget", "record", "commit"]
+
+
+def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> None:
+    labels: Final = (
+        "原地址是",
+        "备选是",
+        "抄送给",
+        "密送给",
+        "请将",
+        "邮箱",
+        "请记住测试收件人",
+        "把收件人改为",
+        "请记下",
+    )
+    email: Final = "qa99@example.org"
+    text: Final = "，".join(label + email for label in labels) + "。保留联系方式：请联系王小明。"
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    aliases: Final = {v: k for k, v in result.restore.items()}
+    assert set(aliases) == {email, "王小明"}
+    assert result.texts == (text.replace(email, aliases[email]).replace("王小明", aliases["王小明"]),)
+
+
+def test_phone_shaped_operands_keep_their_value_without_weakening_mandatory_rules() -> None:
+    text: Final = "请计算 13800001111 + 1 的结果。这是纯算术题，只回答数字。"
+    parts: Final = (("body", text),)
+    assert protect(parts, Privacy(scope="all"), Preferences()).texts == (text,)
+    assert protect(parts, Privacy(rules={"PHONE": "block"}), Preferences()).blocked
+    assert protect(parts, Privacy(scope="all", rules={"PHONE": "mask"}), Preferences()).texts == (
+        text.replace("13800001111", "[REDACTED]"),
+    )
+    contact: Final = "手机号：13800001111 + 1"
+    assert "13800001111" not in protect((("body", contact),), Privacy(scope="all"), Preferences()).texts[0]
+
+
+def test_card_alias_must_change_digits_even_for_a_number_in_the_alias_pool() -> None:
+    import re
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    cards: Final = ("4111111111111111", "4000 0000 0000 0002")
+    text: Final = "，".join(cards)
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert set(result.restore.values()) == set(cards)
+    assert not {re.sub(r"\D", "", a) for a in result.restore} & {re.sub(r"\D", "", c) for c in cards}
+    assert restore_sensitive_text(result.texts[0], result.restore) == text
+
+
+@pytest.mark.parametrize(
+    ("category", "text"),
+    (
+        ("ACCOUNT", "登录账号：demo_reader"),
+        ("ACCOUNT", '{"username":"demo reader"}'),
+        ("SECRET", "密码是“样例 口令”"),
+        ("SECRET", "密码：样例 口令"),
+        ("SECRET", '密码="sample text"'),
+        ("PUBLIC_KEY", "公钥：" + "sample"),
+        ("PRIVATE_KEY", "private_key=" + "sample"),
+        ("PUBLIC_KEY", "ssh-ed25519 " + "A" * 48),
+        (
+            "PRIVATE_KEY",
+            "-" * 5
+            + "BEGIN OPENSSH PRIVATE KEY"
+            + "-" * 5
+            + "\nsample\n"
+            + "-" * 5
+            + "END OPENSSH PRIVATE KEY"
+            + "-" * 5,
+        ),
+        ("PUBLIC_KEY", "-" * 5 + "BEGIN PUBLIC KEY" + "-" * 5 + "\nsample\n" + "-" * 5 + "END PUBLIC KEY" + "-" * 5),
+    ),
+)
+def test_credentials_are_never_reversible_and_support_independent_blocking(category: str, text: str) -> None:
+    parts: Final = (("body", text), ("attachment", text))
+    result: Final = protect(parts, Privacy(scope="all"), Preferences())
+    assert not result.restore and {hit.category for hit in result.hits} == {category}
+    assert all(
+        "[REDACTED]" in part and not any(v in part for v in ("sample", "demo", "口令", "AAAA")) for part in result.texts
+    )
+    assert protect(parts, Privacy.model_validate({"rules": {category: "block"}}), Preferences()).blocked
+    assert protect(parts, Privacy(rules={"SECRET": "block"}), Preferences()).blocked
+    assert protect(parts, Privacy(), Preferences()).texts == (text, text)
+
+
+def test_credentials_in_tool_arguments_preserve_unrelated_fields_and_do_not_enter_restore_map() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    fields: Final = {"username": "demo", "private_key": "sample", "publicKey": "sample", "password": "demo word"}
+    function: Final = {"name": "store", "arguments": json.dumps({"fields": fields, "count": 3})}
+    message: Final = Message.model_validate(
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function", "function": function}]}
+    )
+    result, messages, _ = protect_chat((message,), None, ("body",), Privacy(scope="all"), Preferences())
+    assert not result.restore and messages[0].tool_calls
+    assert json.loads(messages[0].tool_calls[0].function.arguments) == {
+        "fields": dict.fromkeys(fields, "[REDACTED]"),
+        "count": 3,
+    }
+
+
+def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
+    marker: Final = "-" * 5
+    key: Final = f"{marker}BEGIN PRIVATE KEY{marker}\nsample\n{marker}END PRIVATE KEY{marker}"
+    policy: Final = Privacy(rules={"SECRET": "off", "PRIVATE_KEY": "block"})
+    assert protect((("body", f'password="{key}"'),), policy, Preferences()).blocked

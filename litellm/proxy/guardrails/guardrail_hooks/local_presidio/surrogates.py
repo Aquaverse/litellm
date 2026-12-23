@@ -851,6 +851,9 @@ class FakeValueAllocator:
         for val in values:
             text = str(val)
             self.blocked.add(text.lower())
+            compact = re.sub(r"[ -]", "", text)
+            if compact.isdigit() and 13 <= len(compact) <= 19:
+                self.blocked.add(_group4(compact))
             self.blocked.update(part.lower() for part in text.split() if part)
 
     def allocate(self, key: str, make: Callable[[int], str]) -> str:
@@ -980,6 +983,8 @@ class ConversationAnonymizer:
         if entity_type in IRREVERSIBLE_ENTITY_TYPES:
             self.entity_map[original] = f"[REDACTED:{entity_type}]"
             return
+        if entity_type == "CREDIT_CARD":
+            self.allocator.block((original,))
         if entity_type == "EMAIL_ADDRESS":
             domain: Final = self._email_domain(original)
             self.entity_map[original] = self.allocator.allocate(
@@ -1245,6 +1250,10 @@ class ConversationAnonymizer:
         inst.suffixed.update(str_set("suffixed"))
         inst.first_name_map.update(str_dict("first_name_map"))
         inst.last_name_map.update(str_dict("last_name_map"))
+        for source, alias in tuple(inst.entity_map.items()):
+            if inst.entity_types.get(source) == "CREDIT_CARD" and re.sub(r"\D", "", source) == re.sub(r"\D", "", alias):
+                inst.entity_map.pop(source)
+                inst._register_other(source, "CREDIT_CARD", inst.entity_languages.get(source, "en"))
         domains: Final = str_dict("email_domain_map")
         if all(re.fullmatch(r"mail[0-9]+\.example\.com", target) for target in domains.values()):
             inst.email_domain_map.update(domains)

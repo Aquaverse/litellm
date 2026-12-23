@@ -12,6 +12,8 @@ from fastapi import HTTPException
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import CREDENTIAL_FIELD_RE
+
 from .gateway_analysis import ManagedSession, ScanContext, trusted_tool
 from .gateway_policy import Contract, Preferences, Privacy, Protection, Source, protect
 
@@ -79,8 +81,8 @@ def _rewrite(value: JsonValue, visit: Callable[[str], str], key: str = "") -> Js
         return [_rewrite(item, visit, key) for item in value]
     if value is None or isinstance(value, bool):
         return value
-    if key.casefold() in ("password", "api_key", "api-key", "api key", "apikey", "密码"):
-        assignment: Final = f"{key}={value}"
+    if CREDENTIAL_FIELD_RE.fullmatch(key):
+        assignment: Final = f"{key}={json.dumps(value, ensure_ascii=False)}"
         if visit(assignment) != assignment:
             return "[REDACTED]"
         return value

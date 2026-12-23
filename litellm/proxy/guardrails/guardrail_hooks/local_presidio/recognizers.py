@@ -164,15 +164,41 @@ PHONE_CONTEXT: Final[tuple[str, ...]] = (
 _PEM_DASHES: Final = "-" * 5
 _PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
 _PEM_FOOTER: Final = _PEM_DASHES + "END"
-_PEM_KEY_SUFFIX: Final = "PRIVATE KEY" + _PEM_DASHES
-
-EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
+_CREDENTIAL_FIELDS: Final = (
+    ("LOGIN_ACCOUNT", r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account"),
+    ("PUBLIC_KEY", r"公钥|public[ _-]?key"),
+    ("PRIVATE_KEY", r"私钥|private[ _-]?key"),
+    ("PASSWORD", r"密码|口令|password|passwd|pwd"),
+    ("API_KEY", r"密钥|api[ _-]?key|access[ _-]?key|client[ _-]?secret"),
+)
+CREDENTIAL_FIELD_RE: Final = re.compile("|".join(expr for _, expr in _CREDENTIAL_FIELDS), re.I)
+_CREDENTIAL_VALUE: Final = (
+    r"""["']?[ \t]*(?:[:：=]|(?:是(?!否|什么)|为)[ \t]*[:：]?)[ \t]*"""
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
+)
+_PASSWORD_CONTINUATION: Final = re.compile(r"(?:[ \t]+(?![^\s,，;；。:：=]+[ \t]*[:：=])[^\s,，;；。]+)+")
+_PEM_PATTERNS: Final = tuple(
     (
-        "PRIVATE_KEY",
+        f"{kind}_KEY",
         re.compile(
-            rf"{_PEM_HEADER}(?: [A-Z0-9]+)? {_PEM_KEY_SUFFIX}.*?{_PEM_FOOTER}(?: [A-Z0-9]+)? {_PEM_KEY_SUFFIX}",
+            rf"{_PEM_HEADER}(?P<label>(?: [A-Z0-9]+)* {kind} KEY){_PEM_DASHES}"
+            rf".*?(?:{_PEM_FOOTER}(?P=label){_PEM_DASHES}|\Z)",
             re.DOTALL,
         ),
+        0,
+    )
+    for kind in ("PRIVATE", "PUBLIC")
+)
+
+EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
+    *_PEM_PATTERNS,
+    *(
+        (kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_CREDENTIAL_VALUE}", re.I), 1)
+        for kind, expr in _CREDENTIAL_FIELDS
+    ),
+    (
+        "PUBLIC_KEY",
+        re.compile(r"(?<![\w-])(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-\S+)[ \t]+[A-Za-z0-9+/]{16,}={0,2}"),
         0,
     ),
     (
@@ -192,21 +218,6 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
     ),
     ("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0),
     ("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{12,})"), 1),
-    (
-        "API_KEY",
-        re.compile(
-            r"(?i)\b(?:api[_ -]?key|access[_ -]?key|client[_ -]?secret)"
-            r"['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9._~+/=-]{12,})"
-        ),
-        1,
-    ),
-    (
-        "PASSWORD",
-        re.compile(
-            r"""(?i)\b(?:password|passwd|pwd)['"]?[ \t]*[:=][ \t]*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,'";]+)"""
-        ),
-        1,
-    ),
     (
         "SECRET",
         re.compile(
@@ -531,6 +542,8 @@ def overlaps_ranges(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> 
 
 def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     label: Final = value.strip(" \t:：")
+    if label in {"方式", "联系方式"} and text[max(0, start - 2) : end].endswith("联系方式"):
+        return True
     if label.strip("<>") in NER_NON_ENTITY_LABELS:
         return True
     if label == "google" and _GOOGLE_SERVICE_CONTEXT_RE.match(text, end, end + 40):
@@ -542,21 +555,27 @@ def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     return _PLATFORM_LIST_END_RE.match(text[end : end + 130]) is not None
 
 
-def _iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
+def iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
     for entity_type, pattern, group in EXECUTION_SECRET_PATTERNS:
         for match in pattern.finditer(text):
             raw_start, raw_end = match.span(group)
-            if entity_type == "PASSWORD" and text[raw_start] == "{" and _PASSWORD_SCHEMA_RE.match(text, raw_start):
+            if text[raw_start] == "{" and _PASSWORD_SCHEMA_RE.match(text, raw_start):
                 continue
-            trimmed_start = raw_start + 1 if entity_type == "PASSWORD" and text[raw_start] in {"'", '"'} else raw_start
-            trimmed_end = raw_end - 1 if entity_type == "PASSWORD" and text[raw_start] in {"'", '"'} else raw_end
+            quoted = text[raw_start] in {"'", '"', "“"}
+            trimmed_start = raw_start + int(quoted)
+            continuation = (
+                _PASSWORD_CONTINUATION.match(text, raw_end)
+                if entity_type == "PASSWORD" and not quoted and not text.startswith("[REDACTED:", raw_start)
+                else None
+            )
+            trimmed_end = continuation.end() if continuation else raw_end - int(quoted)
             if trimmed_start >= trimmed_end or re.fullmatch(r"\[REDACTED:[A-Z_]+\]", text[trimmed_start:trimmed_end]):
                 continue
             yield DetectedEntity(trimmed_start, trimmed_end, entity_type, 1.0)
 
 
 def find_execution_secrets(text: str) -> tuple[DetectedEntity, ...]:
-    ordered: Final = sorted(_iter_execution_secret_candidates(text), key=lambda v: (v.start, -(v.end - v.start)))
+    ordered: Final = sorted(iter_execution_secret_candidates(text), key=lambda v: (v.start, -(v.end - v.start)))
     selected: Final[list[DetectedEntity]] = []  # mutable-ok: merges overlapping secret spans
     for item in ordered:
         if selected and item.start < selected[-1].end:

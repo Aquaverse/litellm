@@ -2564,3 +2564,24 @@ async def test_gateway_decision_prevents_double_replacement_only_for_admitted_ca
         assert _first_message_text(data) == alias
     await guard.async_pre_call_hook(data=data)
     assert "alice@example.org" not in _first_message_text(data)
+
+
+@pytest.mark.asyncio
+async def test_credential_labels_are_irreversible_in_the_standalone_guardrail() -> None:
+    from litellm.types.utils import ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    text: Final = "账号：sample_user，密码是“sample pass”，公钥：sample_pub，私钥：sample_priv。"
+    request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": text}]}
+    await guard.async_pre_call_hook(data=request)
+    masked: Final = _first_message_text(request)
+    assert "sample" not in masked and masked.count("[REDACTED:") == 4
+    reply: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": masked}}])
+    restored: Final = await guard.async_post_call_success_hook(
+        data=request, user_api_key_dict=UserAPIKeyAuth(), response=reply
+    )
+    assert isinstance(restored, ModelResponse)
+    assert restored.choices[0].message.content == masked
