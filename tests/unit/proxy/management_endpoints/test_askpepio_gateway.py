@@ -823,6 +823,130 @@ def test_client_choice_only_controls_optional_parts(on: bool) -> None:
     assert protect((("body", email),), Privacy(rules={"EMAIL": "block"}), prefs).blocked
 
 
+@pytest.mark.parametrize(
+    "choices",
+    [
+        {"pii_replace_body": False},
+        {"pii_replace_attachment": False},
+        {"pii_replace_body": 0, "pii_replace_attachment": False},
+        {"pii_replace_body": False, "pii_replace_attachment": "false"},
+    ],
+)
+def test_incomplete_or_non_boolean_choices_keep_the_legacy_preference(choices: Mapping[str, object]) -> None:
+    message: Final = {"role": "user", "content": "test"}
+    saved: Final = Preferences(body_opt_in=True)
+    chat: Final = Chat.model_validate({"model": "m", "messages": [message], "metadata": choices})
+    assert chat.preferences(saved) == saved
+    fallback: Final = chat.model_copy(update={"metadata": {"pii_replace": True, **choices}})
+    assert fallback.preferences(saved) == Preferences(body_opt_in=True, attachment_opt_in=True)
+
+
+@pytest.mark.parametrize(
+    "scope, body, attachment, expected_body, expected_attachment",
+    [
+        ("user", False, False, False, False),
+        ("user", True, False, True, False),
+        ("user", False, True, False, True),
+        ("user", True, True, True, True),
+        ("attachments", False, False, False, True),
+        ("attachments", True, False, True, True),
+        ("all", False, True, True, True),
+    ],
+)
+def test_independent_chat_choices_cover_native_and_inline_files(
+    scope: str, body: bool, attachment: bool, expected_body: bool, expected_attachment: bool
+) -> None:
+    import base64
+    import hashlib
+
+    prefix: Final = "prepared@example.org\n\n"
+    caption: Final = "body@example.org and last@example.org"
+    text: Final = prefix + caption + '\n\n<file name="note.txt" mime="text/plain">inline@example.org</file>'
+    entry: Final = {
+        "index": 0,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "ranges": [[len(prefix), len(prefix + caption)]],
+    }
+    metadata: Final = {
+        "pii_replace": True,
+        "pii_replace_body": body,
+        "pii_replace_attachment": attachment,
+        "openclaw_input": {"version": 1, "messages": [entry]},
+    }
+    file: Final = {"filename": "note.txt", "file_data": base64.b64encode(b"native@example.org").decode()}
+    parts: Final = [{"type": "text", "text": text}, {"type": "file", "file": file}]
+    request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": parts}]}
+    result: Final = _checked_wire(Privacy.model_validate({"scope": scope}), request).protected
+    assert set(result.restore.values()) == (
+        ({"body@example.org", "last@example.org"} if expected_body else set())
+        | ({"inline@example.org", "native@example.org"} if expected_attachment else set())
+        | ({"prepared@example.org"} if scope == "all" else set())
+    )
+    assert not result.blocked
+
+
+@pytest.mark.parametrize("end_tag", ["</file>", ""])
+@pytest.mark.parametrize("body_only", [True, False])
+def test_direct_file_markup_cannot_change_the_scope_of_following_text_or_attachments(
+    end_tag: str, body_only: bool
+) -> None:
+    import hashlib
+
+    direct: Final = f'Example <file name="x">quoted@example.org{end_tag}\ncontact@example.org'
+    attached: Final = '<file name="note.txt" mime="text/plain">inside@example.org</file>'
+    text: Final = direct + "\n\n" + attached
+    entry: Final = {"index": 0, "sha256": hashlib.sha256(text.encode()).hexdigest(), "ranges": [[0, len(direct)]]}
+    metadata: Final = {
+        "pii_replace": True,
+        "pii_replace_body": body_only,
+        "pii_replace_attachment": not body_only,
+        "openclaw_input": {"version": 1, "messages": [entry]},
+    }
+    request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": text}]}
+    result: Final = _checked_wire(Privacy(), request).protected
+    assert set(result.restore.values()) == (
+        {"quoted@example.org", "contact@example.org"} if body_only else {"inside@example.org"}
+    )
+    assert {hit.source for hit in result.hits} == ({"body"} if body_only else {"attachment"})
+    word: Final = Keyword(rule_id="stop", term="inside" if body_only else "quoted", action="block")
+    assert _checked_wire(Privacy(keywords=(word,)), request).protected.blocked
+
+
+@pytest.mark.parametrize("marker", [{}, {"openclaw_input": {"version": 1, "messages": [{"index": 0}]}}])
+def test_unverified_open_tag_cannot_disable_body_protection(marker: Mapping[str, object]) -> None:
+    metadata: Final = {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False, **marker}
+    text: Final = '<file name="note.txt">inside@example.org</file>\n<file name="x">contact@example.org'
+    request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": text}]}
+    result: Final = _checked_wire(Privacy(), request).protected
+    assert set(result.restore.values()) == {"contact@example.org"}
+
+
+def test_body_only_choice_keeps_mandatory_inline_checks_without_applying_optional_masks() -> None:
+    metadata: Final = {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False}
+    text: Final = 'body@example.org\n<file name="inside.txt">inside@example.org ORION</file>'
+    request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": text}]}
+    word: Final = Keyword(rule_id="term", term="ORION", mandatory=True, action="mask")
+    policy: Final = Privacy(rules={"EMAIL": "mask"}, keywords=(word,))
+    result: Final = _checked_wire(policy, request).protected
+    assert result.texts == ('[REDACTED]\n<file name="inside.txt">inside@example.org [REDACTED]</file>',)
+    blocked: Final = Privacy(keywords=(word.model_copy(update={"action": "block"}),))
+    assert _checked_wire(blocked, request).protected.blocked
+
+
+def test_inline_files_respect_the_attachment_choice_without_any_mandatory_scans() -> None:
+    metadata: Final = {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False}
+    credential: Final = "password=" + "sample"
+    files: Final = f'<file name="a.txt">{credential}</file>\n<file name="b.txt">inside@example.org</file>'
+    text: Final = credential + "\n" + files + "\noutside@example.org"
+    request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": text}]}
+    policy: Final = Privacy(
+        rules={"SECRET": "mask", "ACCOUNT": "mask", "PUBLIC_KEY": "mask", "PRIVATE_KEY": "mask", "EMAIL": "mask"}
+    )
+    result: Final = _checked_wire(policy, request).protected
+    assert result.texts == ("[REDACTED]\n" + files + "\n[REDACTED]",)
+    assert _checked_wire(Privacy(), request).protected.blocked
+
+
 @pytest.mark.parametrize("on", [False, True])
 @pytest.mark.parametrize("prefix", ["function-call-", "function-call--", "call_"])
 def test_numeric_tool_call_references_survive_without_exempting_identical_values(prefix: str, on: bool) -> None:
@@ -957,6 +1081,15 @@ def _checked_wire(policy: Privacy, body: Mapping[str, object], *, attachment_opt
     return gateway_runtime._check(Chat.model_validate(fields), layout, access)
 
 
+def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bool = False) -> _Checked:
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": opted},
+        "messages": [{"role": "user", "name": "owner", "content": parts}],
+    }
+    return _checked_wire(policy, body, attachment_opt_in=not opted)
+
+
 @pytest.mark.parametrize(
     "policy",
     [
@@ -987,15 +1120,6 @@ def test_opt_out_forwards_original_images_in_order_without_ocr(
         {"role": "user", "name": "owner", "content": parts}
     ]
     assert result.image_tokens > 0 and not result.protected.hits and not result.protected.restore
-
-
-def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bool = False) -> _Checked:
-    body: Final = {
-        "model": "demo",
-        "metadata": {"pii_replace": opted},
-        "messages": [{"role": "user", "name": "owner", "content": parts}],
-    }
-    return _checked_wire(policy, body, attachment_opt_in=not opted)
 
 
 @pytest.mark.parametrize(
