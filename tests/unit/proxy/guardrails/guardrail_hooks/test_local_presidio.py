@@ -310,7 +310,7 @@ def test_surrogate_generators_produce_format_valid_non_colliding_fakes() -> None
 
 
 def test_email_aliases_use_reserved_domains_and_preserve_domain_groups_across_turns() -> None:
-    addresses: Final = ("user12345678@gamil.com", "second@GAMIL.COM", "third@gmail.com", "fourth@private.example")
+    addresses: Final = ("user12345678@gamil.com", "second@GAMIL.COM", "third@other.example", "fourth@private.example")
     first: Final = ConversationAnonymizer(addresses)
     first.register(addresses[0], ((0, len(addresses[0]), "EMAIL_ADDRESS", 1.0),), "en")
     resumed: Final = ConversationAnonymizer.from_state_dict(first.to_state_dict())
@@ -325,7 +325,7 @@ def test_email_aliases_use_reserved_domains_and_preserve_domain_groups_across_tu
 
 
 @pytest.mark.asyncio
-async def test_gmail_context_survives_a_repeat_without_changing_tool_data_or_other_domains() -> None:
+async def test_gmail_replacement_only_changes_the_address_and_round_trips_across_turns() -> None:
     guard: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true"),
         dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
@@ -334,20 +334,67 @@ async def test_gmail_context_survives_a_repeat_without_changing_tool_data_or_oth
     auth: Final = UserAPIKeyAuth(team_id="test")
 
     async def turn(prompt: str) -> tuple[str, str]:
-        messages = [{"role": "tool", "content": email}, {"role": "user", "content": prompt}]
-        await guard.async_pre_call_hook(user_api_key_dict=auth, data={"session_id": "login", "messages": messages})
+        messages: Final = [{"role": "tool", "content": email}, {"role": "user", "content": prompt}]
+        request: Final[dict[str, object]] = {"session_id": "login", "messages": messages}
+        await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
         return messages[0]["content"], messages[1]["content"]
 
     alias, first = await turn(f"Help me sign in with {email}")
-    assert alias.endswith(".example.com") and "reader" not in alias and "\n" not in alias
-    assert first.startswith(f"Help me sign in with {alias}\n\n") and "Gmail" in first
-    assert "gmail.com" not in first.lower() and "reader" not in first
-    repeated_alias, repeated = await turn(email)
-    assert repeated_alias == alias and repeated.startswith(f"{alias}\n\n") and "Gmail" in repeated
+    assert alias and "@" not in alias and "reader" not in alias and not any(c.isspace() for c in alias)
+    assert first == f"Help me sign in with {alias}"
+    assert await turn(email) == (alias, alias)
     _, structured = await turn(json.dumps({"email": email}))
     assert json.loads(structured) == {"email": alias}
     _, other = await turn("Use test@gamil.com")
-    assert "Gmail" not in other and "gamil.com" not in other
+    assert other.startswith("Use ") and other.endswith(".example.com") and "gamil.com" not in other
+
+
+@pytest.mark.asyncio
+async def test_gmail_stream_restores_only_the_complete_token_issued_for_this_request() -> None:
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    email: Final = "tester+tag@GMAIL.com"
+    request: Final[dict[str, object]] = {
+        "stream": True,
+        "litellm_call_id": "email-stream",
+        "messages": [{"role": "user", "content": email}],
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    token: Final = _first_message_text(request)
+    assert guard.stream_restore_map_for_request(request) == {token: email}
+
+    async def chunks() -> AsyncGenerator[object, None]:
+        for char in f"{token} / {token[:-1]} / example.com":
+            yield {"choices": [{"index": 0, "delta": {"content": char}}]}
+        yield {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}]}
+
+    output: Final = [
+        chunk["choices"][0]["delta"]["content"]
+        async for chunk in guard.async_post_call_streaming_iterator_hook(auth, chunks(), request)
+        if isinstance(chunk, dict)
+    ]
+    assert "".join(output) == f"{email} / {token[:-1]} / example.com"
+    assert guard.stream_restore_map_for_request(request) == {}
+
+
+def test_cached_gmail_addresses_get_private_tokens_without_replacing_other_session_aliases() -> None:
+    address: Final = "reader+tag@GMAIL.com"
+    session: Final = ConversationAnonymizer.from_state_dict(
+        {
+            "email_domain_map": {"gmail.com": "mail1.example.com", "private.example": "mail2.example.com"},
+            "entity_map": {address: "sample@mail1.example.com", "staff@private.example": "other@mail2.example.com"},
+            "entity_types": {address: "EMAIL_ADDRESS", "staff@private.example": "EMAIL_ADDRESS"},
+        }
+    )
+    token: Final = session.replace(address)
+    assert token and "@" not in token and "reader" not in token
+    resumed: Final = ConversationAnonymizer.from_state_dict(session.to_state_dict())
+    assert resumed.replace(address) == token
+    assert resumed.replace("staff@private.example") == "other@mail2.example.com"
+    assert restore_sensitive_text(f"{token}, example.com", resumed.restore_map()) == f"{address}, example.com"
 
 
 def test_resumed_session_replaces_legacy_email_domains_without_resetting_other_aliases() -> None:

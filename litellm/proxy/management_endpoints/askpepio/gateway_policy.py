@@ -26,7 +26,6 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache impo
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import enforce_local_only_boundaries
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import DetectedEntity, ReplacementEdit
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import with_gmail_alias_context
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
     CN_ID_PATTERN,
     PiiDetector,
@@ -79,7 +78,7 @@ _MAX_FILE_BLOCKS: Final = 512
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
         "EMAIL": re.compile(
-            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|发到|发往|联系|邮箱(?:地址)?|收件人|记下|记住|抄送|密送)"
+            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|发到|发往|联系|登录|邮箱(?:地址)?|收件人|记下|记住|抄送|密送)"
             r"(?=[a-zA-Z0-9]))?"
             r"(?P<email>[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,})"
         ),
@@ -618,61 +617,6 @@ def _scan_with_files(
     return tuple((*embedded.get(i, ()), *matches) for i, matches in enumerate(spans[: len(parts)]))
 
 
-_EMAIL_COMPARISON: Final = re.compile(r"区别|不同之处|差异|比较|对比|\b(?:compare|differences?|differ)\b", re.I)
-_EMAIL_LABELS: Final = ("[EMAIL_A]", "[EMAIL_B]")
-
-
-def _component_difference(first: str, second: str, zh: bool) -> str:
-    if first == second:
-        return "相同" if zh else "match"
-    if len(first) != len(second):
-        return "不同，长度不同" if zh else "differ in length"
-    positions: Final = tuple(i for i, char in enumerate(first) if char != second[i])
-    if len(positions) == 2:
-        i, j = positions
-        if first[i] == second[j] and first[j] == second[i]:
-            if zh:
-                return f"仅第{i + 1}、{j + 1}个字符互换了位置"
-            return f"differ only by a swap at positions {i + 1} and {j + 1}"
-    return f"不同，首个差异在第{positions[0] + 1}个字符" if zh else f"first differ at position {positions[0] + 1}"
-
-
-def _email_comparison(
-    parts: tuple[tuple[Source, str], ...],
-    merged: tuple[tuple[Match, ...], ...],
-    index: int,
-) -> tuple[Mapping[int, str], str]:
-    if index < 0:
-        return {}, ""
-    text: Final = parts[index][1]
-    emails: Final = tuple(
-        m for m in merged[index] if m.category == "EMAIL" and m.action == "replace" and not m.embedded
-    )
-    if len(emails) != 2:
-        return {}, ""
-    outside: Final = " ".join((text[: emails[0].start], text[emails[0].end : emails[1].start], text[emails[1].end :]))
-    comparison: Final = _EMAIL_COMPARISON.search(outside)
-    if not comparison:
-        return {}, ""
-    if any(any(label in part for label in _EMAIL_LABELS) for _, part in parts):
-        return {}, ""
-    first, second = (text[m.start : m.end] for m in emails)
-    if first == second or first.count("@") != 1 or second.count("@") != 1:
-        return {}, ""
-    first_local, first_domain = first.split("@")
-    second_local, second_domain = second.split("@")
-    # A comparison of two generated addresses would describe the aliases instead of the input.
-    zh: Final = not comparison[0].isascii()
-    local: Final = _component_difference(first_local, second_local, zh)
-    domain: Final = _component_difference(first_domain, second_domain, zh)
-    note: Final = (
-        f"\n（两个邮箱已用占位符表示。请完整保留占位符，不要比较占位符本身。原邮箱的用户名{local}，域名{domain}。）"
-        if zh
-        else f"\n(Keep both email placeholders intact. The original local parts {local}. The domains {domain}.)"
-    )
-    return {emails[0].start: _EMAIL_LABELS[0], emails[1].start: _EMAIL_LABELS[1]}, note
-
-
 def protect(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -734,18 +678,15 @@ def protect(
     counts: Final[dict[tuple[Source, Category, str, str, Action], int]] = {}  # mutable-ok: count hits
     edits: Final[list[tuple[ReplacementEdit, ...]]] = []  # mutable-ok: offsets for rendering image regions
     output: Final[list[str]] = []  # mutable-ok: collect rewritten parts in input order
-    latest: Final = max(context.users, default=-1) if context and analyzer.config.allow_ui_restore else -1
-    labels, note = _email_comparison(parts, merged, latest)
-    for index, ((source, text), matches) in enumerate(zip(parts, merged, strict=True)):
+    for (source, text), matches in zip(parts, merged, strict=True):
         changes: list[ReplacementEdit] = []  # mutable-ok: collect one part’s substitutions
         chunks: list[str] = []  # mutable-ok: assemble non-overlapping source slices
         cursor = 0
         for m in matches:
             raw = text[m.start : m.end]
             origin: Source = "attachment" if m.embedded else source
-            label = labels.get(m.start) if index == latest else None
             alias = (
-                label or engine.entity_map.get(engine.replacement_key(raw))
+                engine.entity_map.get(engine.replacement_key(raw))
                 if m.action == "replace" and m.category not in _MASK_ONLY
                 else None
             )
@@ -760,14 +701,7 @@ def protect(
             cursor = m.end
             counts[key] = counts.get(key, 0) + 1
         edits.append(tuple(changes))
-        output.append("".join((*chunks, text[cursor:], note if index == latest else "")))
-    if latest >= 0 and not note:
-        emails: Final = (
-            parts[latest][1][m.start : m.end]
-            for m in merged[latest]
-            if m.category == "EMAIL" and m.action == "replace" and not m.embedded
-        )
-        output[latest] = with_gmail_alias_context(output[latest], emails, engine)
+        output.append("".join((*chunks, text[cursor:])))
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)
         for (src, cat, rule, code, act), count in counts.items()
