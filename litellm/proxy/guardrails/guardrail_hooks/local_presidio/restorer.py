@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
 
 from .models import PrivacyPolicyReceipt, RestoreMap
-from .recognizers import overlaps_ranges
+from .recognizers import PHONE_PATTERN, overlaps_ranges
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
     is_latin_token_char,
@@ -152,6 +152,48 @@ class _TailRegexCache:
 _TAIL_REGEX_CACHE: Final = _TailRegexCache()
 
 
+_DIGIT_NAMES: Final = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_DIGIT_WORDS: Final = MappingProxyType({**{word: str(i) for i, word in enumerate(_DIGIT_NAMES)}, "oh": "0"})
+_SPOKEN_GAP: Final = r"[ \t,\uff0c\u2013\u2014-]{1,4}"
+_SPOKEN_STEP: Final = rf"{_SPOKEN_GAP}(?:{'|'.join(_DIGIT_WORDS)})(?!\w)"
+_SPOKEN_PHONE: Final = re.compile(rf"(?ai)(?<!\w)plus((?:{_SPOKEN_STEP}){{8,15}})(?!{_SPOKEN_STEP}|{_SPOKEN_GAP}\d)")
+_SPOKEN_PREFIX: Final = re.compile(
+    rf"(?ai)(?<!\w)(?:p|pl|plu|plus(?:{_SPOKEN_STEP}){{0,15}}(?:{_SPOKEN_GAP}\w{{0,5}})?)\Z"
+)
+_PHONE_DIGITS: Final = re.compile(r"\+[1-9][0-9]{7,14}")
+
+
+def _restore_spoken_phones(
+    text: str, restore_map: Mapping[str, str], protected: Sequence[tuple[int, int]], left_context: str
+) -> tuple[str, int]:
+    if not _SPOKEN_PHONE.search(text):
+        return text, 0
+    phones: Final[dict[str, str | None]] = {}  # mutable-ok: invalidate conflicting aliases in one pass
+    for fake, original in restore_map.items():
+        if not fake.startswith("+") or not re.fullmatch(PHONE_PATTERN.regex, original):
+            continue
+        key = _IDENTIFIER_SEP_RE.sub("", fake)
+        if "*" not in fake and _PHONE_DIGITS.fullmatch(key):
+            phones[key] = original if phones.get(key, original) == original else None
+    hits = 0  # rebind-ok: count exact matches only
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal hits
+        if not match.start() and left_context and re.search(r"[A-Za-z0-9_]\Z", left_context):
+            return match[0]
+        if overlaps_ranges(match.start(), match.end(), protected):
+            return match[0]
+        digits: Final = "".join(_DIGIT_WORDS[word[0]] for word in re.finditer("[a-z]+", match[1].lower()))
+        value: Final = phones.get("+" + digits)
+        if not value:
+            return match[0]
+        hits += 1  # rebind-ok: count each restored phone
+        return value
+
+    restored: Final = _SPOKEN_PHONE.sub(replace, text)
+    return restored, hits
+
+
 def _extract_identifier_tail_pair(fake_core: str, orig_core: str) -> tuple[str, str] | None:
     if not fake_core or not orig_core:
         return None
@@ -239,9 +281,6 @@ def _restore_text_with_hits(
 
     tail_map: Final = _derive_tail_map(restore_map)
     tail_pattern: Final = _TAIL_REGEX_CACHE.get(tuple(sorted(tail_map)))
-    if tail_pattern is None:
-        return step1_text, hits
-
     tail_hits = 0  # rebind-ok: counts contextual tail replacements
 
     def replace_tail(match: re.Match[str]) -> str:
@@ -254,8 +293,9 @@ def _restore_text_with_hits(
         tail_hits += 1  # rebind-ok: increments contextual tail hit counter
         return tail_map[match.group(0)]
 
-    final_text: Final = tail_pattern.sub(replace_tail, step1_text)
-    return final_text, hits + tail_hits
+    step2_text: Final = tail_pattern.sub(replace_tail, step1_text) if tail_pattern else step1_text
+    final_text, spoken_hits = _restore_spoken_phones(step2_text, restore_map, step2_protected, left_context)
+    return final_text, hits + tail_hits + spoken_hits
 
 
 def _tail_stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
@@ -284,7 +324,14 @@ def restore_sensitive_text(
     *,
     protected_ranges: Sequence[tuple[int, int]] = (),
     left_context: str = "",
+    allow_bare_tail: bool = False,
 ) -> str:
+    whole_reply: Final = not left_context and not protected_ranges
+    if allow_bare_tail and whole_reply and re.fullmatch(r"\s*[0-9]{4}\s*", text):
+        digits: Final = text.strip()
+        original: Final = _derive_tail_map(restore_map).get(digits)
+        if original:
+            return text.replace(digits, original)
     restored, _ = _restore_text_with_hits(
         text,
         restore_map,
@@ -888,7 +935,14 @@ def _safe_path_component(value: object) -> str:
 
 
 def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
-    return max(longest_fake_prefix_suffix(text, restore_map), _tail_stream_holdback(text, left_context, restore_map))
+    base: Final = max(
+        longest_fake_prefix_suffix(text, restore_map), _tail_stream_holdback(text, left_context, restore_map)
+    )
+    # Keep up to 16 words (each at most 5 letters plus 4 separators) to reject longer numbers.
+    spoken: Final = _SPOKEN_PREFIX.search(text, max(0, len(text) - (4 + 16 * 9)))
+    if spoken and any(key.startswith("+") for key in restore_map):
+        return max(base, len(spoken[0]))
+    return base
 
 
 def _restore_streaming_segment(

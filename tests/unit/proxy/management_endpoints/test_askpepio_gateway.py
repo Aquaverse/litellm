@@ -1417,3 +1417,100 @@ def test_defaults_and_member_overrides_are_independent_across_credentials() -> N
     assert protect((("body", "密码：sample"),), member, Preferences()).blocked
     assert protect((("body", "私钥：sample"),), member, Preferences()).blocked
     assert protect((("body", "私钥：sample"),), Privacy(rules={"SECRET": "off"}), Preferences()).blocked
+
+
+def test_email_comparison_preserves_differences_without_exposing_mailbox_components() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    first: Final = "tester42@exmaple.org"
+    second: Final = "tester42@example.org"
+    prompt: Final = f"原地址是{first}，备选是{second}。请逐行列出两者，并指出区别。"
+    messages: Final = (Message(role="user", content=prompt),)
+    result, sent, _ = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences())
+    content: Final = sent[0].content
+    assert content == result.texts[0]
+    assert "用户名相同" in content and "第3、4个字符" in content
+    assert not any(part in content for part in ("tester42", "exmaple", "example", "@"))
+    assert tuple(result.restore.values()) == (first, second)
+    assert all(token in content for token in result.restore)
+    assert restore_sensitive_text("\n".join(result.restore), result.restore) == f"{first}\n{second}"
+
+
+def test_email_comparison_is_limited_to_user_requests_and_respects_masks() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    prompt: Final = "比较 a@example.org 和 b@example.org 的差异"
+    messages: Final = (Message(role="user", content=prompt),)
+    masked, _, _ = protect_chat(messages, None, ("body",), Privacy(scope="all", rules={"EMAIL": "mask"}), Preferences())
+    assert masked.texts == ("比较 [REDACTED] 和 [REDACTED] 的差异",) and not masked.restore
+    system: Final = (Message(role="system", content=prompt),)
+    ordinary, _, _ = protect_chat(system, None, ("body",), Privacy(scope="all"), Preferences())
+    assert ordinary.texts[0].count("@") == 2
+    compared, _, _ = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences())
+    assert "用户名不同" in compared.texts[0] and "域名相同" in compared.texts[0]
+
+
+@pytest.mark.asyncio
+async def test_bare_phone_tail_restore_requires_current_question_unique_mapping_and_authorization() -> None:
+    from collections.abc import AsyncGenerator, Mapping
+    from types import SimpleNamespace
+
+    import json
+
+    async def rows(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        assert "AskPepio_GatewayCall" in sql
+        return ({"allowed": True},) if args[1] == "active" else ()
+
+    def request(question: str, mapping: Mapping[str, str], key: str = "active") -> gateway_runtime.Managed:
+        chat = Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": question}]})
+        return gateway_runtime.Managed(
+            "call",
+            "demo",
+            chat.messages,
+            mapping,
+            PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=rows))),
+            key,
+            None,
+            phone_tail_requested=chat.phone_tail_requested(),
+        )
+
+    mapping: Final = {"13812345678": "13800001111", "13912349876": "13900002222"}
+    prompt: Final = "现在只给出主号尾号。"
+    target: Final = request(prompt, mapping)
+    assert await target.display("9876") == "2222"
+    assert await target.display(" 9876\n") == " 2222\n"
+    assert await target.display("98765") == "98765"
+    assert await target.display("9876 元") == "9876 元"
+    assert await target.display("1234") == "1234"
+    assert await request("订单金额是多少？", mapping).display("9876") == "9876"
+    assert await request(prompt, mapping, "disabled").display("9876") == "9876"
+    assert await request(prompt, {**mapping, "13600009876": "13600003333"}).display("9876") == "9876"
+
+    async def chunks(text: str) -> AsyncGenerator[str, None]:
+        for char in text:
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": char}}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    async def stream(text: str) -> str:
+        events = [part async for part in target.stream(chunks(text))]
+        assert events[-1] == "data: [DONE]\n\n"
+        return "".join(json.loads(str(part)[5:])["choices"][0]["delta"]["content"] for part in events[:-1])
+
+    assert await stream("9876") == "2222"
+    assert await stream("98765") == "98765"
+    assert await stream("9876 元") == "9876 元"
+
+
+def test_address_comparison_does_not_trigger_on_mailbox_text_or_overwrite_literal_labels() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    def projected(text: str) -> str:
+        messages = (Message(role="user", content=text),)
+        result, _, _ = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences())
+        return result.texts[0]
+
+    pair: Final = "compare@example.org and second@example.org"
+    assert projected(pair).count("@") == 2
+    assert projected("Compare " + pair + " [EMAIL_A]").count("@") == 2
+    assert "domains match" in projected("Compare " + pair)

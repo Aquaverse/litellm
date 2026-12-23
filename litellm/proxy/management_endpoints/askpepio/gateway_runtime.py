@@ -80,6 +80,12 @@ async def allowed_models(auth: UserAPIKeyAuth) -> Mapping[str, int] | None:
     }
 
 
+_PHONE_CONTEXT: Final = re.compile(r"(?:电话|手机|主号|副号|备用号|联系号码|\b(?:phone|mobile|tel)\b)", re.I)
+_TAIL_QUESTION: Final = re.compile(
+    r"(?:尾号|尾数|(?:最后|后|末)\s*(?:四|4)\s*位|\blast\s+(?:four|4)\s+digits?\b)", re.I
+)
+
+
 class Chat(Contract):
     messages: tuple[Message, ...] = Field(min_length=1, max_length=512)
     model: str = Field(min_length=1, max_length=256)
@@ -105,6 +111,13 @@ class Chat(Contract):
         if isinstance(opted, bool):
             return Preferences(body_opt_in=opted, attachment_opt_in=opted)
         return saved
+
+    def phone_tail_requested(self) -> bool:
+        latest: Final = self.messages[-1]
+        if latest.role != "user":
+            return False
+        question: Final = latest.content[-512:]
+        return bool(_PHONE_CONTEXT.search(question) and _TAIL_QUESTION.search(question))
 
     @model_validator(mode="after")
     def validate_chat(self) -> Self:
@@ -142,6 +155,7 @@ class Managed:
     preference_key: str | None
     tools: tuple[Tool, ...] | None = field(default=None, repr=False)
     legacy_binding: bool = False
+    phone_tail_requested: bool = False
 
     def sanitized(self) -> Mapping[str, object]:
         return {
@@ -156,10 +170,12 @@ class Managed:
             "metadata": {"turn_off_message_logging": True},
         }
 
-    async def display(self, text: str, *, left_context: str = "") -> str:
+    async def display(self, text: str, *, left_context: str = "", final: bool = True) -> str:
         if not self.restore or not text:
             return text
-        restored: Final = restore_sensitive_text(text, self.restore, left_context=left_context)
+        restored: Final = restore_sensitive_text(
+            text, self.restore, left_context=left_context, allow_bare_tail=final and self.phone_tail_requested
+        )
         if restored == text:
             return text
         if not await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key):
@@ -198,11 +214,16 @@ class Managed:
                     yield chunk
                     continue
                 value = pending + (content if isinstance(content, str) else "")
-                hold = 0 if parts[0].get("finish_reason") else stream_holdback(value, context, self.restore)
+                final = bool(parts[0].get("finish_reason"))
+                held_tail = self.phone_tail_requested and not context and len(value) <= 32
+                if held_tail and not final and re.fullmatch(r"\s*[0-9]{0,4}\s*", value):
+                    hold = len(value)
+                else:
+                    hold = 0 if final else stream_holdback(value, context, self.restore)
                 ready = value[:-hold] if hold else value
                 pending = value[-hold:] if hold else ""
                 last = event
-                visible = await self.display(ready, left_context=context)
+                visible = await self.display(ready, left_context=context, final=final)
                 context = (context + visible)[-128:]
                 updated = {**parts[0], "delta": {**delta, "content": visible}}
                 yield "data: " + json.dumps({**event, "choices": [updated]}) + "\n\n"
@@ -593,4 +614,7 @@ async def admit(
         pref_key,
         tools,
         legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
+        phone_tail_requested=chat.phone_tail_requested()
+        and any(h.category == "PHONE" and h.action == "replace" for h in protected.hits)
+        and not any(h.category in {"CARD", "ID"} and h.action == "replace" for h in protected.hits),
     )

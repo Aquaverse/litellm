@@ -2352,6 +2352,54 @@ async def test_phone_tail_and_derived_format_restoration_in_batch_and_streaming(
     assert "".join(emitted_parts) == "收到，本次号码以你最新提供的尾号 **8999** 为准，ending in 8999。"
 
 
+def _stream_spoken_reply(parts: Sequence[str], aliases: Mapping[str, str]) -> str:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    state: Final = StreamRestoreState(restore_map=RestoreMap(aliases))
+
+    def emit(content: str, *, finish: bool = False) -> str:
+        delta: Final = {"content": content}
+        state.process_chunk({"choices": [{"delta": delta, "finish_reason": "stop" if finish else None}]})
+        return delta["content"]
+
+    return "".join(emit(part) for part in parts) + emit("", finish=True)
+
+
+@pytest.mark.parametrize(
+    "spoken",
+    [
+        "Plus one, two zero two, six eight six, seven four one six",
+        "plus ONE two oh two six-eight-six seven-four-one-six",
+    ],
+)
+def test_spoken_phone_restores_original_at_every_stream_split(spoken: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import count_restore_hits
+
+    original: Final = "+1 202-555-0142"
+    aliases: Final = {"+1-202-686-7416": original}
+    reply: Final = f"Your number is {spoken}. Again, {spoken}"
+    expected: Final = f"Your number is {original}. Again, {original}"
+    assert restore_sensitive_text(reply, aliases) == expected
+    assert count_restore_hits(reply, aliases) == 2
+    assert _stream_spoken_reply(tuple(reply), aliases) == expected
+    for split in range(len(reply) + 1):
+        assert _stream_spoken_reply((reply[:split], reply[split:]), aliases) == expected
+
+
+def test_spoken_phone_requires_complete_unambiguous_unprotected_alias() -> None:
+    spoken: Final = "plus four nine three zero six eight seven three one five"
+    aliases: Final = {"+49-30-687315": "+49 30 555023"}
+    assert restore_sensitive_text(spoken, aliases) == "+49 30 555023"
+    assert restore_sensitive_text(spoken, {"+4930687315": "4111111111111111"}) == spoken
+    assert restore_sensitive_text(spoken, {**aliases, "+4930687315": "+49 30 555951"}) == spoken
+    assert restore_sensitive_text(spoken, aliases, protected_ranges=((9, 12),)) == spoken
+    assert restore_sensitive_text("placeholder", {**aliases, "placeholder": spoken}) == spoken
+    for text in ("sur" + spoken, spoken + "fold", spoken + " five", spoken + ", 1", spoken[:-5], spoken[5:]):
+        assert restore_sensitive_text(text, aliases) == text
+        assert _stream_spoken_reply(tuple(text), aliases) == text
+
+
 @pytest.mark.asyncio
 async def test_onnx_history_reuses_only_unchanged_user_and_tool_segments_across_workers() -> None:
     from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders

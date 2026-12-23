@@ -47,7 +47,8 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                 200, json=[dict(start=pos, end=text.index("query", pos) + 5, entity_type="PERSON", score=1.0)]
             )
         hits: Final = [
-            dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0) for m in re.finditer(_LABEL, text)
+            dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0)
+            for m in re.finditer(rf"{_LABEL}|Li\.Ming", text)
         ]
         return httpx.Response(200, json=hits)
 
@@ -678,3 +679,27 @@ def test_ambiguous_file_boundary_inside_a_credential_never_reaches_remote(sent: 
     with pytest.raises(HTTPException, match="ambiguous_attachment"):
         _run(text, enabled=False, policy=Privacy.model_validate({"scope": scope}))
     assert not sent
+
+
+def test_nested_remote_name_preserves_the_whole_tagged_email_and_stricter_actions(sent: list[str]) -> None:
+    email: Final = "Li.Ming+Q4@Team.Example"
+    prompt: Final = f"请原样抄写这个邮箱，保留大小写、加号和标签 {email}。"
+    result: Final = _run(prompt)
+    assert prompt in sent
+    assert tuple(result.protected.restore.values()) == (email,)
+    alias: Final = next(iter(result.protected.restore))
+    assert "@" in alias and "Li.Ming" not in alias
+    assert result.messages[-1].content == prompt.replace(email, alias)
+    for category in ("EMAIL", "PERSON"):
+        masked = _run(prompt, policy=Privacy.model_validate({"rules": {category: "mask"}}))
+        assert masked.messages[-1].content == prompt.replace(email, "[REDACTED]")
+        assert not masked.protected.restore
+        blocked = _run(prompt, enabled=False, policy=Privacy.model_validate({"rules": {category: "block"}}))
+        assert blocked.protected.blocked
+
+
+@pytest.mark.parametrize("email", ("Alice Woods@example.org", "name+10.1.2.3@example.org"))
+def test_partial_name_and_nested_ip_conflicts_still_mask_email(sent: list[str], email: str) -> None:
+    result: Final = _run(email)
+    assert result.messages[-1].content == "[REDACTED]"
+    assert not result.protected.restore
