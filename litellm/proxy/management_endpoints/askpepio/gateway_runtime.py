@@ -109,6 +109,9 @@ class Chat(Contract):
     stream_options: Mapping[Literal["include_usage"], bool] | None = None
 
     def preferences(self, saved: Preferences) -> Preferences:
+        choices: Final = Preferences.session_choices(self.metadata)
+        if choices is not None:
+            return Preferences(body_opt_in=choices[0], attachment_opt_in=choices[1])
         opted: Final = (self.metadata or {}).get("pii_replace")
         if isinstance(opted, bool):
             return Preferences(body_opt_in=opted, attachment_opt_in=opted)

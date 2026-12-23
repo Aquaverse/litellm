@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import lru_cache
-from itertools import islice
+from itertools import groupby, islice
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
 
@@ -159,6 +159,14 @@ class IdentifierRule(Contract):
 class Preferences(Contract):
     body_opt_in: bool = False
     attachment_opt_in: bool = False
+
+    @staticmethod
+    def session_choices(metadata: Mapping[str, object] | None) -> tuple[bool, bool] | None:
+        if not metadata:
+            return None
+        body: Final = metadata.get("pii_replace_body")
+        attachment: Final = metadata.get("pii_replace_attachment")
+        return (body, attachment) if isinstance(body, bool) and isinstance(attachment, bool) else None
 
 
 class PrivacyRules(Contract):
@@ -618,6 +626,40 @@ def _scan(
     return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
 
+def _without_ranges(ranges: InputRanges, excluded: InputRanges) -> Iterator[tuple[int, int]]:
+    for start, end in ranges:
+        cursor = start
+        for left, right in excluded:
+            if left >= end:
+                break
+            if right <= cursor:
+                continue
+            if cursor < left:
+                yield cursor, left
+            cursor = right
+        if cursor < end:
+            yield cursor, end
+
+
+def _inline_files(text: str, direct: InputRanges) -> Iterator[re.Match[str]]:
+    # A pasted opening tag must not consume the rest of the user's input or an appended attachment.
+    for start, end in _without_ranges(((0, len(text)),), direct):
+        yield from DESKTOP_FILE_RE.finditer(text, start, end)
+
+
+def _body_hits(matches: tuple[Match, ...], excluded: InputRanges) -> tuple[Match, ...]:
+    # Credential masks bypass input ranges to protect generated context, but still respect the file choice.
+    if not excluded:
+        return matches
+    return tuple(
+        m
+        for m in matches
+        if m.category not in _MASK_ONLY
+        or m.action == "block"
+        or not any(left <= m.start < right for left, right in excluded)
+    )
+
+
 def _scan_with_files(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -625,6 +667,8 @@ def _scan_with_files(
     detector: PiiDetector,
     context: ScanContext,
     tier: EffectiveRequestPolicy,
+    *,
+    split_sources: bool,
 ) -> tuple[tuple[Match, ...], ...]:
     # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
     ranges: Final[Mapping[int, InputRanges]] = (
@@ -645,7 +689,8 @@ def _scan_with_files(
     def files() -> Iterator[tuple[int, re.Match[str]]]:
         for index, (source, text) in enumerate(parts):
             if source == "body" and "<file " in text:
-                for block in DESKTOP_FILE_RE.finditer(text):
+                direct = context.input_ranges.get(index, ()) if split_sources else ()
+                for block in _inline_files(text, direct):
                     if (
                         index not in ranges
                         or index in context.input_ranges
@@ -654,7 +699,9 @@ def _scan_with_files(
                         yield index, block
 
     blocks: Final = tuple(islice(files(), _MAX_FILE_BLOCKS + 1))
-    if not blocks or not policy.requires_attachment_scan(prefs):
+    body_only: Final = split_sources and prefs.body_opt_in
+    scan_files: Final = bool(blocks) and policy.requires_attachment_scan(prefs)
+    if not blocks or not (scan_files or body_only):
         return _scan(parts, policy, prefs, detector, context, tier, ranges)
     if len(blocks) > _MAX_FILE_BLOCKS:
         raise HTTPException(422, "too_many_parts")
@@ -674,15 +721,31 @@ def _scan_with_files(
                 if block[group]:
                     yield index, block.start(group), block[group]
 
-    fields: Final = tuple(fragments())
+    fields: Final = tuple(fragments()) if scan_files else ()
     extra: Final[tuple[tuple[Source, str], ...]] = tuple(("attachment", value) for _, _, value in fields)
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, ranges)
+    # A truncated file still needs attachment checks, but without provenance it may be literal body text.
+    excluded: Final = (
+        {
+            i: tuple(block.span() for _, block in group if i in context.input_ranges or block.end() < len(parts[i][1]))
+            for i, group in groupby(blocks, key=lambda item: item[0])
+        }
+        if body_only
+        else {}
+    )
+    windows: Final = {
+        **ranges,
+        **{i: tuple(_without_ranges(ranges.get(i, ((0, len(parts[i][1])),)), files)) for i, files in excluded.items()},
+    }
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows)
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
             Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True) for m in matches
         )
-    return tuple((*embedded.get(i, ()), *matches) for i, matches in enumerate(spans[: len(parts)]))
+
+    return tuple(
+        (*embedded.get(i, ()), *_body_hits(hits, excluded.get(i, ()))) for i, hits in enumerate(spans[: len(parts)])
+    )
 
 
 def _tool_aliases(
@@ -759,7 +822,19 @@ def protect(
     tier: Final = evaluate_policy_intersection({"metadata": restrictions}, cfg)
     scan: Final = context or ScanContext()
     with remote_analysis_budget(cfg):
-        spans: Final = _scan_with_files(parts, policy, prefs, analyzer, scan, tier)
+        spans: Final = _scan_with_files(
+            parts,
+            policy,
+            prefs,
+            analyzer,
+            scan,
+            tier,
+            split_sources=(
+                policy.scope == "user"
+                and prefs.body_opt_in != prefs.attachment_opt_in
+                and Preferences.session_choices(metadata) is not None
+            ),
+        )
 
     def blocks() -> Iterator[Hit]:
         for (src, _), matches in zip(parts, spans, strict=True):
