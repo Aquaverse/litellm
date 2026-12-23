@@ -125,6 +125,8 @@ async def publish(db: GatewayDB, org: str, key: str, actor: str, op: Revision, b
     )
     if member_field and member_field not in body.model_fields_set and existing.payload.get(member_field):
         raise HTTPException(409, "missing_member_settings")
+    if isinstance(body, Privacy) and "identifiers" not in body.model_fields_set and existing.payload.get("identifiers"):
+        raise HTTPException(409, "missing_identifier_settings")
     members: Final[frozenset[str | None]] = (
         frozenset(chain(body.member_providers, chain.from_iterable(model.members or () for model in body.models)))
         if isinstance(body, Catalog)

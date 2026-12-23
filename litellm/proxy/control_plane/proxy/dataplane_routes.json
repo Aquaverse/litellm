@@ -458,6 +458,7 @@
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/contexts", "methods": ["POST"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/instances/{instance_id}/agents/{agent_id}/preferences", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/instances/{instance_id}/agents/{agent_id}/preferences", "methods": ["PUT"], "category": "management"},
+{"path": "/management/v1/askpepio/organizations/{org_id}/gateway/instances/{instance_id}/agents/{agent_id}/privacy/ruleset", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/models", "methods": ["GET"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/models", "methods": ["PUT"], "category": "management"},
 {"path": "/management/v1/askpepio/organizations/{org_id}/gateway/privacy", "methods": ["GET"], "category": "management"},

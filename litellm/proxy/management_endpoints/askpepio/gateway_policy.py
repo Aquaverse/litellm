@@ -41,6 +41,9 @@ from .gateway_analysis import ManagedSession, ScanContext, dialogue_analyses, st
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
+ClientCategory: TypeAlias = Literal[
+    "EMAIL", "PHONE", "ID", "CARD", "IP", "SECRET", "ACCOUNT", "PUBLIC_KEY", "PRIVATE_KEY"
+]
 Category: TypeAlias = Literal[
     "EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "SECRET", "ACCOUNT", "PUBLIC_KEY", "PRIVATE_KEY", "TERM"
 ]
@@ -111,6 +114,23 @@ class Keyword(Contract):
     enabled: bool = True
     mandatory: bool = False
     match: Literal["standard", "exact"] = "standard"
+    client_enabled: bool = Field(default=False, strict=True)
+
+
+class IdentifierRule(Contract):
+    rule_id: Identifier
+    prefix: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    digits: int = Field(ge=1, le=32, strict=True)
+    enabled: bool = Field(default=True, strict=True)
+    client_enabled: bool = Field(default=False, strict=True)
+
+    def matches(self, text: str) -> Iterator[tuple[int, int]]:
+        for start, offset in literal_matches(text, self.prefix):
+            end = offset + self.digits
+            if end <= len(text) and (end == len(text) or not "0" <= text[end] <= "9"):
+                suffix = text[offset:end]
+                if suffix.isascii() and suffix.isdigit():
+                    yield start, end
 
 
 class Preferences(Contract):
@@ -126,12 +146,20 @@ class PrivacyRules(Contract):
 class Privacy(PrivacyRules):
     members: Mapping[Identifier, PrivacyRules] = Field(default_factory=dict[Identifier, PrivacyRules], max_length=5000)
     keywords: tuple[Keyword, ...] = Field(default=(), max_length=200)
+    client_categories: tuple[ClientCategory, ...] = Field(default=(), max_length=9)
+    identifiers: tuple[IdentifierRule, ...] = Field(default=(), max_length=50)
 
     @model_validator(mode="after")
     def unique(self) -> Self:
         terms: Final = frozenset(SearchText.from_text(k.term).text for k in self.keywords)
-        if "" in terms or len(terms) != len(self.keywords) or len({k.rule_id for k in self.keywords}) != len(terms):
+        if "" in terms or len(terms) != len(self.keywords):
             raise ValueError("Empty or conflicting keyword")
+        if len({r.rule_id for r in (*self.keywords, *self.identifiers)}) != len(self.keywords) + len(self.identifiers):
+            raise ValueError("Duplicate privacy rule ID")
+        if len({(r.prefix, r.digits) for r in self.identifiers}) != len(self.identifiers):
+            raise ValueError("Duplicate identifier template")
+        if len(set(self.client_categories)) != len(self.client_categories):
+            raise ValueError("Duplicate client category")
         return self
 
     def for_member(self, member: str | None) -> Self:
@@ -157,6 +185,8 @@ class Privacy(PrivacyRules):
         return "mask" if "mask" in (default, keyword.action) else keyword.action or default
 
     def requires_attachment_scan(self, prefs: Preferences) -> bool:
+        if any(rule.enabled for rule in self.identifiers):
+            return True
         enabled: Final = self.enabled("attachment", prefs)
         return any(
             self.mode(category) == "block" or (enabled and self.mode(category) != "off")
@@ -339,6 +369,10 @@ def _matches(
     text: str, policy: Privacy, enabled: bool, terms: tuple[_Term, ...], credentials: tuple[DetectedEntity, ...]
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
+        for rule in policy.identifiers:
+            if rule.enabled:
+                for start, end in rule.matches(text):
+                    yield Match(start, end, "TERM", rule.rule_id, "block")
         for cat, pattern in _PATTERNS.items():
             action = policy.mode(cat)
             if action == "off" or not (enabled or action == "block"):

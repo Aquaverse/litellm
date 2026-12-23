@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Final, Literal, TypeAlias, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import Field
 
 from litellm.proxy.route_metadata import RouteCategory, route_category
@@ -354,6 +355,32 @@ async def _personal(admin: Access, instance_id: str, agent_id: str) -> Context:
 _PREF: Final = "/gateway/instances/{instance_id}/agents/{agent_id}/preferences"
 
 
+@router.get("/gateway/instances/{instance_id}/agents/{agent_id}/privacy/ruleset", openapi_extra=_META)
+async def get_client_ruleset(admin: _Admin, instance_id: str, agent_id: Identifier) -> JSONResponse:
+    """Return only explicitly shared blocking rules for the authenticated instance and member."""
+    identity: Final = await _personal(admin, instance_id, agent_id)
+    if os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        raise HTTPException(503, "gateway_v2_disabled")
+    policy: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
+    if not policy.version:
+        raise HTTPException(404, "privacy_not_published")
+    privacy: Final = Privacy.model_validate(policy.payload).for_member(identity.member_id)
+    payload: Final = {
+        "schema_version": 1,
+        "policy_version": policy.version,
+        "categories": tuple(c for c in privacy.client_categories if privacy.mode(c) == "block"),
+        "keywords": tuple(
+            {"term": k.term, "match": k.match}
+            for k in privacy.keywords
+            if k.client_enabled and privacy.keyword_action(k, False) == "block"
+        ),
+        "identifiers": tuple(
+            {"prefix": r.prefix, "digits": r.digits} for r in privacy.identifiers if r.enabled and r.client_enabled
+        ),
+    }
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 @router.get(_PREF, openapi_extra=_META)
 async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier, session_only: bool = False) -> _Result:
     """Use session_only for chats without a registered request context, which ignore saved agent preferences."""
@@ -378,6 +405,7 @@ async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier,
             keyword.mandatory and privacy.keyword_action(keyword, False) != "off" for keyword in privacy.keywords
         ),
         "has_block_rules": "block" in rules.values()
+        or any(r.enabled for r in privacy.identifiers)
         or any(privacy.keyword_action(keyword, False) == "block" for keyword in privacy.keywords),
     }
 

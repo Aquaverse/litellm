@@ -445,6 +445,63 @@ def test_tool_definitions_arguments_and_results_share_aliases_without_breaking_j
     assert json.loads(messages[1].tool_calls[0].function.arguments) == {"nested": [{"address": alias, "count": 2}]}
 
 
+@pytest.mark.asyncio
+async def test_older_policy_writers_cannot_silently_drop_identifier_blocks() -> None:
+    from collections.abc import Mapping
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Revision
+
+    class Store:
+        async def query_raw(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+            if query.startswith("SELECT version,payload"):
+                rule: Final = {"rule_id": "a", "prefix": "EMP-", "digits": 3}
+                return ({"version": 1, "payload": {"identifiers": [rule]}},)
+            return ()
+
+    op: Final = Revision(operation_id="publish", expected_version=1)
+    with pytest.raises(HTTPException, match="missing_identifier_settings"):
+        await publish(Store(), "org", "privacy", "admin", op, Privacy())
+    saved: Final = await publish(Store(), "org", "privacy", "admin", op, Privacy(identifiers=()))
+    assert saved.version == 2 and saved.payload["identifiers"] == []
+
+
+@pytest.mark.parametrize("distribute", (True, False))
+def test_identifier_blocks_are_enforced_without_client_help(distribute: bool) -> None:
+    policy: Final = Privacy.model_validate(
+        {
+            "rules": {"TERM": "off", "SECRET": "off", "ACCOUNT": "off", "PUBLIC_KEY": "off", "PRIVATE_KEY": "off"},
+            "identifiers": [
+                {"rule_id": "staff", "prefix": "EMP-", "digits": 4, "client_enabled": distribute},
+                {"rule_id": "old", "prefix": "OLD-", "digits": 4, "enabled": False},
+            ],
+        }
+    )
+    assert policy.requires_attachment_scan(Preferences())
+    assert not protect((("body", "OLD-0001 emp-1111 EMP-222 EMP-12345"),), policy, Preferences()).blocked
+    denied: Final = protect((("body", "hello"), ("attachment", "员工EMP-0123。")), policy, Preferences())
+    assert denied.blocked and not denied.texts and not denied.restore
+    assert [(hit.source, hit.rule_id, hit.action) for hit in denied.hits] == [("attachment", "staff", "block")]
+    assert protect((("body", "EMP-0123"),), policy, Preferences()).blocked
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"client_categories": ["EMAIL", "EMAIL"]},
+        {"client_categories": ["PERSON"]},
+        {"keywords": [{"rule_id": "k", "term": "sensitive", "client_enabled": "true"}]},
+        {"identifiers": [{"rule_id": "a", "prefix": ".*", "digits": 1}]},
+        {"identifiers": [{"rule_id": "a", "prefix": "ABC", "digits": 33}]},
+        {"identifiers": [{"rule_id": "a", "prefix": "ABC", "digits": True}]},
+        {"identifiers": [{"rule_id": "a", "prefix": "ABC", "digits": 3}] * 2},
+    ],
+)
+def test_client_distribution_rejects_ambiguous_or_invalid_configuration(bad: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Privacy.model_validate(bad)
+
+
 @pytest.mark.parametrize("location", ["description", "schema", "arguments", "result"])
 def test_mandatory_privacy_rules_cover_tools_without_user_opt_in(location: str) -> None:
     import json

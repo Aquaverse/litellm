@@ -1677,6 +1677,56 @@ class TestMemberAndOpenSolProjectionEndpoints:
 
 
 class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
+    async def test_ruleset_distributes_only_effective_authorized_blocks_for_bound_member(
+        self, endpoint_harness: EndpointHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h: Final = endpoint_harness
+        await self._seed_org_and_admin(h)
+        policy: Final = {
+            "rules": {"PHONE": "block", "ID": "block", "TERM": "off"},
+            "members": {MEMBER_A: {"rules": {"PHONE": "off", "EMAIL": "block"}}},
+            "client_categories": ["EMAIL", "PHONE", "IP"],
+            "keywords": [
+                {"rule_id": "a", "term": "private", "action": "block"},
+                {"rule_id": "b", "term": "masked", "action": "mask", "mandatory": True, "client_enabled": True},
+                {"rule_id": "c", "term": "disabled", "action": "block", "enabled": False, "client_enabled": True},
+                {"rule_id": "d", "term": "visible", "action": "block", "match": "exact", "client_enabled": True},
+            ],
+            "identifiers": [
+                {"rule_id": "e", "prefix": "STAFF-", "digits": 4, "client_enabled": True},
+                {"rule_id": "f", "prefix": "HIDDEN-", "digits": 4},
+                {"rule_id": "g", "prefix": "OLD-", "digits": 3, "client_enabled": True, "enabled": False},
+            ],
+        }
+
+        async def query(sql: str, org: str, resource: str) -> tuple[Mapping[str, object], ...]:
+            assert (org, resource) == (ORG_A, "privacy")
+            return ({"version": 7, "payload": policy},)
+
+        h.app.dependency_overrides[runtime_store] = lambda: PrismaAskPepioStore(
+            SimpleNamespace(db=SimpleNamespace(query_raw=query))
+        )
+        async with _client(h.app) as client:
+            token: Final = await _issue_provision_token(client, h, scope="gateway.preferences")
+            path: Final = (
+                f"/management/v1/askpepio/organizations/{ORG_A}/gateway/instances/{INST_A}/agents/main/privacy/ruleset"
+            )
+            monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
+            assert (await client.get(path, headers=_headers(token))).status_code == 503
+            monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+            assert (await client.get(path.replace(INST_A, INST_B), headers=_headers(token))).status_code == 403
+            assert (await client.get(path.replace(ORG_A, ORG_B), headers=_headers(token))).status_code == 403
+            response: Final = await client.get(path, headers=_headers(token))
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {
+                "schema_version": 1,
+                "policy_version": 7,
+                "categories": ["EMAIL"],
+                "keywords": [{"term": "visible", "match": "exact"}],
+                "identifiers": [{"prefix": "STAFF-", "digits": 4}],
+            }
+
     async def _seed_org_and_admin(self, h: EndpointHarness) -> None:
         await h.store.create_organization_with_budget(
             OrganizationCreateInput(
