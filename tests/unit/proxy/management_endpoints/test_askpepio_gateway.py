@@ -1419,6 +1419,63 @@ def test_defaults_and_member_overrides_are_independent_across_credentials() -> N
     assert protect((("body", "私钥：sample"),), Privacy(rules={"SECRET": "off"}), Preferences()).blocked
 
 
+@pytest.mark.parametrize("repeat", (False, True))
+def test_gmail_login_keeps_the_provider_visible_without_disclosing_the_mailbox(repeat: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    address: Final = "reader.qa39+tag@GMAIL.com"
+    initial: Final = Message(role="user", content=f"请登录我的邮箱\n{address}")
+    messages: Final = (
+        (initial, Message(role="assistant", content="请确认邮箱。"), Message(role="user", content=address))
+        if repeat
+        else (initial,)
+    )
+    result, sent, _ = protect_chat(messages, None, ("body",) * len(messages), Privacy(scope="all"), Preferences())
+    (alias,) = result.restore
+    domain: Final = alias.split("@")[1]
+    body, _, note = sent[-1].content.partition("\n\n")
+    assert domain.endswith(".example.com")
+    assert body == messages[-1].content.replace(address, alias)
+    assert domain in note and "Gmail" in note
+    assert "reader" not in str(result.texts) and "gmail.com" not in str(result.texts).lower()
+    assert all("Gmail" not in msg.content for msg in sent[:-1])
+    assert (
+        restore_sensitive_text(f"邮箱 {alias}，示例域 example.com", result.restore)
+        == f"邮箱 {address}，示例域 example.com"
+    )
+
+
+def test_gmail_context_identifies_only_the_matching_group_in_a_mixed_message() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    other: Final = "first@gamil.com second@gmail.com.example.org third@private.example"
+    prompt: Final = f"{other} fourth@gmail.com fifth@GMAIL.COM"
+    messages: Final = (Message(role="user", content=prompt),)
+    result, sent, _ = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences())
+    body, _, note = sent[0].content.partition("\n\n")
+    assert body.split() == list(result.restore)
+    domains: Final = tuple(alias.split("@")[1] for alias in result.restore)
+    assert "Gmail" in note and domains[3] == domains[4] and domains[3] in note
+    assert all(domain not in note for domain in domains[:3])
+
+    history: Final = (*messages, Message(role="assistant", content="OK"), Message(role="user", content=other))
+    _, outgoing, _ = protect_chat(history, None, ("body",) * 3, Privacy(scope="all"), Preferences())
+    assert all("Gmail" not in msg.content for msg in outgoing)
+
+
+@pytest.mark.parametrize("action", ("mask", "block", "off"))
+def test_gmail_context_respects_email_policy(action: str) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    address: Final = "user42@gmail.com"
+    messages: Final = (Message(role="user", content=address),)
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"EMAIL": action}})
+    result, _, _ = protect_chat(messages, None, ("body",), policy, Preferences())
+    assert result.blocked == (action == "block")
+    assert not result.restore and result.texts == {"mask": ("[REDACTED]",), "block": (), "off": (address,)}[action]
+
+
 def test_email_comparison_preserves_differences_without_exposing_mailbox_components() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
     from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat

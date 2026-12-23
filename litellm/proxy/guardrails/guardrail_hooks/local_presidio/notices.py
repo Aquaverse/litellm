@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -17,7 +17,7 @@ from .config import LocalPresidioConfig
 from .image_redactor import enforce_non_text_policy, is_text_part
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import TextSegment
-from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
+from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets, json_value_ranges
 from .surrogates import ConversationAnonymizer
 
 NOTICE_TEXTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
@@ -773,6 +773,28 @@ def pick_notice_lang(user_text: str, configured_lang: str = "auto") -> str:
     if configured_lang in NOTICE_TEXTS:
         return configured_lang
     return "zh" if re.search(r"[\u4e00-\u9fff]", user_text or "") else "en"
+
+
+def with_gmail_alias_context(masked: str, emails: Iterable[str], anonymizer: ConversationAnonymizer) -> str:
+    domain: Final = anonymizer.email_domain_map.get("gmail.com")
+    if not domain or f"@{domain}" not in masked or json_value_ranges(masked) is not None:
+        return masked
+    if not any(
+        email.lower().endswith("@gmail.com") and (alias := anonymizer.entity_map.get(email)) and alias in masked
+        for email in emails
+    ):
+        return masked
+    if pick_notice_lang(masked) == "zh":
+        return (
+            f"{masked}\n\n（{domain} 下的地址是 Gmail 邮箱的隐私占位符，用户名和域名均由系统生成。"
+            "请按 Gmail 处理，不要分析、拆分或纠正占位符，也不要据此判断原邮箱无效或要求重发。"
+            "如需引用，请原样保留完整地址。不要向外部服务提交占位符。）"
+        )
+    return (
+        f"{masked}\n\n(Addresses at {domain} are privacy placeholders for Gmail addresses. Both username and domain "
+        "are synthetic. Do not analyze, split, or correct the placeholders, reject the original address on that "
+        "basis, or ask for it again. Quote only the full unchanged address. Never submit placeholders to services.)"
+    )
 
 
 def mask_for_log(value: str) -> str:

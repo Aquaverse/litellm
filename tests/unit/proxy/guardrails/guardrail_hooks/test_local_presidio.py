@@ -324,6 +324,32 @@ def test_email_aliases_use_reserved_domains_and_preserve_domain_groups_across_tu
     assert restore_sensitive_text(", ".join(aliases), resumed.restore_map()) == ", ".join(addresses)
 
 
+@pytest.mark.asyncio
+async def test_gmail_context_survives_a_repeat_without_changing_tool_data_or_other_domains() -> None:
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    email: Final = "reader.qa39@gmail.com"
+    auth: Final = UserAPIKeyAuth(team_id="test")
+
+    async def turn(prompt: str) -> tuple[str, str]:
+        messages = [{"role": "tool", "content": email}, {"role": "user", "content": prompt}]
+        await guard.async_pre_call_hook(user_api_key_dict=auth, data={"session_id": "login", "messages": messages})
+        return messages[0]["content"], messages[1]["content"]
+
+    alias, first = await turn(f"Help me sign in with {email}")
+    assert alias.endswith(".example.com") and "reader" not in alias and "\n" not in alias
+    assert first.startswith(f"Help me sign in with {alias}\n\n") and "Gmail" in first
+    assert "gmail.com" not in first.lower() and "reader" not in first
+    repeated_alias, repeated = await turn(email)
+    assert repeated_alias == alias and repeated.startswith(f"{alias}\n\n") and "Gmail" in repeated
+    _, structured = await turn(json.dumps({"email": email}))
+    assert json.loads(structured) == {"email": alias}
+    _, other = await turn("Use test@gamil.com")
+    assert "Gmail" not in other and "gamil.com" not in other
+
+
 def test_resumed_session_replaces_legacy_email_domains_without_resetting_other_aliases() -> None:
     address: Final = "reader@gamil.com"
     session: Final = ConversationAnonymizer.from_state_dict(

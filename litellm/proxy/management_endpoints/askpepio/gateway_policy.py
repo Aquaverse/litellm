@@ -26,6 +26,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache impo
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import enforce_local_only_boundaries
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import DetectedEntity, ReplacementEdit
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import with_gmail_alias_context
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
     CN_ID_PATTERN,
     PiiDetector,
@@ -760,6 +761,13 @@ def protect(
             counts[key] = counts.get(key, 0) + 1
         edits.append(tuple(changes))
         output.append("".join((*chunks, text[cursor:], note if index == latest else "")))
+    if latest >= 0 and not note:
+        emails: Final = (
+            parts[latest][1][m.start : m.end]
+            for m in merged[latest]
+            if m.category == "EMAIL" and m.action == "replace" and not m.embedded
+        )
+        output[latest] = with_gmail_alias_context(output[latest], emails, engine)
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)
         for (src, cat, rule, code, act), count in counts.items()
