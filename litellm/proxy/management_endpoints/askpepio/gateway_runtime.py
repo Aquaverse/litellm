@@ -485,7 +485,7 @@ async def admit(
     prefs: Final = chat.preferences(Preferences.model_validate(saved.payload))
     options: Final[tuple[Source, ...]] = ("body", "attachment")
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
-    pool: Final = _PRIVACY_POOL if effective or "block" in privacy.rules.values() else None
+    pool: Final = _PRIVACY_POOL if effective or privacy.requires_attachment_scan(prefs) else None
     ctx: Final = copy_context()
     checked: Final = await asyncio.get_running_loop().run_in_executor(
         pool, lambda: ctx.run(_check, chat, layout, access, org, cache)

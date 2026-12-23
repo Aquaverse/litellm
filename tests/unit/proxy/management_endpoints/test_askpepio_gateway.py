@@ -507,7 +507,9 @@ def test_structured_secret_is_blocked_or_masked_without_shifting_following_value
     message: Final = Message.model_validate({"role": "assistant", "content": "", "tool_calls": [call]})
     denied, _, _ = protect_chat((message,), None, ("body",), Privacy(rules={"SECRET": "block"}), Preferences())
     assert denied.blocked
-    masked, messages, _ = protect_chat((message,), None, ("body",), Privacy(scope="all"), Preferences())
+    masked, messages, _ = protect_chat(
+        (message,), None, ("body",), Privacy(scope="all", rules={"SECRET": "replace"}), Preferences()
+    )
     assert not masked.restore and messages[0].tool_calls
     assert json.loads(messages[0].tool_calls[0].function.arguments) == {
         "params": {"password": "[REDACTED]", "visible": "after"},
@@ -835,10 +837,10 @@ def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bo
 @pytest.mark.parametrize(
     "policy",
     [
-        Privacy(),
-        Privacy(rules={"SECRET": "mask"}),
+        Privacy(rules={"SECRET": "replace", "ACCOUNT": "replace", "PUBLIC_KEY": "replace", "PRIVATE_KEY": "replace"}),
+        Privacy(rules={"SECRET": "mask", "ACCOUNT": "mask", "PUBLIC_KEY": "mask", "PRIVATE_KEY": "mask"}),
         Privacy(
-            rules={"SECRET": "off"},
+            rules={"SECRET": "off", "ACCOUNT": "off", "PUBLIC_KEY": "off", "PRIVATE_KEY": "off"},
             keywords=(Keyword(rule_id="disabled", term="example", action="block", enabled=False),),
         ),
     ],
@@ -906,12 +908,13 @@ def test_image_and_body_share_policy_and_only_sensitive_pixels_change(
         assert not any(r > g for r, g, _ in rendered.convert("RGB").getdata())
 
 
-@pytest.mark.parametrize("rule", ["explicit_secret", "category", "keyword", "mandatory"])
+@pytest.mark.parametrize("rule", ["default_secret", "explicit_secret", "category", "keyword", "mandatory"])
 def test_image_enforcement_when_client_opts_out(monkeypatch: pytest.MonkeyPatch, rule: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
     from litellm.proxy.management_endpoints.askpepio import gateway_files
 
     rules: Final = {
+        "default_secret": Privacy(),
         "explicit_secret": Privacy(rules={"SECRET": "block"}),
         "category": Privacy(rules={"SECRET": "off", "EMAIL": "block"}),
         "keyword": Privacy(rules={"SECRET": "off"}, keywords=(Keyword(rule_id="k", term="sample", action="block"),)),
@@ -919,7 +922,7 @@ def test_image_enforcement_when_client_opts_out(monkeypatch: pytest.MonkeyPatch,
             rules={"SECRET": "off"}, keywords=(Keyword(rule_id="k", term="sample", mandatory=True, action="mask"),)
         ),
     }
-    text: Final = "password=demo" if rule == "explicit_secret" else "sample@example.org"
+    text: Final = "password=demo" if rule in {"default_secret", "explicit_secret"} else "sample@example.org"
     ocr: Final = gateway_files.LocalOCR(lambda _: (OcrLine(text, [(0, len(text), (40, 50, 250, 72))]),))
     monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
     data: Final = _picture_url().split(",")[1]
@@ -1182,14 +1185,22 @@ def test_card_alias_must_change_digits_even_for_a_number_in_the_alias_pool() -> 
 )
 def test_credentials_are_never_reversible_and_support_independent_blocking(category: str, text: str) -> None:
     parts: Final = (("body", text), ("attachment", text))
-    result: Final = protect(parts, Privacy(scope="all"), Preferences())
-    assert not result.restore and {hit.category for hit in result.hits} == {category}
+    for opted in (False, True):
+        prefs = Preferences(body_opt_in=opted, attachment_opt_in=opted)
+        denied = protect(parts, Privacy(), prefs)
+        assert denied.blocked and not denied.texts and not denied.restore
+        assert {(hit.source, hit.action) for hit in denied.hits} == {("body", "block"), ("attachment", "block")}
+    replacement: Final = Privacy.model_validate({"scope": "all", "rules": {category: "replace"}})
+    result: Final = protect(parts, replacement, Preferences())
+    assert not result.blocked and not result.restore and {hit.category for hit in result.hits} == {category}
     assert all(
         "[REDACTED]" in part and not any(v in part for v in ("sample", "demo", "口令", "AAAA")) for part in result.texts
     )
     assert protect(parts, Privacy.model_validate({"rules": {category: "block"}}), Preferences()).blocked
     assert protect(parts, Privacy(rules={"SECRET": "block"}), Preferences()).blocked
-    assert protect(parts, Privacy(), Preferences()).texts == (text, text)
+    assert protect(
+        parts, Privacy.model_validate({"scope": "all", "rules": {category: "off"}}), Preferences()
+    ).texts == (text, text)
 
 
 def test_credentials_in_tool_arguments_preserve_unrelated_fields_and_do_not_enter_restore_map() -> None:
@@ -1202,7 +1213,11 @@ def test_credentials_in_tool_arguments_preserve_unrelated_fields_and_do_not_ente
     message: Final = Message.model_validate(
         {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function", "function": function}]}
     )
-    result, messages, _ = protect_chat((message,), None, ("body",), Privacy(scope="all"), Preferences())
+    policy: Final = Privacy(
+        scope="all",
+        rules={"ACCOUNT": "replace", "SECRET": "replace", "PUBLIC_KEY": "replace", "PRIVATE_KEY": "replace"},
+    )
+    result, messages, _ = protect_chat((message,), None, ("body",), policy, Preferences())
     assert not result.restore and messages[0].tool_calls
     assert json.loads(messages[0].tool_calls[0].function.arguments) == {
         "fields": dict.fromkeys(fields, "[REDACTED]"),
@@ -1325,3 +1340,23 @@ def test_keyword_normalization_preserves_offsets_and_ascii_word_boundaries() -> 
     parts: Final = (("body", "新ＨＲ，xＨＲ。ＨＲ２"), ("attachment", "Ｈ Ｒ / cafe\u0301 / hrx"))
     result: Final = protect(parts, policy, Preferences())
     assert result.texts == ("新[REDACTED]，xＨＲ。ＨＲ２", "[REDACTED] / [REDACTED] / hrx")
+
+
+def test_defaults_and_member_overrides_are_independent_across_credentials() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import PrivacyRules
+
+    policy: Final = Privacy(
+        rules={"SECRET": "block", "ACCOUNT": "replace"},
+        members={"m": PrivacyRules(scope="all", rules={"PUBLIC_KEY": "off"})},
+    )
+    member: Final = policy.for_member("m")
+    assert all(
+        Privacy().mode(category) == "replace"
+        for category in ("EMAIL", "PHONE", "PERSON", "ID", "CARD", "ADDRESS", "IP", "TERM")
+    )
+    assert protect((("body", "公钥：sample"),), policy, Preferences()).blocked
+    assert protect((("body", "公钥：sample"),), member, Preferences()).texts == ("公钥：sample",)
+    assert protect((("body", "账号：demo"),), member, Preferences()).texts == ("账号：[REDACTED]",)
+    assert protect((("body", "密码：sample"),), member, Preferences()).blocked
+    assert protect((("body", "私钥：sample"),), member, Preferences()).blocked
+    assert protect((("body", "私钥：sample"),), Privacy(rules={"SECRET": "off"}), Preferences()).blocked

@@ -1726,7 +1726,15 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
         monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
         policy: Final = {
             "scope": "all",
-            "rules": {"EMAIL": "block", "SECRET": secret, "ACCOUNT": "replace", "IP": "off", "TERM": "mask"},
+            "rules": {
+                "EMAIL": "block",
+                "SECRET": secret,
+                "ACCOUNT": "replace",
+                "PUBLIC_KEY": secret,
+                "PRIVATE_KEY": secret,
+                "IP": "off",
+                "TERM": "mask",
+            },
             "members": {
                 MEMBER_A: {"scope": scope, "rules": {"EMAIL": "mask", "TERM": "off"}},
                 MEMBER_B: {"scope": "all", "rules": {"PHONE": "block"}},
@@ -1778,7 +1786,7 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
                     "ADDRESS": "replace",
                     "IP": "off",
                     "SECRET": secret,
-                    "ACCOUNT": secret,
+                    "ACCOUNT": "mask",
                     "PUBLIC_KEY": secret,
                     "PRIVATE_KEY": secret,
                     "TERM": "mask",

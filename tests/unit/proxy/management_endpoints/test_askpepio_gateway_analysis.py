@@ -194,7 +194,11 @@ def test_remote_failures_do_not_poison_cache(sent: list[str]) -> None:
 def test_disabled_skips_analyzer_and_credentials_are_not_sent(sent: list[str]) -> None:
     _run("test", enabled=False, descriptions=("test",))
     assert not sent
-    result: Final = _run("test", descriptions=("sample password=synthetic",))
+    assert _run("test", descriptions=("sample password=synthetic",)).protected.blocked
+    assert not sent
+    result: Final = _run(
+        "test", descriptions=("sample password=synthetic",), policy=Privacy(rules={"SECRET": "replace"})
+    )
     assert result.tools and "synthetic" not in str(result.tools[0].function.description)
     assert all("synthetic" not in s for s in sent)
 
@@ -621,7 +625,11 @@ def test_concurrent_retries_share_scoped_recognition(sent: list[str]) -> None:
 
 def test_remote_analysis_never_receives_credential_values_and_retains_name_offsets(sent: list[str]) -> None:
     fields: Final = "账号：sample_user，密码是“sample pass”，公钥：sample_pub，私钥：sample_priv。"
-    result: Final = _run(fields + _LABEL)
+    assert _run(fields + _LABEL, enabled=False).protected.blocked and not sent
+    policy: Final = Privacy(
+        rules={"SECRET": "replace", "PRIVATE_KEY": "replace", "PUBLIC_KEY": "replace", "ACCOUNT": "replace"}
+    )
+    result: Final = _run(fields + _LABEL, policy=policy)
     assert any(_LABEL in request for request in sent)
     assert all("sample" not in request for request in sent)
     masked: Final = result.messages[-1].content

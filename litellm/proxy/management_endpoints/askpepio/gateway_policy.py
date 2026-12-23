@@ -164,13 +164,10 @@ class Privacy(PrivacyRules):
         ) or any(self.keyword_action(keyword, enabled) != "off" for keyword in self.keywords)
 
     def mode(self, category: Category) -> Action:
-        if category in _MASK_ONLY:
-            default: Final = self.rules.get("SECRET", "mask")
-            action: Final = self.rules.get(category, default)
-            if default == "block" or action == "block":
-                return "block"
-            return "off" if action == "off" else "mask"
-        return self.rules.get(category, "replace")
+        if category not in _MASK_ONLY:
+            return self.rules.get(category, "replace")
+        action: Final = self.rules.get(category, "block")
+        return "mask" if action == "replace" else action
 
 
 class ModelRule(Contract):
