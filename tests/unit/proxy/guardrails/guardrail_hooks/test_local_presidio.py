@@ -2978,6 +2978,75 @@ async def test_onnx_history_reuses_only_unchanged_user_and_tool_segments_across_
 
 
 @pytest.mark.asyncio
+async def test_onnx_history_reuses_exact_chunks_of_edited_tool_results_across_workers() -> None:
+    seen: Final[list[str]] = []  # mutable-ok: record remote requests across edits
+    cfg: Final = LocalPresidioConfig(
+        pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.org", remote_analyzer_chunk_chars=256
+    )
+    cache: Final = DualCache()
+    first: Final = "Contact Alice Woods. " + "notes " * 27 + "\n"
+    prefix: Final = first + "Other details. " + "field " * 28 + "\n"
+    initial: Final = prefix + "Initial summary. " * 5
+    edited: Final = prefix + "Updated summary. " * 5
+
+    def analyze(request: httpx.Request) -> httpx.Response:
+        text: Final = str(json.loads(request.content)["text"])
+        seen.append(text)
+        if "Invalid summary" in text and seen.count(text) == 1:
+            return httpx.Response(200, json=[dict(entity_type="PERSON", start=0, end=len(text) + 1, score=1.0)])
+        rows: Final = [
+            dict(entity_type="PERSON", start=m.start(), end=m.end(), score=1.0)
+            for m in re.finditer("Alice Woods", text)
+        ]
+        return httpx.Response(200, json=rows)
+
+    async def send(text: str, *, session: str = "a", private: bool = False) -> None:
+        with httpx.Client(transport=httpx.MockTransport(analyze)) as client:
+            guard: Final = LocalPresidioGuardrail(
+                config=cfg,
+                dependencies=LocalPresidioDependencies(
+                    analyzer=RemotePresidioOnnxAnalyzer(
+                        base_url=cfg.remote_analyzer_url,
+                        http_client=HTTPHandler(client=client),
+                        max_chunk_chars=cfg.remote_analyzer_chunk_chars,
+                        concurrency=1,
+                    ),
+                    semantic_classifier=_StubSemanticClassifier(),
+                ),
+            )
+            message: Final = {"role": "tool", "tool_call_id": "read", "content": text}
+            await guard.async_pre_call_hook(
+                cache=cache,
+                user_api_key_dict=UserAPIKeyAuth(team_id="team"),
+                data={"messages": [message], "session_id": session, "metadata": {"no_retention": private}},
+            )
+            assert "Alice Woods" not in message["content"]
+            assert message["content"].endswith(text.split("Alice Woods", 1)[1])
+
+    await send(first)
+    seen.clear()
+    await send(initial)
+    cold: Final = tuple(seen)
+    assert len(cold) > 1 and cold[0] == first
+    seen.clear()
+    await send(first)
+    await send(edited)
+    await send(edited)
+    assert len(seen) == 1 and "Updated summary" in seen[0]
+    seen.clear()
+    await send(initial, session="b")
+    await send(initial, private=True)
+    assert tuple(seen) == cold * 2
+    seen.clear()
+    invalid: Final = prefix + "Invalid summary. " * 5
+    with pytest.raises(HTTPException) as error:
+        await send(invalid)
+    assert error.value.detail["code"] == "detector_unavailable"
+    await send(invalid)
+    assert len(seen) == 2 and seen[0] == seen[1] and "Invalid summary" in seen[0]
+
+
+@pytest.mark.asyncio
 async def test_onnx_history_retries_fallback_ignores_trace_and_respects_no_retention() -> None:
     import asyncio
 
@@ -3067,6 +3136,23 @@ async def test_onnx_history_rechecks_expired_entries_and_user_supplied_placehold
     now += 11
     await send()
     assert observed == [prompt, prompt, prompt]
+
+    async def long_turn(code: str) -> None:
+        await guard.async_pre_call_hook(
+            cache=cache,
+            user_api_key_dict=UserAPIKeyAuth(user_id="viewer"),
+            data={"messages": [{"role": "user", "content": f"Read {code}\n" + "line " * 430}]},
+        )
+
+    other: Final = "[EMAIL_" + "b" * 20 + "_0]"
+    observed.clear()
+    with gateway_placeholders((placeholder, other)):
+        await long_turn(placeholder)
+        await long_turn(other)
+    assert any(other in piece for piece in observed)
+    observed.clear()
+    await long_turn(other)
+    assert any(other in piece for piece in observed)
 
 
 @pytest.mark.asyncio

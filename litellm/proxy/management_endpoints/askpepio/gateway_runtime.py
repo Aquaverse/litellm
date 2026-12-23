@@ -346,15 +346,44 @@ class _Checked:
 
 
 _RUNTIME_SESSION: Final = re.compile(r"(?m)^[ \t]*Runtime:[^\r\n]*?\|[ \t]*session=([^\s|]{1,512})(?=[\s|]|$)")
+_OPENCLAW_IDENTITY: Final = "You are a personal assistant running inside OpenClaw."
+_RELOCATED_RUNTIME: Final = re.compile(
+    r"Runtime: (?:name=[^|\r\n]{1,128} \| )?agent=([A-Za-z0-9_-]{1,64}) \| session=(agent:\1:[A-Za-z0-9_.:+-]+)"
+    r"(?: \| (?:sessionUrl|host|arch|node|model|default_model|shell|channel|channel_capabilities)=[^\s|]+"
+    r"| \| (?:repo|os|active_node|active_node_identity)=[^|\r\n]+){0,13}"
+)
 
 
-def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | None) -> ManagedSession | None:
-    meta: Final = chat.metadata or {}
-    sources: Final = (meta, as_str_mapping(meta.get("privacy_policy")), as_str_mapping(meta.get("requester_metadata")))
-    if not org or any(m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in sources):
+def _relocated_session(chat: Chat, sources: tuple[Source, ...]) -> str | None:
+    header: Final = chat.messages[0]
+    if header.role not in ("system", "developer") or header.content.partition("\n")[0] != _OPENCLAW_IDENTITY:
         return None
+    first: Final = next((i for i, msg in enumerate(chat.messages) if msg.role == "user"), None)
+    if first is None or sources[first] != "body":
+        return None
+    body, _, line = chat.messages[first].content.rpartition("\n\n")
+    if not body.strip() or sum(msg.content.count("Runtime: ") for msg in chat.messages if msg.role == "user") != 1:
+        return None
+    match: Final = _RELOCATED_RUNTIME.fullmatch(line)
+    return match[2] if match and len(match[2]) <= 512 else None
+
+
+def _analysis_session(
+    org: str, chat: Chat, access: _Access, cache: DualCache | None, sources: tuple[Source, ...]
+) -> ManagedSession | None:
+    meta: Final = chat.metadata or {}
+    requester: Final = as_str_mapping(meta.get("requester_metadata")) or {}
+    policies: Final = (meta, as_str_mapping(meta.get("privacy_policy")), requester)
+    if not org or any(m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in policies):
+        return None
+    ids: Final = (
+        meta.get("session_id"),
+        meta.get("conversation_id"),
+        requester.get("session_id"),
+        requester.get("conversation_id"),
+    )
     explicit: Final = next(
-        (v for v in (meta.get("session_id"), meta.get("conversation_id")) if isinstance(v, str) and v.strip()),
+        (v for v in ids if isinstance(v, str) and v.strip()),
         None,
     )
     runtime: Final = next(
@@ -365,8 +394,9 @@ def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | 
         ),
         None,
     )
+    relocated: Final = None if explicit or runtime else _relocated_session(chat, sources)
     cache_tools: Final = bool(chat.tools and access.owner.member_id and access.owner.instance_id)
-    if not (explicit or runtime or cache_tools):
+    if not (explicit or runtime or relocated or cache_tools):
         return None
     identity: Final = (
         org,
@@ -379,8 +409,9 @@ def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | 
         scope: Final = (*identity, *conversation, access.policy.version)
         return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
 
+    session: Final = digest(explicit, runtime) if explicit or runtime else None
     return ManagedSession(
-        digest=digest(explicit, runtime) if explicit or runtime else None,
+        digest=digest("openclaw-user", None, relocated) if relocated else session,
         cache=cache,
         tool_digest=digest() if cache_tools else None,
     )
@@ -429,7 +460,7 @@ def _check(
         privacy,
         prefs,
         tuple(line.text for line in scans),
-        session=_analysis_session(org, chat, access, cache),
+        session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
         message_indexes=layout.indexes if layout else (),
     )

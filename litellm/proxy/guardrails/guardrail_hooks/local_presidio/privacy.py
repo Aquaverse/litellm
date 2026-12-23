@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import islice
@@ -412,6 +414,26 @@ def _remote_history(
     return AnalysisCache(cache, config, f"{namespace}:v1:{digest}:{tier.policy_version}")
 
 
+def _detect_fields(
+    detector: PiiDetector, needed: Mapping[str, str], analyses: Mapping[str, OnnxAnalysis]
+) -> Mapping[str, tuple[Match, ...]]:
+    def detect(fields: tuple[str, ...]) -> Mapping[str, tuple[Match, ...]]:
+        return {text: _detected(text, needed[text], detector, analyses[text]) for text in fields}
+
+    cfg: Final = detector.config
+    pending: Final = tuple(text for text, analysis in analyses.items() if analysis.cached is None)
+    parallel: Final = cfg.remote_analyzer_concurrency >= 2 and not cfg.remote_analyzer_fallback_to_local
+    if len(pending) < 2 or not cfg.remote_analyzer_url or not parallel:
+        return detect(tuple(needed))
+
+    # Keep independent model inputs and share the request deadline, cancellation event and analyzer semaphore.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="presidio-fields") as worker:
+        other: Final = worker.submit(copy_context().run, detect, pending[1::2])
+        first: Final = detect(pending[::2])
+        cached: Final = detect(tuple(text for text, analysis in analyses.items() if analysis.cached is not None))
+        return {**first, **other.result(), **cached}
+
+
 def _scan(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -473,6 +495,20 @@ def _scan(
         if definitions and context.session and context.session.tool_digest
         else history
     )
+    # Keep schema symbols in their original positions when a tool call repeats them. Only definition-exclusive
+    # fields can consume the packed results. Every shared name still gets an independent check below.
+    shared_symbols: Final = (
+        exclusive(context.symbols) & standalone if definitions and tool_history else frozenset[str]()
+    )
+    catalog: Final = (
+        {
+            text: needed[text]
+            for i in context.definitions
+            if i not in trusted and (text := parts[i][1]) in needed and (text in definitions or text in shared_symbols)
+        }
+        if shared_symbols
+        else definitions
+    )
     exclusions: Final = {text: static_lines(text) for text in instructions if optional and text in needed}
     # Only pack opted-in desktop dialogue. Never borrow a partial scan for a tool or attachment with identical text.
     separate: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.dialogue)
@@ -482,8 +518,9 @@ def _scan(
         else {}
     )
     try:
+        tool_rows: Final[Mapping[str, OnnxAnalysis]] = tool_analyses(catalog, detector, tool_history) if catalog else {}
         prepared: Final = {
-            **(tool_analyses(definitions, detector, tool_history) if definitions else {}),
+            **{text: row for text, row in tool_rows.items() if text in definitions},
             **(
                 dialogue_analyses(
                     dialogue,
@@ -497,18 +534,12 @@ def _scan(
                 else {}
             ),
         }
-        cache: Final = {
-            text: _detected(
-                text,
-                sample,
-                detector,
-                prepared.get(text)
-                or OnnxAnalysis(
-                    chunks=tool_history if text in definitions else history, excluded=exclusions.get(text, ())
-                ),
-            )
-            for text, sample in needed.items()
+        analyses: Final = {
+            text: prepared.get(text)
+            or OnnxAnalysis(chunks=tool_history if text in definitions else history, excluded=exclusions.get(text, ()))
+            for text in needed
         }
+        cache: Final = _detect_fields(detector, needed, analyses)
     except DetectorExecutionError:
         raise HTTPException(503, "privacy_detector_unavailable") from None
 

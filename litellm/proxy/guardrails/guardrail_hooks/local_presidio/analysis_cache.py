@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Final, Protocol
 
 from pydantic import TypeAdapter, ValidationError
@@ -46,6 +47,8 @@ class OnnxAnalysis:
 class AnalysisCache:
     def __init__(self, cache: DualCache, config: LocalPresidioConfig, scope: str) -> None:
         self._backend: Final = cache
+        self._config: Final = config
+        self._scope: Final = scope
         self._cache: Final = require_attributes(cache, _BatchCache, "async_batch_get_cache", "async_set_cache")
         self._ttl: Final = config.session_map_ttl_seconds
         context: Final = json.dumps(
@@ -64,8 +67,24 @@ class AnalysisCache:
         self._key: Final = hmac.digest(config.scope_hash_key, b"onnx:v1:" + context, "sha256")
 
     def cache_key(self, text: str) -> str:
-        payload: Final = json.dumps(tuple(analysis_parts(text)), ensure_ascii=False).encode("utf-8", "surrogatepass")
+        parts: Final = tuple(analysis_parts(text))
+        material: Final = (
+            (text, parts) if len(parts) > 1 and len(text) > self._config.remote_analyzer_chunk_chars else parts
+        )
+        payload: Final = json.dumps(material, ensure_ascii=False).encode("utf-8", "surrogatepass")
         return "local_presidio:onnx:" + hmac.digest(self._key, payload, "sha256").hex()
+
+    @cached_property
+    def _field_chunks(self) -> AnalysisCache:
+        return AnalysisCache(self._backend, self._config, f"field-chunks:v1:{self._scope}")
+
+    def for_field(self, text: str, analysis: OnnxAnalysis) -> OnnxAnalysis:
+        if analysis.cached is not None or len(text) <= self._config.remote_analyzer_chunk_chars:
+            return analysis
+        # Chunk workers cannot distinguish a trusted placeholder from a literal in the request context.
+        if "[" in text and any(not isinstance(part, str) for part in analysis_parts(text)):
+            return analysis
+        return OnnxAnalysis(chunks=self._field_chunks)
 
     def _signature(self, key: str, payload: str) -> str:
         return hmac.digest(self._key, (key + payload).encode("utf-8", "surrogatepass"), "sha256").hex()

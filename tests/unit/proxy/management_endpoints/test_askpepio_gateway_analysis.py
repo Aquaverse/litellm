@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -128,6 +128,7 @@ def _run(
     member: str = "member",
     instance: str = "device",
     session: str = "chat",
+    requester_metadata: Mapping[str, object] | None = None,
     revision: int = 1,
     policy: Privacy | None = None,
     enabled: bool = True,
@@ -136,7 +137,12 @@ def _run(
     descriptions: tuple[str, ...] = (),
     history: tuple[tuple[str, str], ...] = (),
 ) -> gateway_runtime._Checked:
-    metadata: Final = {"pii_replace": enabled, "session_id": session, "no_retention": no_retention}
+    metadata: Final = {
+        "pii_replace": enabled,
+        "session_id": session,
+        "no_retention": no_retention,
+        **({"requester_metadata": requester_metadata} if requester_metadata is not None else {}),
+    }
     chat: Final = Chat.model_validate(
         {
             "metadata": metadata,
@@ -212,6 +218,21 @@ def test_desktop_runtime_session_scopes_history(sent: list[str]) -> None:
     _run("repeat", session="", system=_PROMPT)
     _run("repeat", session="", system=_PROMPT.replace(":qa", ":other"))
     assert sent.count("repeat") == 2
+
+
+@pytest.mark.parametrize("field", ["session_id", "conversation_id"])
+def test_requester_session_respects_explicit_scope_and_retention(field: str, sent: list[str]) -> None:
+    _run("sample", session="", requester_metadata={field: "one"})
+    sent.clear()
+    _run("sample", session="", requester_metadata={field: "one"})
+    assert not sent
+    _run("sample", session="", requester_metadata={field: "two"})
+    _run("sample", session="", requester_metadata={field: "one", "retention_policy": "no_retention"})
+    assert sent.count("sample") == 2
+    _run("sample", session="direct", requester_metadata={field: "one"})
+    sent.clear()
+    _run("sample", session="direct", requester_metadata={field: "two"})
+    assert not sent
 
 
 def test_cached_results_obey_new_actions_with_opt_out(sent: list[str]) -> None:
@@ -514,6 +535,42 @@ _RUNTIME: Final = "Runtime: agent=main | session=agent:main:qa | channel=webchat
 _TURN: Final = "OpenClaw runtime context:\nCurrent turn instructions (apply only to this turn):"
 
 
+@pytest.mark.parametrize("runtime", [_RUNTIME, _PROMPT])
+def test_relocated_desktop_runtime_scopes_checked_history(runtime: str, sent: list[str]) -> None:
+    first: Final = f"Please contact {_LABEL}\n\n{runtime}"
+    _run(first, session="", system=_INSTRUCTION)
+    assert sent == [first]
+    sent.clear()
+    history: Final = (("user", first), ("assistant", "OK"))
+    result: Final = _run("next", session="", system=_INSTRUCTION, history=history)
+    assert sent == ["next"]
+    assert _LABEL not in result.messages[1].content and _LABEL in result.protected.restore.values()
+    for private, instance in ((True, "device"), (False, "other")):
+        sent.clear()
+        _run("next", session="", no_retention=private, instance=instance, system=_INSTRUCTION, history=history)
+        assert any(first in text for text in sent)
+
+
+@pytest.mark.parametrize(
+    ("system", "first", "second"),
+    [
+        ("answer briefly", f"sample\n\n{_RUNTIME}", "next"),
+        (_INSTRUCTION, f"sample {_RUNTIME}", "next"),
+        (_INSTRUCTION, f"sample\n\n{_RUNTIME}\nquoted", "next"),
+        (_INSTRUCTION, f"sample\n\n{_RUNTIME} | session=agent:main:other", "next"),
+        (_INSTRUCTION, f"sample\n\n{_RUNTIME}", f"next\n\n{_PROMPT}"),
+        (_INSTRUCTION, "sample", f"next\n\n{_RUNTIME}"),
+    ],
+)
+def test_user_mentions_of_runtime_do_not_authorize_history_caching(
+    system: str, first: str, second: str, sent: list[str]
+) -> None:
+    for _ in range(2):
+        sent.clear()
+        _run(second, session="", system=system, history=(("user", first),))
+        assert any(first in text for text in sent)
+
+
 def test_desktop_followup_reuses_visible_text_and_scans_changed_runtime(sent: list[str]) -> None:
     question: Final = f"Please contact {_LABEL}"
     first: Final = f"{question}\n\n{_RUNTIME}"
@@ -627,7 +684,8 @@ def test_packed_dialogue_does_not_reuse_other_sessions_or_no_retention(sent: lis
 
 def test_packed_dialogue_crossing_a_separator_rechecks_individual_fields(sent: list[str]) -> None:
     _run("query", system=f"{_INSTRUCTION}\ncrossing")
-    assert [text.strip() for text in sent] == ["crossing\n\nquery", f"{_INSTRUCTION}\ncrossing", "query"]
+    assert sent[0].strip() == "crossing\n\nquery"
+    assert sorted(text.strip() for text in sent[1:]) == sorted((f"{_INSTRUCTION}\ncrossing", "query"))
 
 
 def test_crossing_memory_boundaries_rechecks_the_original_message(sent: list[str]) -> None:
@@ -1024,6 +1082,87 @@ def test_first_tool_scan_runs_independent_chunks_concurrently(monkeypatch: pytes
         monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
         checked: Final = _run("original", descriptions=tools)
     assert checked.tools and tuple(t.function.description for t in checked.tools) == tools
+
+
+def test_tool_return_overlaps_independent_checks_without_merging_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Barrier
+
+    ready: Final = Barrier(2, timeout=3)
+    returned: Final = "Result for " + _LABEL
+    seen: Final[list[str]] = []  # mutable-ok: observe outgoing requests
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        text: Final = _Payload.model_validate_json(request.content).text
+        seen.append(text)
+        if text in (returned, "lookup"):
+            ready.wait()
+        return httpx.Response(
+            200,
+            json=[
+                dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0) for m in re.finditer(_LABEL, text)
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(remote_analyzer_url=_URL, scope_hash_key=os.urandom(32), remote_analyzer_concurrency=2),
+            analyzer=RemotePresidioOnnxAnalyzer(base_url=_URL, http_client=HTTPHandler(client=client), concurrency=2),
+        )
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+        first: Final = _plugin_chat(result=returned)
+        assert returned in seen and "lookup" in seen and "search" in seen
+        seen.clear()
+        repeated: Final = _plugin_chat(result=returned)
+    assert not seen
+    for checked in (first, repeated):
+        message = checked.messages[-1].content
+        assert _LABEL not in message and restore_sensitive_text(message, checked.protected.restore) == returned
+
+
+def test_tool_call_does_not_invalidate_unchanged_definitions(sent: list[str]) -> None:
+    import json
+
+    description: Final = "Return inventory owned by " + _LABEL
+    definition: Final = {
+        "name": "search",
+        "description": description,
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    }
+    question: Final = {"role": "user", "content": "List inventory"}
+    call: Final = {
+        "id": "lookup",
+        "type": "function",
+        "function": {"name": "search", "arguments": json.dumps({"query": _LABEL})},
+    }
+    access: Final = gateway_runtime._Access(
+        Identity(member_id="member", instance_id="device"), None, Settings(version=1), Settings()
+    )
+    for messages in (
+        [question],
+        [
+            question,
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "lookup", "content": "No notes"},
+        ],
+    ):
+        chat = Chat.model_validate(
+            {
+                "model": "demo",
+                "metadata": {"pii_replace": True, "session_id": "desktop"},
+                "messages": messages,
+                "tools": [{"type": "function", "function": definition}],
+            }
+        )
+        checked = gateway_runtime._check(chat, None, access, "org")
+        assert checked.tools and _LABEL not in str(checked.tools[0].function.description)
+        assert _LABEL in checked.protected.restore.values()
+        if len(messages) == 1:
+            assert any(description in text for text in sent)
+            sent.clear()
+        else:
+            assert "search" in sent and "query" in sent and _LABEL in sent
+            assert not any(description in text for text in sent)
+            assert _LABEL not in str(checked.messages[1].tool_calls)
 
 
 def test_tool_definitions_are_reused_without_sharing_conversation_fields(sent: list[str]) -> None:

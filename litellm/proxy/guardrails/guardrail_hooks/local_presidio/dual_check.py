@@ -689,7 +689,7 @@ class DualCheckEngine:
         analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
-            analysis: Final = analyses.get(txt) if history is not None else None
+            analysis: Final = history.for_field(txt, analyses[txt]) if history is not None else None
             res: Final = await asyncio.to_thread(
                 self._detector.detect_pii_spans,
                 txt,
