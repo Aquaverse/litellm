@@ -52,6 +52,7 @@ class ManagedSession:
 class ScanContext:
     session: ManagedSession | None = None
     symbols: frozenset[int] = frozenset()
+    numeric_call_ids: frozenset[int] = frozenset()
     definitions: range = range(0)
     trusted: frozenset[int] = frozenset()
     instructions: frozenset[int] = frozenset()

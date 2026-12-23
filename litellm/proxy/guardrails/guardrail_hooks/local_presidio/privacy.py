@@ -772,7 +772,15 @@ def protect(
     if rejected:
         return Protection((), rejected, MappingProxyType({}), True)
 
-    merged: Final = tuple(_merge_for_text(text, matches) for (_, text), matches in zip(parts, spans, strict=True))
+    def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
+        # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
+        if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
+            return _merge(tuple(m for m in matches if not (m.category == "CARD" and m.action == "replace")))
+        return _merge_for_text(text, matches)
+
+    merged: Final = tuple(
+        replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
+    )
 
     def originals() -> Iterator[str]:
         for (_, text), matches in zip(parts, merged, strict=True):

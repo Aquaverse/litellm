@@ -19,6 +19,7 @@ from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
     ModelRule,
     Preferences,
     Privacy,
+    Source,
     protect,
 )
 from litellm.proxy.management_endpoints.askpepio.gateway_providers import ProviderProfile, ProviderProfiles
@@ -820,6 +821,75 @@ def test_client_choice_only_controls_optional_parts(on: bool) -> None:
     assert not result.restore
     assert protect((("body", email),), Privacy(scope="all"), prefs).texts[0] != email
     assert protect((("body", email),), Privacy(rules={"EMAIL": "block"}), prefs).blocked
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("prefix", ["function-call-", "function-call--", "call_"])
+def test_numeric_tool_call_references_survive_without_exempting_identical_values(prefix: str, on: bool) -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    digits: Final = "7" * 19
+    reference: Final = prefix + digits
+    function: Final = {"name": "lookup", "arguments": json.dumps({"value": reference})}
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": on},
+        "messages": [
+            {"role": "user", "content": reference},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": reference, "type": "function", "function": function}],
+            },
+            {"role": "tool", "tool_call_id": reference, "content": reference},
+        ],
+    }
+    fields, _ = expand(json.dumps(body).encode())
+    chat: Final = Chat.model_validate(fields)
+    prefs: Final = chat.preferences(Preferences(body_opt_in=not on))
+    result, messages, _ = protect_chat(chat.messages, None, ("body",) * 3, Privacy(), prefs)
+    assert not result.blocked and messages[1].tool_calls
+    call: Final = messages[1].tool_calls[0]
+    assert call.id == messages[2].tool_call_id == reference
+    assert messages[0].content == messages[2].content == json.loads(call.function.arguments)["value"]
+    if on:
+        assert digits not in messages[0].content
+    else:
+        assert messages[0].content == reference
+    assert [(hit.category, hit.action, hit.count) for hit in result.hits] == ([("CARD", "replace", 3)] if on else [])
+
+
+@pytest.mark.parametrize(
+    ("policy", "result_source"),
+    [
+        (Privacy(rules={"CARD": "block"}), "body"),
+        (Privacy(rules={"CARD": "mask"}), "body"),
+        (Privacy(scope="all"), "body"),
+        (Privacy(scope="attachments"), "attachment"),
+        (Privacy(keywords=(Keyword(rule_id="reserved", term="function-call-", action="block"),)), "body"),
+    ],
+)
+def test_numeric_call_ids_still_enforce_enterprise_rules(policy: Privacy, result_source: Source) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    reference: Final = "function-call-" + "7" * 19
+    call: Final = {"id": reference, "type": "function", "function": {"name": "exec", "arguments": "{}"}}
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": reference, "content": "ok"},
+            ],
+        }
+    )
+    result, messages, _ = protect_chat(
+        chat.messages, None, ("body", result_source), policy, Preferences(body_opt_in=True)
+    )
+    assert result.blocked and not messages
 
 
 @pytest.mark.parametrize("space", ["", " "])

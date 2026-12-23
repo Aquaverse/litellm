@@ -28,6 +28,7 @@ _TOOL_SYMBOL: Final = re.compile(r"[A-Za-z_$][A-Za-z0-9_$-]{0,127}")
 _CALL_SYMBOL: Final = re.compile(
     r"(?:call|toolu)[_:-][A-Za-z0-9_.:-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
 )
+_NUMERIC_CALL_ID: Final = re.compile(r"(?:function-call-|call[_:-])-?[0-9]{16,19}")
 _SCHEMA_MAPS: Final = frozenset(("properties", "$defs", "definitions"))
 _SUBSCHEMAS: Final = frozenset(("items", "additionalProperties", "not", "if", "then", "else"))
 _SCHEMA_ARRAYS: Final = frozenset(("allOf", "anyOf", "oneOf", "prefixItems"))
@@ -103,8 +104,11 @@ def phone_tail_requested(latest: Message) -> bool:
     return bool(_PHONE_CONTEXT.search(question) and _TAIL_QUESTION.search(question))
 
 
+_Field: TypeAlias = Literal["data", "description", "symbol", "numeric_call_id"]
+
+
 class _Visit(Protocol):
-    def __call__(self, text: str, /, *, symbol: bool = False, description: bool = False) -> str: ...
+    def __call__(self, text: str, /, *, field: _Field = "data") -> str: ...
 
 
 def _rewrite(
@@ -139,7 +143,14 @@ class _ProtectedIdentifier(Exception):
 
 def _fixed(text: str, visit: _Visit, *, symbol: bool = False, call_id: bool = False) -> str:
     identifier: Final = (symbol or call_id) and _TOOL_SYMBOL.fullmatch(text) is not None
-    if visit(text, symbol=identifier or (call_id and _CALL_SYMBOL.fullmatch(text) is not None)) != text:
+    field: Final[_Field] = (
+        "numeric_call_id"
+        if call_id and _NUMERIC_CALL_ID.fullmatch(text)
+        else "symbol"
+        if identifier or (call_id and _CALL_SYMBOL.fullmatch(text))
+        else "data"
+    )
+    if visit(text, field=field) != text:
         raise _ProtectedIdentifier
     return text
 
@@ -151,7 +162,7 @@ def _schema(value: JsonValue, visit: _Visit) -> JsonValue:
 
     def field(key: str, item: JsonValue) -> JsonValue:
         if key == "description" and isinstance(item, str):
-            return visit(item, description=True)
+            return visit(item, field="description")
         if key in _SCHEMA_MAPS and isinstance(item, dict):
             return {_fixed(name, visit, symbol=True): _schema(child, visit) for name, child in item.items()}
         if key == "required" and isinstance(item, list) and isinstance(properties, dict):
@@ -206,7 +217,7 @@ def _tool(tool: Tool, visit: _Visit) -> Tool:
         update={
             "function": fn.model_copy(
                 update={
-                    "description": visit(fn.description, description=True) if fn.description else fn.description,
+                    "description": visit(fn.description, field="description") if fn.description else fn.description,
                     "parameters": _schema(dict(fn.parameters), visit) if fn.parameters is not None else None,
                 }
             )
@@ -251,16 +262,16 @@ def protect_chat(
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
-    symbols: Final[set[int]] = set()  # mutable-ok: track structural positions alongside the ordered input fields
+    symbols: Final[dict[int, _Field]] = {}  # mutable-ok: track structural positions alongside the ordered input fields
     trusted: Final[set[int]] = set()  # mutable-ok: verified definitions and tool descriptions
 
-    def collect(source: Source, text: str, *, symbol: bool = False, description: bool = False) -> str:
+    def collect(source: Source, text: str, *, field: _Field = "data") -> str:
         if len(parts) >= 20000:
             raise HTTPException(422, "too_many_tool_fields")
-        if description:
+        if field == "description":
             trusted.add(len(messages) + len(parts))
-        if symbol:
-            symbols.add(len(messages) + len(parts))
+        if field in ("symbol", "numeric_call_id"):
+            symbols[len(messages) + len(parts)] = field
         parts.append((source, text))
         return text
 
@@ -308,6 +319,7 @@ def protect_chat(
     context: Final = ScanContext(
         session=session,
         symbols=frozenset(symbols),
+        numeric_call_ids=frozenset(i for i, field in symbols.items() if field == "numeric_call_id"),
         definitions=definitions,
         trusted=frozenset(trusted),
         instructions=instructions,
@@ -324,7 +336,7 @@ def protect_chat(
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])
 
-    def rewrite(_: str, *, symbol: bool = False, description: bool = False) -> str:
+    def rewrite(_: str, *, field: _Field = "data") -> str:
         return next(values)
 
     try:
