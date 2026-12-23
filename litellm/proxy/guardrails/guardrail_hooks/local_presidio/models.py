@@ -127,7 +127,6 @@ class PrivacyPolicyReceipt:
 
 class RestoreMap(dict[str, str]):
     notice: str
-    notice_turn: tuple[str, str, frozenset[bytes]] | None
     allow_tool_restore: bool
     allow_ui_restore: bool
     receipt: PrivacyPolicyReceipt | None
@@ -137,14 +136,12 @@ class RestoreMap(dict[str, str]):
         mapping: Mapping[str, str] | None = None,
         *,
         notice: str = "",
-        notice_turn: tuple[str, str, frozenset[bytes]] | None = None,
         allow_tool_restore: bool = True,
         allow_ui_restore: bool = True,
         receipt: PrivacyPolicyReceipt | None = None,
     ) -> None:
         super().__init__(mapping or {})
         self.notice = notice
-        self.notice_turn = notice_turn
         self.allow_tool_restore = allow_tool_restore
         self.allow_ui_restore = allow_ui_restore
         self.receipt = receipt

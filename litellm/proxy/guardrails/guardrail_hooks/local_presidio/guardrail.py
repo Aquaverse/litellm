@@ -80,14 +80,9 @@ from .models import (
     TextSegment,
 )
 from .notices import (
-    OPENCLAW_IMAGE_RESULT_PREFIX,
     apply_mandatory_request_protection,
     clean_request_history,
-    is_synthetic_user_message,
     latest_direct_user_index,
-    message_text_values,
-    notice_turn_key,
-    notice_value_fingerprint,
     turn_notice,
     user_replacements,
 )
@@ -120,7 +115,6 @@ from .restorer import (
     detach_response,
     restore_response,
     restore_sensitive_text,
-    restore_stream_chunk_with_state,
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer, request_anonymizer
@@ -479,44 +473,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             await self._state_store.persist_session_anonymizer(session_key, stable)
             return stable.snapshot()
 
-    def _attach_tool_notice_entries(
-        self,
-        restore_map: RestoreMap,
-        anonymizer: ConversationAnonymizer,
-        segments: Sequence[TextSegment],
-        messages: Sequence[object],
-        image_jobs: Sequence[ImageJob],
-    ) -> tuple[bytes, ...]:
-        latest_user_idx: Final = latest_direct_user_index(messages)
-        if latest_user_idx < 0:
-            return ()
-        ocr_seg_ids: Final = frozenset(id(seg) for seg in segments if seg.setter is None)
-        tool_vals: Final[set[str]] = set()  # mutable-ok: collects tool-output PII originals
-        for seg in segments:
-            if seg.msg_index <= latest_user_idx or seg.role not in {"tool", "function"} or id(seg) in ocr_seg_ids:
-                continue
-            for start, end, fake_val in anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()):
-                orig = seg.text[start:end]
-                if orig != fake_val:
-                    tool_vals.add(anonymizer.replacement_key(orig))
-        for job in image_jobs:
-            if job.msg_index <= latest_user_idx or job.msg_index >= len(messages):
-                continue
-            msg = as_str_mapping(messages[job.msg_index])
-            if msg is None:
-                continue
-            is_tool_img = msg.get("role") in {"tool", "function"} or (
-                is_synthetic_user_message(msg)
-                and any(v.lstrip().startswith(OPENCLAW_IMAGE_RESULT_PREFIX) for v in message_text_values(msg))
-            )
-            if is_tool_img:
-                for line, reps in job.edits:
-                    for start, end, fake_val in reps:
-                        if line.text[start:end] != fake_val:
-                            tool_vals.add(anonymizer.replacement_key(line.text[start:end]))
-        _ = restore_map
-        return tuple(notice_value_fingerprint(val, self._config.scope_hash_key) for val in tool_vals)
-
     async def _prepare_image_ocr(
         self,
         messages: Sequence[object],
@@ -598,53 +554,23 @@ class LocalPresidioGuardrail(CustomGuardrail):
             raise_blocked("PII safety validation failed: high-risk source values remain in the outbound model payload")
         return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths))
 
-    def _with_replacement_notice(
-        self,
-        base_map: RestoreMap,
-        anonymizer: ConversationAnonymizer,
-        all_segments: Sequence[TextSegment],
-        messages: Sequence[object],
-        image_jobs: Sequence[ImageJob],
-        *,
-        session_key: str,
-        turn_key: str,
-    ) -> RestoreMap:
-        cfg: Final = self._config
-        latest: Final = latest_direct_user_index(messages)
+    def _replacement_notice(
+        self, anonymizer: ConversationAnonymizer, segments: Sequence[TextSegment], user_index: int
+    ) -> str:
+        if user_index < 0:
+            return ""
         turn_text, shown = user_replacements(
             (
                 (seg.text, anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()))
-                for seg in all_segments
-                if seg.msg_index == latest >= 0 and seg.setter is not None
+                for seg in segments
+                if seg.role == "user"
+                and seg.msg_index == user_index
+                and seg.setter is not None
+                and (seg.analyze or self._config.apply_map_to_other_roles)
             ),
             anonymizer,
         )
-        if cfg.show_replacements_scope == "all":
-            shown.clear()
-            shown.update(anonymizer.entity_map)
-        merged_fps: Final[frozenset[bytes]] = (
-            self._state_store.merge_tool_notice_fingerprints(
-                session_key,
-                turn_key,
-                frozenset(self._attach_tool_notice_entries(base_map, anonymizer, all_segments, messages, image_jobs)),
-            )
-            if cfg.show_replacements_scope != "all"
-            else frozenset()
-        )
-        if merged_fps:
-            for fake, orig in base_map.items():
-                if notice_value_fingerprint(orig, cfg.scope_hash_key) in merged_fps:
-                    shown.setdefault(orig, fake)
-        notice_turn: Final = (session_key, turn_key, merged_fps) if turn_key and merged_fps else None
-        notice_text: Final = turn_notice(cfg, turn_text, shown)
-        return RestoreMap(
-            base_map,
-            notice=notice_text,
-            notice_turn=notice_turn,
-            allow_tool_restore=base_map.allow_tool_restore,
-            allow_ui_restore=base_map.allow_ui_restore,
-            receipt=base_map.receipt,
-        )
+        return turn_notice(self._config, turn_text, shown)
 
     async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
         try:
@@ -905,28 +831,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
         image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
         return tuple(image_jobs), image_segments, ocr_only_segments
 
-    def _finalize_turn_notice_context(
-        self,
-        data: Mapping[str, object],
-        messages: Sequence[object],
-        *,
-        is_context_summary: bool,
-        raw_session_key: str,
-        allow_ui_restore: bool,
-    ) -> tuple[bool, str, bool]:
-        cfg: Final = self._config
-        show_turn_notice: Final = (
-            allow_ui_restore and bool(messages) and cfg.show_replacements and not is_context_summary
-        )
-        latest_user_idx: Final = latest_direct_user_index(messages) if show_turn_notice else -1
-        turn_key: Final = (
-            notice_turn_key(data, messages, latest_user_idx)
-            if show_turn_notice and bool(raw_session_key) and cfg.show_replacements_scope != "all"
-            else ""
-        )
-        pending_tool_notice: Final = self._state_store.check_pending_tool_notice(raw_session_key, turn_key)
-        return show_turn_notice, turn_key, pending_tool_notice
-
     def _merge_custom_and_check_disallowed(
         self,
         all_segments: Sequence[TextSegment],
@@ -1066,18 +970,16 @@ class LocalPresidioGuardrail(CustomGuardrail):
         post_l4_texts: Final = snapshot_payload_texts(view.segments)
         payload_version: Final = compute_payload_version(view.protocol, view.segments)
 
-        show_turn_notice, turn_key, pending_tool_notice = self._finalize_turn_notice_context(
-            data,
-            messages,
-            is_context_summary=is_context_summary,
-            raw_session_key=raw_session_key,
-            allow_ui_restore=policy.allow_ui_restore,
+        notice_user: Final = (
+            latest_direct_user_index(messages)
+            if policy.allow_ui_restore and cfg.show_replacements and not is_context_summary
+            else -1
         )
 
         all_segments: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
         analyze_segments: Final = tuple(seg for seg in all_segments if seg.analyze and seg.text.strip())
         has_policy_work: Final = bool(pdf_jobs or agg_changed or policy.enabled)
-        if not analyze_segments and not pending_tool_notice and not has_policy_work:
+        if not analyze_segments and not has_policy_work:
             return data
 
         history: Final = (
@@ -1104,7 +1006,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
-        if not blocked_vals and not pending_tool_notice and not has_policy_work:
+        if not blocked_vals and not has_policy_work:
             return data
 
         self._state_store.cleanup_stale_restore_maps()
@@ -1159,24 +1061,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         if receipt is not None:
             _store_receipt_in_metadata(data, receipt)
-        base_restore_map: Final = RestoreMap(
+        restore_map: Final = RestoreMap(
             anonymizer.restore_map(),
+            notice=self._replacement_notice(anonymizer, view.segments, notice_user),
             allow_tool_restore=allow_tool_restore,
             allow_ui_restore=policy.allow_ui_restore,
             receipt=receipt,
-        )
-        restore_map: Final = (
-            self._with_replacement_notice(
-                base_restore_map,
-                anonymizer,
-                all_segments,
-                messages,
-                image_jobs,
-                session_key=raw_session_key,
-                turn_key=turn_key,
-            )
-            if show_turn_notice
-            else base_restore_map
         )
 
         keys, stream_key = self._state_store.save_request_restore_map(
@@ -1255,7 +1145,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             else detached
         )
         if restore_map and restore_map.allow_ui_restore:
-            append_notice_to_response(restored, restore_map, self._state_store.finish_tool_notice)
+            append_notice_to_response(restored, restore_map)
         if restore_map.receipt is not None:
             attach_privacy_receipt(restored, restore_map.receipt)
         return restored
@@ -1289,9 +1179,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
         try:
             async for chunk in response:
-                restored_chunk, finished = restore_stream_chunk_with_state(
-                    chunk, state, self._state_store.finish_tool_notice
-                )
+                restored_chunk, finished = state.process_chunk(chunk)
                 if finished and not completed:
                     for tail_chunk in state.flush_remaining():
                         yield tail_chunk
@@ -1320,9 +1208,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         state, request_key = self._state_store.get_or_create_stream_state(request_data)
         if state is None:
             return response
-        restored_chunk, finished = restore_stream_chunk_with_state(
-            response, state, self._state_store.finish_tool_notice
-        )
+        restored_chunk, finished = state.process_chunk(response)
         if finished:
             self._state_store.complete_stream_state(request_key)
         return restored_chunk

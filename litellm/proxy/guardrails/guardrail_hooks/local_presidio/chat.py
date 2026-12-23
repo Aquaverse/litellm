@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
+from itertools import groupby
 from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 
 from fastapi import HTTPException
@@ -103,7 +104,7 @@ def phone_tail_requested(latest: Message) -> bool:
 
 
 class _Visit(Protocol):
-    def __call__(self, text: str, /, *, symbol: bool = False) -> str: ...
+    def __call__(self, text: str, /, *, symbol: bool = False, description: bool = False) -> str: ...
 
 
 def _rewrite(
@@ -149,6 +150,8 @@ def _schema(value: JsonValue, visit: _Visit) -> JsonValue:
     properties: Final = value.get("properties")
 
     def field(key: str, item: JsonValue) -> JsonValue:
+        if key == "description" and isinstance(item, str):
+            return visit(item, description=True)
         if key in _SCHEMA_MAPS and isinstance(item, dict):
             return {_fixed(name, visit, symbol=True): _schema(child, visit) for name, child in item.items()}
         if key == "required" and isinstance(item, list) and isinstance(properties, dict):
@@ -203,12 +206,34 @@ def _tool(tool: Tool, visit: _Visit) -> Tool:
         update={
             "function": fn.model_copy(
                 update={
-                    "description": visit(fn.description) if fn.description else fn.description,
+                    "description": visit(fn.description, description=True) if fn.description else fn.description,
                     "parameters": _schema(dict(fn.parameters), visit) if fn.parameters is not None else None,
                 }
             )
         }
     )
+
+
+def _notice_users(
+    messages: tuple[Message, ...],
+    bodies: tuple[tuple[Source, str], ...],
+    message_indexes: tuple[int, ...],
+) -> frozenset[int]:
+    # File expansion splits a single user message. An image after a tool-result banner belongs to that banner.
+    groups: Final = tuple(
+        tuple(group)
+        for _, group in groupby(range(len(messages)), message_indexes.__getitem__ if message_indexes else None)
+    )
+    turns: Final = tuple(
+        {
+            "role": messages[group[0]].role,
+            "tool_calls": messages[group[0]].tool_calls,
+            "content": "\n".join(bodies[i][1] for i in group if bodies[i][0] == "body"),
+        }
+        for group in groups
+    )
+    latest: Final = latest_direct_user_index(turns)
+    return frozenset(i for i in groups[latest] if bodies[i][0] == "body") if latest >= 0 else frozenset()
 
 
 def protect_chat(
@@ -227,10 +252,13 @@ def protect_chat(
     schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
     symbols: Final[set[int]] = set()  # mutable-ok: track structural positions alongside the ordered input fields
+    trusted: Final[set[int]] = set()  # mutable-ok: verified definitions and tool descriptions
 
-    def collect(source: Source, text: str, *, symbol: bool = False) -> str:
+    def collect(source: Source, text: str, *, symbol: bool = False, description: bool = False) -> str:
         if len(parts) >= 20000:
             raise HTTPException(422, "too_many_tool_fields")
+        if description:
+            trusted.add(len(messages) + len(parts))
         if symbol:
             symbols.add(len(messages) + len(parts))
         parts.append((source, text))
@@ -240,12 +268,11 @@ def protect_chat(
         for msg, src in zip(messages, sources, strict=True):
             _message(msg, msg.content, partial(collect, src), schemas)
         first: Final = len(messages) + len(parts)
-        trusted: Final[set[int]] = set()  # mutable-ok: record each verified definition's field offsets
         for tool in tools or ():
             start = len(messages) + len(parts)
             _tool(tool, partial(collect, "body"))
             fn = tool.function
-            if privacy.scope == "user" and prefs.body_opt_in and trusted_tool(fn.name, fn.description, fn.parameters):
+            if privacy.scope != "all" and prefs.body_opt_in and trusted_tool(fn.name, fn.description, fn.parameters):
                 trusted.update(range(start, len(messages) + len(parts)))
     except ValueError as exc:
         raise HTTPException(422, "invalid_tool_arguments") from exc
@@ -278,17 +305,6 @@ def protect_chat(
         and messages[i].content in ("OK", "Okay", "Done", "好的", "收到", "明白")
     )
     detector: Final = policies.gateway_detector()
-    latest: Final = latest_direct_user_index(history)
-    notice_users: Final = frozenset(
-        i
-        for i in users
-        if not summary
-        and (
-            detector.config.show_replacements_scope == "all"
-            or i == latest
-            or (message_indexes and latest >= 0 and message_indexes[i] == message_indexes[latest])
-        )
-    )
     context: Final = ScanContext(
         session=session,
         symbols=frozenset(symbols),
@@ -297,7 +313,7 @@ def protect_chat(
         instructions=instructions,
         dialogue=dialogue,
         users=users,
-        notice_users=notice_users,
+        notice_users=frozenset() if summary else _notice_users(messages, bodies, message_indexes),
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
     )
@@ -308,7 +324,7 @@ def protect_chat(
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])
 
-    def rewrite(_: str, *, symbol: bool = False) -> str:
+    def rewrite(_: str, *, symbol: bool = False, description: bool = False) -> str:
         return next(values)
 
     try:

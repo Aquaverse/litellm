@@ -127,7 +127,6 @@ class PresidioStateStore:
             {}
         )
         self._session_last_seen: Final[dict[str, float]] = {}  # mutable-ok: session LRU timestamps
-        self._pending_tool_notices: Final[dict[str, tuple[str, set[bytes]]]] = {}  # mutable-ok: tool notice state
         self._session_locks: Final[dict[str, asyncio.Lock]] = {}  # mutable-ok: per-session async mutexes
 
     def _excluded_words(self) -> AbstractSet[str]:
@@ -301,7 +300,6 @@ class PresidioStateStore:
     def _evict_session_locked(self, key: str) -> None:
         self._session_anonymizers.pop(key, None)
         self._session_last_seen.pop(key, None)
-        self._pending_tool_notices.pop(key, None)
         lock: Final = self._session_locks.get(key)
         if lock is not None and not lock.locked():
             self._session_locks.pop(key, None)
@@ -382,47 +380,6 @@ class PresidioStateStore:
                 return {}
             self._session_last_seen[session_key] = time.time()
             return anonymizer.restore_map()
-
-    def check_pending_tool_notice(self, session_key: str, turn_key: str) -> bool:
-        if not session_key:
-            return False
-        with self._lock:
-            pending: Final = self._pending_tool_notices.get(session_key)
-            if not turn_key or pending is None:
-                return False
-            if pending[0] == turn_key:
-                return True
-            self._pending_tool_notices.pop(session_key, None)
-            return False
-
-    def merge_tool_notice_fingerprints(
-        self,
-        session_key: str,
-        turn_key: str,
-        fingerprints: AbstractSet[bytes],
-    ) -> frozenset[bytes]:
-        if not turn_key or not session_key:
-            return frozenset(fingerprints)
-        with self._lock:
-            pending: Final = self._pending_tool_notices.get(session_key)
-            if pending is not None and pending[0] == turn_key:
-                pending[1].update(fingerprints)
-                return frozenset(pending[1])
-            if fingerprints:
-                stored: Final[set[bytes]] = set(fingerprints)  # mutable-ok: accumulates turn tool notice digests
-                self._pending_tool_notices[session_key] = (turn_key, stored)
-                return frozenset(stored)
-            return frozenset()
-
-    def finish_tool_notice(self, restore_map: RestoreMap) -> None:
-        turn: Final = restore_map.notice_turn
-        if turn is None:
-            return
-        session_key, turn_key, values = turn
-        with self._lock:
-            pending: Final = self._pending_tool_notices.get(session_key)
-            if pending is not None and pending[0] == turn_key and frozenset(pending[1]) == values:
-                self._pending_tool_notices.pop(session_key, None)
 
     def save_request_restore_map(
         self,

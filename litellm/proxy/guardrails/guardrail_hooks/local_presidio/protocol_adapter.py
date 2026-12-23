@@ -22,6 +22,7 @@ from .errors import (
     UnsupportedProtocolPayloadFailure,
     raise_guardrail_blocked,
 )
+from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import TextSegment
 from .notices import (
     collect_text_segments,
@@ -457,7 +458,7 @@ def _extract_responses_input_item(
         config,
         include_all_roles=include_all_roles,
     )
-    if not include_all_roles and eff_role in {"system", "developer"}:
+    if not include_all_roles and eff_role in FIXED_INSTRUCTION_ROLES:
         return
     if not include_all_roles and eff_role == "user" and is_synthetic_user_message(item):
         return
@@ -483,13 +484,7 @@ def _extract_responses_payload(
     openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
-    skip_openclaw_instructions: Final = (
-        openclaw_request
-        and not include_all_roles
-        and "system" not in config.analyze_roles
-        and "instructions" not in config.analyze_roles
-    )
-    if "instructions" in data and data["instructions"] is not None and not skip_openclaw_instructions:
+    if include_all_roles and data.get("instructions") is not None:
         raw_instr: Final = data["instructions"]
         setter: Final = _make_dict_field_setter(data, "instructions") if isinstance(raw_instr, str) else None
         _walk_json_segments(
@@ -747,8 +742,7 @@ def _extract_anthropic_extensions(
     openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
-    skip_openclaw_system: Final = openclaw_request and not include_all_roles and "system" not in config.analyze_roles
-    if "system" in data and data["system"] is not None and not skip_openclaw_system:
+    if include_all_roles and data.get("system") is not None:
         raw_sys: Final = data["system"]
         s_setter: Final = _make_dict_field_setter(data, "system") if isinstance(raw_sys, str) else None
         _walk_json_segments(
@@ -766,6 +760,8 @@ def _extract_anthropic_extensions(
         if not is_str_keyed_dict(msg):
             continue
         role = str(msg.get("role") or "user").lower()
+        if not include_all_roles and role in FIXED_INSTRUCTION_ROLES:
+            continue
         if not include_all_roles and role == "user" and is_synthetic_user_message(msg):
             continue
         blocks = as_object_list(msg.get("content"))

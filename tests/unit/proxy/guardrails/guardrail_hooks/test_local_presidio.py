@@ -984,6 +984,30 @@ async def test_streaming_iterator_restores_split_tokens_respects_word_boundaries
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["last", "all"])
+async def test_standalone_notice_omits_prior_inputs_and_tool_results(scope: str) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true", show_replacements=True, show_replacements_scope=scope),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    history: Final = {"role": "user", "content": "previous@example.org"}
+    current: Final = {"role": "user", "content": "Check the status."}
+    result: Final = {"role": "tool", "tool_call_id": "lookup", "content": "result@example.org"}
+    auth: Final = UserAPIKeyAuth(user_id="reader")
+    request: Final[dict[str, object]] = {"session_id": "chat", "messages": [history, current, result]}
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    assert history["content"] != "previous@example.org" and result["content"] != "result@example.org"
+    assert current["content"] == "Check the status."
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": "Done"}}])
+    reply: Final = await guard.async_post_call_success_hook(request, auth, response)
+    assert isinstance(reply, ModelResponse)
+    choice: Final = reply.choices[0]
+    assert isinstance(choice, Choices) and choice.message.content == "Done"
+
+
+@pytest.mark.asyncio
 async def test_session_consistency_across_workers_via_dual_cache_and_tenant_isolation() -> None:
     shared_cache: Final = DualCache()
     analyzer: Final = _StubAnalyzer({"Alice": "PERSON", "Bob": "PERSON"})
@@ -1499,7 +1523,8 @@ async def test_cross_protocol_responses_and_anthropic_masking_and_detached_resto
         "extra_body": {"audit_note": "Notify alice@acme.com"},
     }
     await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=resp_req, call_type="aresponses")
-    serialized_resp_req: Final = json.dumps(resp_req, ensure_ascii=False)
+    assert resp_req["instructions"] == "Help Alice Woods ([REDACTED:API_KEY])"
+    serialized_resp_req: Final = json.dumps((resp_req["input"], resp_req["extra_body"]), ensure_ascii=False)
     for sensitive in ("Alice Woods", "alice@acme.com", "13800138000", "Acme Bank", api_secret):
         assert sensitive not in serialized_resp_req
 
@@ -1537,7 +1562,8 @@ async def test_cross_protocol_responses_and_anthropic_masking_and_detached_resto
         ],
     }
     await guardrail.async_pre_call_hook(user_api_key_dict=auth, data=anth_req, call_type="anthropic_messages")
-    serialized_anth: Final = json.dumps(anth_req, ensure_ascii=False)
+    assert anth_req["system"] == [{"type": "text", "text": "Primary contact: Alice Woods ([REDACTED:API_KEY])"}]
+    serialized_anth: Final = json.dumps(anth_req["messages"], ensure_ascii=False)
     for sensitive in ("Alice Woods", "alice@acme.com", "13800138000", api_secret):
         assert sensitive not in serialized_anth
 
@@ -2543,6 +2569,11 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
         "## OpenClaw Control\n"
         "Workspace project: Nexus internal assistant."
     )
+    prompt_update: Final = (
+        "System prompt update. The sections below replace their earlier versions; "
+        "everything else in the system prompt is unchanged.\n\n"
+        "## Tooling\nExample contact: alice@example.org"
+    )
 
     chat_req: dict[str, object] = {  # mutable-ok: multi-turn OpenClaw chat request
         "headers": {"originator": "openclaw", "User-Agent": "openclaw/2026.12.1"},
@@ -2565,6 +2596,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
                     "Runtime: agent=main | session=sess-oc-1"
                 ),
             },
+            {"role": "user", "content": prompt_update},
             {
                 "role": "assistant",
                 "content": "正在尝试短信通知张三（+86 1380013 8000）。",
@@ -2588,6 +2620,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
 
     assert all("Nexus" not in text for text in analyzed_inputs)
     assert all("OpenClaw" not in text for text in analyzed_inputs)
+    assert all("System prompt update." not in text for text in analyzed_inputs)
     assert all("正在尝试短信通知" not in text for text in analyzed_inputs)
 
     out_msgs: Final = chat_req["messages"]
@@ -2600,9 +2633,10 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     assert "Runtime: agent=main | session=sess-oc-1" in wrapped_user_out
     assert "张三" not in wrapped_user_out
     assert "1380013 8000" not in wrapped_user_out
-    assert "张三" not in str(out_msgs[3]["content"])
-    assert "1380013 8000" not in str(out_msgs[3]["content"])
-    assert "alice@example.org" not in str(out_msgs[4]["content"])
+    assert out_msgs[3]["content"] == prompt_update
+    assert "张三" not in str(out_msgs[4]["content"])
+    assert "1380013 8000" not in str(out_msgs[4]["content"])
+    assert "alice@example.org" not in str(out_msgs[5]["content"])
 
     upstream_chat: Final = ModelResponse(
         choices=[{"index": 0, "message": {"role": "assistant", "content": "短信通道不可用。"}}]
@@ -2614,7 +2648,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     )
     assert "`张三`" in final_chat_text
     assert "`+86 1380013 8000`" in final_chat_text
-    assert "`alice@example.org`" in final_chat_text
+    assert "`alice@example.org`" not in final_chat_text
     assert "Nexus" not in final_chat_text
 
     analyzed_inputs.clear()

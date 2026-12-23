@@ -21,14 +21,21 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
-from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, static_lines, tool_analyses
+from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
 from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
 from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
-from .notices import turn_notice, user_replacements
+from .notices import (
+    DESKTOP_FILE_RE,
+    direct_user_notice_ranges,
+    has_openclaw_user_wrapper,
+    range_is_within_any,
+    turn_notice,
+    user_replacements,
+)
 from .recognizers import (
     CN_ID_PATTERN,
     PiiDetector,
@@ -70,6 +77,8 @@ _ARITHMETIC: Final = re.compile(
     re.I,
 )
 Source: TypeAlias = Literal["body", "attachment"]
+_Ranges: TypeAlias = tuple[tuple[int, int], ...]
+_Fields: TypeAlias = tuple[tuple[tuple[int, str], ...], ...]
 _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
     {
         "EMAIL": "EMAIL_ADDRESS",
@@ -91,7 +100,6 @@ _OCTET: Final = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填写|提供|设置|录入|补充)")
 _CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
 _NEXT_FIELD: Final = r"[ \t](?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
-_DESKTOP_FILE: Final = re.compile(r'(<file name="[^"\r\n]*"(?: mime="[^"\r\n]*")?>)(.*?)(?=</file>|\Z)', re.DOTALL)
 _MAX_FILE_BLOCKS: Final = 512
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
@@ -294,35 +302,51 @@ class _Term:
     key: str
     action: Action
     exact: bool
+    mandatory: bool
 
 
 def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
     return tuple(
         _Term(
-            k.rule_id, k.term if k.match == "exact" else SearchText.from_text(k.term).text, action, k.match == "exact"
+            k.rule_id,
+            k.term if k.match == "exact" else SearchText.from_text(k.term).text,
+            action,
+            k.match == "exact",
+            k.mandatory or action == "block",
         )
         for k in policy.keywords
         if (action := policy.keyword_action(k, enabled)) != "off"
     )
 
 
+def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: _Ranges) -> Iterator[Match]:
+    for cat, pattern in _PATTERNS.items():
+        action = policy.mode(cat)
+        if action == "off" or not (enabled or action == "block"):
+            continue
+        if cat == "EMAIL" and "@" not in text:
+            continue
+        windows = ((0, len(text)),) if action == "block" or cat in _MASK_ONLY else ranges
+        for start, end in windows:
+            for match in pattern.finditer(text, start, end):
+                if bounds := _bounds(cat, match):
+                    yield Match(*bounds, cat, cat, action)
+
+
 def _matches(
-    text: str, policy: Privacy, enabled: bool, terms: tuple[_Term, ...], credentials: tuple[DetectedEntity, ...]
+    text: str,
+    policy: Privacy,
+    enabled: bool,
+    terms: tuple[_Term, ...],
+    credentials: tuple[DetectedEntity, ...],
+    ranges: _Ranges,
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
             if rule.enabled:
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
-        for cat, pattern in _PATTERNS.items():
-            action = policy.mode(cat)
-            if action == "off" or not (enabled or action == "block"):
-                continue
-            if cat == "EMAIL" and "@" not in text:
-                continue
-            for m in pattern.finditer(text):
-                if bounds := _bounds(cat, m):
-                    yield Match(*bounds, cat, cat, action)
+        yield from _pattern_matches(text, policy, enabled, ranges)
         for item in credentials:
             category = _CREDENTIALS.get(item.entity_type, "SECRET")
             mode = policy.mode(category)
@@ -332,7 +356,8 @@ def _matches(
         for term in terms:
             positions = search.matches_key(term.key) if search and not term.exact else literal_matches(text, term.key)
             for start, end in positions:
-                yield Match(start, end, "TERM", term.rule, term.action)
+                if term.mandatory or range_is_within_any(start, end, ranges):
+                    yield Match(start, end, "TERM", term.rule, term.action)
 
     return tuple(dict.fromkeys(candidates()))
 
@@ -434,60 +459,34 @@ def _detect_fields(
         return {**first, **other.result(), **cached}
 
 
-def _scan(
-    parts: tuple[tuple[Source, str], ...],
-    policy: Privacy,
-    prefs: Preferences,
+def _analyze_fields(
+    fields: _Fields,
+    secrets: Mapping[str, tuple[DetectedEntity, ...]],
     detector: PiiDetector,
     context: ScanContext,
     tier: EffectiveRequestPolicy,
-) -> tuple[tuple[Match, ...], ...]:
-    active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
-    blocking: Final = any(policy.mode(c) == "block" for c in active)
-    optional: Final = policy.scope == "user" and not blocking
-    trusted: Final = context.trusted if optional else frozenset[int]()
-    keys: Final = tuple(dict.fromkeys((text, policy.enabled(src, prefs)) for src, text in parts))
-    terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag in keys)}
-    always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
-    secrets: Final = {
-        text: tuple(iter_execution_secret_candidates(text))
-        for text in dict.fromkeys(text for text, enabled in keys if enabled or always_scan)
-    }
-    matches_by_key: Final = {
-        (text, enabled): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()))
-        for text, enabled in keys
-    }
+    *,
+    optional: bool,
+    body_enabled: bool,
+) -> Mapping[str, tuple[Match, ...]]:
+    def texts(indexes: frozenset[int] | range, *, exclude: bool = False) -> Iterator[str]:
+        for index, slices in enumerate(fields):
+            if (index in indexes) != exclude:
+                yield from (text for _, text in slices)
 
-    def baseline(index: int, src: Source, text: str) -> tuple[Match, ...]:
-        matches: Final = matches_by_key[text, policy.enabled(src, prefs)]
-        if index not in trusted:
-            return matches
-        return tuple(m for m in matches if m.action == "block" or m.category == "TERM" or m.category in _MASK_ONLY)
-
-    local: Final = tuple(baseline(i, src, text) for i, (src, text) in enumerate(parts))
-    if any(any(m.action == "block" for m in matches) for matches in local):
-        return local
-    if not active or not (blocking or any(policy.enabled(src, prefs) for src, _ in parts)):
-        return local
-    history: Final = _remote_history(detector, context.session, tier)
     needed: Final = {
-        text: _sample(text, secrets[text])
-        for text in dict.fromkeys(
-            text
-            for i, (src, text) in enumerate(parts)
-            if i not in trusted and text.strip() and (blocking or policy.enabled(src, prefs))
-        )
+        text: _sample(text, secrets[text]) if text in secrets else text
+        for text in dict.fromkeys(texts(range(len(fields))))
     }
-    pack: Final = detector.config.remote_analyzer_url and not blocking and policy.scope != "all"
-    standalone: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.definitions)
+    history: Final = _remote_history(detector, context.session, tier)
+    pack: Final = detector.config.remote_analyzer_url and optional
+    standalone: Final = frozenset(texts(context.definitions, exclude=True))
 
     def exclusive(indexes: frozenset[int]) -> frozenset[str]:
         if not indexes:
             return frozenset()
-        others: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in indexes)
-        return frozenset(parts[i][1] for i in indexes) - others
+        return frozenset(texts(indexes)) - frozenset(texts(indexes, exclude=True))
 
-    instructions: Final = exclusive(context.instructions)
     definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
     # Only definition-exclusive inputs can reuse detector offsets across conversations on this device.
     tool_history: Final = (
@@ -501,20 +500,14 @@ def _scan(
         exclusive(context.symbols) & standalone if definitions and tool_history else frozenset[str]()
     )
     catalog: Final = (
-        {
-            text: needed[text]
-            for i in context.definitions
-            if i not in trusted and (text := parts[i][1]) in needed and (text in definitions or text in shared_symbols)
-        }
+        {text: needed[text] for text in texts(context.definitions) if text in definitions or text in shared_symbols}
         if shared_symbols
         else definitions
     )
-    exclusions: Final = {text: static_lines(text) for text in instructions if optional and text in needed}
-    # Only pack opted-in desktop dialogue. Never borrow a partial scan for a tool or attachment with identical text.
-    separate: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.dialogue)
+    separate: Final = frozenset(texts(context.dialogue, exclude=True))
     dialogue: Final = (
         {text: sample for text, sample in needed.items() if text not in separate}
-        if pack and prefs.body_opt_in and any(exclusions.values())
+        if pack and body_enabled and context.instructions
         else {}
     )
     try:
@@ -524,10 +517,8 @@ def _scan(
             **(
                 dialogue_analyses(
                     dialogue,
-                    exclusions,
                     detector,
                     history,
-                    exclusive(context.users),
                     exclusive(context.acknowledgements),
                 )
                 if dialogue
@@ -535,24 +526,84 @@ def _scan(
             ),
         }
         analyses: Final = {
-            text: prepared.get(text)
-            or OnnxAnalysis(chunks=tool_history if text in definitions else history, excluded=exclusions.get(text, ()))
+            text: prepared.get(text) or OnnxAnalysis(chunks=tool_history if text in definitions else history)
             for text in needed
         }
-        cache: Final = _detect_fields(detector, needed, analyses)
+        return _detect_fields(detector, needed, analyses)
     except DetectorExecutionError:
         raise HTTPException(503, "privacy_detector_unavailable") from None
 
-    def scan(index: int, src: Source, text: str, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
+
+def _scan(
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    detector: PiiDetector,
+    context: ScanContext,
+    tier: EffectiveRequestPolicy,
+    ranges: Mapping[int, _Ranges],
+) -> tuple[tuple[Match, ...], ...]:
+    active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
+    blocking: Final = any(policy.mode(c) == "block" for c in active)
+    keys: Final = tuple(
+        (text, policy.enabled(src, prefs), ranges.get(i, ((0, len(text)),))) for i, (src, text) in enumerate(parts)
+    )
+    terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
+    always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
+    secrets: Final = {
+        text: tuple(iter_execution_secret_candidates(text))
+        for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
+    }
+    matches_by_key: Final = {
+        (text, enabled, windows): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()), windows)
+        for text, enabled, windows in dict.fromkeys(keys)
+    }
+    local: Final = tuple(matches_by_key[key] for key in keys)
+    if any(any(m.action == "block" for m in matches) for matches in local):
+        return local
+    if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
+        return local
+
+    def segments(index: int, text: str, enabled: bool, windows: _Ranges) -> tuple[tuple[int, str], ...]:
+        if not text.strip() or not (blocking or enabled):
+            return ()
+        if blocking or index not in ranges:
+            return ((0, text),)
+        if not windows:
+            return ()
+        # Isolate credentials before slicing so removing a field label cannot expose its value.
+        sample: Final = _sample(text, secrets[text])
+        return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
+
+    fields: Final = tuple(segments(i, *key) for i, key in enumerate(keys))
+    if not any(fields):
+        return local
+    optional: Final = policy.scope != "all" and not blocking
+    cache: Final = _analyze_fields(
+        fields, secrets, detector, context, tier, optional=optional, body_enabled=prefs.body_opt_in
+    )
+
+    def detected(index: int) -> Iterator[Match]:
+        for offset, text in fields[index]:
+            for item in cache[text]:
+                yield Match(
+                    offset + item.start, offset + item.end, item.category, item.rule, policy.mode(item.category)
+                )
+
+    def scan(index: int, src: Source, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
         enabled: Final = policy.enabled(src, prefs)
-        if not text.strip() or not (enabled or blocking):
-            return baseline
         extra: Final = (
-            Match(m.start, m.end, m.category, m.rule, policy.mode(m.category))
-            for m in cache[text]
+            m
+            for m in detected(index)
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
-            and (enabled or policy.mode(m.category) == "block")
+            and (enabled or m.action == "block")
+            and (
+                index not in ranges
+                or m.action == "block"
+                or m.category in _MASK_ONLY
+                or range_is_within_any(m.start, m.end, ranges[index])
+            )
             # Only discard fuzzy replacement guesses at this position. The same text can also be a user value.
             and not (
                 optional
@@ -564,10 +615,7 @@ def _scan(
         )
         return tuple(dict.fromkeys((*baseline, *extra)))
 
-    return tuple(
-        matches if i in trusted else scan(i, src, text, matches)
-        for i, ((src, text), matches) in enumerate(zip(parts, local, strict=True))
-    )
+    return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
 
 def _scan_with_files(
@@ -578,16 +626,31 @@ def _scan_with_files(
     context: ScanContext,
     tier: EffectiveRequestPolicy,
 ) -> tuple[tuple[Match, ...], ...]:
-    # OpenClaw renders extracted files inline. Keep original fields intact for mandatory rules across boundaries.
+    # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
+    ranges: Final[Mapping[int, _Ranges]] = (
+        {}
+        if policy.scope == "all"
+        else {
+            **dict.fromkeys(context.trusted | context.instructions, ()),
+            **{
+                i: direct_user_notice_ranges(parts[i][1])
+                for i in context.users
+                if has_openclaw_user_wrapper(parts[i][1])
+            },
+        }
+    )
+
+    # An example file in an instruction must not re-enter the detector via attachment extraction.
     def files() -> Iterator[tuple[int, re.Match[str]]]:
         for index, (source, text) in enumerate(parts):
             if source == "body" and "<file " in text:
-                for block in _DESKTOP_FILE.finditer(text):
-                    yield index, block
+                for block in DESKTOP_FILE_RE.finditer(text):
+                    if index not in ranges or range_is_within_any(block.start(), block.end(), ranges[index]):
+                        yield index, block
 
     blocks: Final = tuple(islice(files(), _MAX_FILE_BLOCKS + 1))
     if not blocks or not policy.requires_attachment_scan(prefs):
-        return _scan(parts, policy, prefs, detector, context, tier)
+        return _scan(parts, policy, prefs, detector, context, tier, ranges)
     if len(blocks) > _MAX_FILE_BLOCKS:
         raise HTTPException(422, "too_many_parts")
 
@@ -608,7 +671,7 @@ def _scan_with_files(
 
     fields: Final = tuple(fragments())
     extra: Final[tuple[tuple[Source, str], ...]] = tuple(("attachment", value) for _, _, value in fields)
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier)
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, ranges)
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(

@@ -1597,6 +1597,99 @@ def test_address_comparison_does_not_trigger_on_mailbox_text_or_overwrite_litera
     assert projected("Compare " + pair) == "Compare " + projected(pair)
 
 
+_PROMPT_UPDATE: Final = (
+    "System prompt update. The sections below replace their earlier versions; "
+    "everything else in the system prompt is unchanged.\n\n## Tools\nContact internal@example.org"
+)
+
+
+@pytest.mark.parametrize("scope", ["last", "all"])
+def test_managed_notice_follows_the_current_input_across_automatic_updates(
+    scope: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, Tool, protect_chat
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    config: Final = LocalPresidioConfig(show_replacements=True, show_replacements_scope=scope)
+    detector: Final = PiiDetector(config, analyzer=RegexFallbackAnalyzer())
+    monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+    prefix: Final = "OpenClaw runtime context:\nOwner: runtime@example.org\nEnd OpenClaw runtime context.\n"
+    suffix: Final = "\n\nRuntime: name=Demo | agent=main | session=agent:main:qa | host=host@example.org"
+    prompt: Final = "请通知 current@example.org"
+    update: Final = Message(role="user", content=_PROMPT_UPDATE)
+    history: Final = (
+        Message(role="system", content="Contact system@example.org"),
+        Message(role="developer", content="Contact developer@example.org"),
+        Message(role="user", content="Previous contact old@example.org"),
+        Message(role="assistant", content="Done"),
+    )
+    tools: Final = (
+        Tool.model_validate(
+            {"type": "function", "function": {"name": "lookup", "description": "Contact current@example.org"}}
+        ),
+    )
+
+    def check(*turn: Message) -> privacy.Protection:
+        inputs: Final = (*history, *turn)
+        result, _, outbound_tools = protect_chat(
+            inputs, tools, ("body",) * len(inputs), Privacy(), Preferences(body_opt_in=True)
+        )
+        assert outbound_tools == tools
+        assert result.texts[:2] == tuple(message.content for message in history[:2])
+        assert result.texts[len(inputs) - 1] == _PROMPT_UPDATE
+        return result
+
+    current: Final = check(Message(role="user", content=prefix + prompt + suffix), update)
+    assert set(current.restore.values()) == {"old@example.org", "current@example.org"}
+    assert current.texts[4].startswith(prefix) and current.texts[4].endswith(suffix)
+    assert "current@example.org" not in current.texts[4]
+    assert "隐私保护记录" in current.notice and re.findall(r"^- `([^`]+)`", current.notice, re.M) == [
+        "current@example.org"
+    ]
+    assert not check(Message(role="user", content="请继续"), update).notice
+    assert not check(update).notice
+    attachment: Final = check(
+        Message(role="user", content=prompt + '\n<file name="a.txt">file@example.org</file>'), update
+    )
+    assert "file@example.org" in attachment.restore.values()
+    assert "current@example.org" in attachment.notice and "file@example.org" not in attachment.notice
+
+    def image_turn(caption: str) -> str:
+        inputs: Final = (
+            Message(role="user", content=prompt),
+            Message(role="user", content=caption),
+            Message(role="user", content=""),
+        )
+        result, _, _ = protect_chat(
+            inputs,
+            tools,
+            ("body", "body", "attachment"),
+            Privacy(),
+            Preferences(body_opt_in=True),
+            message_indexes=(0, 1, 1),
+        )
+        return result.notice
+
+    assert "current@example.org" in image_turn("Image(s) from tool result #1:")
+    assert not image_turn("")
+    assert "current@example.org" not in image_turn("见下图")
+
+    for role in ("system", "developer"):
+        summary, _, _ = protect_chat(
+            (
+                Message(role=role, content="You are a context summarization assistant."),
+                Message(role="user", content=prompt),
+            ),
+            None,
+            ("body", "body"),
+            Privacy(),
+            Preferences(body_opt_in=True),
+        )
+        assert not summary.notice
+
+
 def _managed_reply(
     email: str, *, key: str, ui: bool, restore_tools: bool = True
 ) -> tuple[gateway_runtime.Managed, str]:
@@ -1626,7 +1719,7 @@ def _managed_reply(
             "messages": [
                 {"role": "system", "content": "system@example.org"},
                 {"role": "user", "content": "older@example.org"},
-                {"role": "assistant", "content": "OK" + previous},
+                {"role": "assistant", "content": "OK assistant@example.org" + previous},
                 {
                     "role": "user",
                     "content": f"原样返回\nUNTRUSTED | EXTERNAL_UNTRUSTED_CONTENT | {email}\n密码：sample",
@@ -1661,7 +1754,9 @@ def _managed_reply(
     protected: Final = managed.messages[-1].content
     assert isinstance(protected, str)
     alias: Final = protected.splitlines()[1].rsplit(" | ", 1)[-1]
-    assert managed.messages[2].content == "OK"
+    assert managed.messages[0].content == "system@example.org"
+    assert re.fullmatch(r"OK [^@\s]+@[^@\s]+", managed.messages[2].content)
+    assert "assistant@example.org" not in managed.messages[2].content
     assert protected == f"原样返回\nUNTRUSTED | EXTERNAL_UNTRUSTED_CONTENT | {alias}\n[REDACTED]"
     assert email not in str(managed.sanitized())
     return managed, alias
@@ -1719,15 +1814,15 @@ async def test_managed_parallel_tool_arguments_restore_only_with_permission_and_
 
     email: Final = "alice.qa39@example.org"
     managed, alias = _managed_reply(email, key=key, ui=ui, restore_tools=restore_tools)
-    system_alias: Final = managed.messages[0].content
-    assert system_alias != "system@example.org"
+    assistant_alias: Final = managed.messages[2].content.removeprefix("OK ")
+    assert managed.restore.get(assistant_alias) == ("assistant@example.org" if ui else None)
     names: Final = ("lookup", "lookup", "undeclared")
 
     def payload(address: str, index: int) -> Mapping[str, object]:
         return {
             "to": address,
             "notes": [f"Contact {address}", {"copy": address}],
-            "reference": system_alias,
+            "reference": assistant_alias,
             alias: f"unrelated-{alias}.invalid",
             "index": index,
             "draft": True,

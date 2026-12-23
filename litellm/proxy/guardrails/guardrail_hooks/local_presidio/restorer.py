@@ -5,7 +5,7 @@ import json
 import re
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import StringIO
 from types import MappingProxyType
@@ -723,17 +723,12 @@ def _append_notice_non_chat(response: object, notice: str) -> bool:
     return False
 
 
-def append_notice_to_response(
-    response: object,
-    restore_map: RestoreMap,
-    on_finish_notice: Callable[[RestoreMap], None] | None = None,
-) -> None:
+def append_notice_to_response(response: object, restore_map: RestoreMap) -> None:
     if not restore_map.notice:
         return
     choices: Final = object_items(get_container_field(response, "choices"))
     if not choices:
-        if _append_notice_non_chat(response, restore_map.notice) and on_finish_notice is not None:
-            on_finish_notice(restore_map)
+        _append_notice_non_chat(response, restore_map.notice)
         return
     if choice_has_tool_calls(choices[0]):
         return
@@ -742,15 +737,9 @@ def append_notice_to_response(
         return
     current: Final = str(get_container_field(container, field_name) or "")
     set_container_field(container, field_name, current + restore_map.notice)
-    if on_finish_notice is not None:
-        on_finish_notice(restore_map)
 
 
-def append_notice_to_stream_chunk(
-    response: object,
-    restore_map: RestoreMap,
-    on_finish_notice: Callable[[RestoreMap], None] | None = None,
-) -> None:
+def append_notice_to_stream_chunk(response: object, restore_map: RestoreMap) -> None:
     if not restore_map.notice:
         return
     choices: Final = object_items(get_container_field(response, "choices"))
@@ -762,8 +751,6 @@ def append_notice_to_stream_chunk(
             continue
         current = str(get_container_field(delta, "content") or "")
         set_container_field(delta, "content", current + restore_map.notice)
-        if on_finish_notice is not None:
-            on_finish_notice(restore_map)
         return
 
 
@@ -1000,11 +987,7 @@ class StreamRestoreState:
             return chunk, _raw_stream_has_finish_signal(chunk)
         return chunk, stream_has_finish_signal(chunk)
 
-    def process_chunk(
-        self,
-        chunk: object,
-        on_finish_notice: Callable[[RestoreMap], None] | None = None,
-    ) -> tuple[object, bool]:
+    def process_chunk(self, chunk: object) -> tuple[object, bool]:
         choices: Final = object_items(get_container_field(chunk, "choices"))
         self._chat_tools(choices)
         if not self.restore_map.allow_ui_restore:
@@ -1071,7 +1054,7 @@ class StreamRestoreState:
         if changed:
             self.changed_chunks += 1
         if finished and not self.has_tool_calls:
-            append_notice_to_stream_chunk(chunk, self.restore_map, on_finish_notice)
+            append_notice_to_stream_chunk(chunk, self.restore_map)
         return chunk, finished
 
     def flush_remaining(self) -> tuple[object, ...]:
@@ -1475,14 +1458,6 @@ def _bridge_responses_tool_events(
         if action == "synthesized":
             synthesized += 1
     return synthesized
-
-
-def restore_stream_chunk_with_state(
-    chunk: object,
-    state: StreamRestoreState,
-    on_finish_notice: Callable[[RestoreMap], None] | None = None,
-) -> tuple[object, bool]:
-    return state.process_chunk(chunk, on_finish_notice)
 
 
 def _restore_json_value(value: object, restore_map: Mapping[str, str]) -> tuple[object, int, bool, bool]:

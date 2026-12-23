@@ -73,7 +73,7 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
     )
     show_replacements_scope: Literal["last", "all"] | None = Field(
         default=None,
-        description="Whether the replacement summary lists only the latest user turn ('last') or 'all'.",
+        description="Legacy option. Both values limit the summary to the current user's direct input.",
     )
     show_replacements_original: Literal["full", "masked"] | None = Field(
         default=None,
