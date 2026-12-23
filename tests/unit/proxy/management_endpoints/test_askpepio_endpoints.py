@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 
 import httpx
@@ -30,6 +30,7 @@ from litellm.proxy.management_endpoints.askpepio.endpoints import (
 from litellm.proxy.management_endpoints.askpepio.endpoints import (
     router as askpepio_router,
 )
+from litellm.proxy.management_endpoints.askpepio.gateway_api import runtime_store
 from litellm.proxy.management_endpoints.askpepio.jwt_verifier import AskPepioAuthError, AskPepioJwtVerifier
 from litellm.proxy.management_endpoints.askpepio.key_projection import project_open_sol_key
 from litellm.proxy.management_endpoints.askpepio.models import (
@@ -1699,6 +1700,90 @@ class TestInstanceKeyStatusSuspendAndLosslessUsageEndpoints:
             user_role="org_admin",
         )
         await h.store.upsert_user(UserUpsertInput(user_id=MEMBER_A, organization_id=ORG_A))
+
+    @pytest.mark.parametrize(
+        ("scope", "body", "attachment", "secret", "keyword_action", "mandatory", "blocking"),
+        [
+            ("user", False, False, "mask", "block", False, True),
+            ("attachments", False, True, "mask", "replace", True, False),
+            ("all", True, True, "block", "replace", False, True),
+        ],
+    )
+    async def test_personal_policy_exposes_effective_rules_without_words_or_other_members(
+        self,
+        endpoint_harness: EndpointHarness,
+        monkeypatch: pytest.MonkeyPatch,
+        scope: str,
+        body: bool,
+        attachment: bool,
+        secret: str,
+        keyword_action: str,
+        mandatory: bool,
+        blocking: bool,
+    ) -> None:
+        h: Final = endpoint_harness
+        await self._seed_org_and_admin(h)
+        monkeypatch.delenv("ASKPEPIO_GATEWAY_V2_ENABLED", raising=False)
+        policy: Final = {
+            "scope": "all",
+            "rules": {"EMAIL": "block", "SECRET": secret, "ACCOUNT": "replace", "IP": "off", "TERM": "mask"},
+            "members": {
+                MEMBER_A: {"scope": scope, "rules": {"EMAIL": "mask", "TERM": "off"}},
+                MEMBER_B: {"scope": "all", "rules": {"PHONE": "block"}},
+            },
+            "keywords": [
+                {"rule_id": "a", "term": "private", "mandatory": mandatory, "action": keyword_action},
+                {"rule_id": "b", "term": "disabled", "mandatory": True, "action": "block", "enabled": False},
+            ],
+        }
+
+        async def query(sql: str, org: str, resource: str) -> tuple[Mapping[str, object], ...]:
+            assert org == ORG_A
+            if resource == "privacy":
+                return ({"version": 4, "payload": policy},)
+            return ({"version": 2, "payload": {"body_opt_in": True, "attachment_opt_in": True}},)
+
+        h.app.dependency_overrides[runtime_store] = lambda: PrismaAskPepioStore(
+            SimpleNamespace(db=SimpleNamespace(query_raw=query))
+        )
+        async with _client(h.app) as client:
+            token: Final = await _issue_provision_token(client, h, scope="gateway.preferences")
+            path: Final = (
+                f"/management/v1/askpepio/organizations/{ORG_A}/gateway/instances/{INST_A}/agents/main/preferences"
+            )
+            denied: Final = await client.get(path.replace(INST_A, INST_B), headers=_headers(token))
+            assert denied.status_code == 403
+            saved: Final = await client.get(path, headers=_headers(token))
+            assert saved.json()["version"] == 2
+            assert saved.json()["effective"] == {"body": True, "attachment": True}
+            disabled: Final = await client.get(path, params={"session_only": True}, headers=_headers(token))
+            assert disabled.status_code == 503
+            monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+            resp: Final = await client.get(path, params={"session_only": True}, headers=_headers(token))
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {
+                "version": 0,
+                "preferences": {"body_opt_in": False, "attachment_opt_in": False},
+                "policy_version": 4,
+                "scope": scope,
+                "effective": {"body": body, "attachment": attachment},
+                "has_mandatory_keywords": mandatory,
+                "has_block_rules": blocking,
+                "rules": {
+                    "EMAIL": "mask",
+                    "PHONE": "replace",
+                    "PERSON": "replace",
+                    "ID": "replace",
+                    "CARD": "replace",
+                    "ADDRESS": "replace",
+                    "IP": "off",
+                    "SECRET": secret,
+                    "ACCOUNT": secret,
+                    "PUBLIC_KEY": secret,
+                    "PRIVATE_KEY": secret,
+                    "TERM": "mask",
+                },
+            }
 
     async def test_legacy_shared_key_cannot_be_bound_and_obsolete_routes_are_absent(
         self, endpoint_harness: EndpointHarness

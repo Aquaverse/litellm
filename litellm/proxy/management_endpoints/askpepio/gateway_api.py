@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Annotated, Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field
@@ -36,7 +36,7 @@ from .gateway_ledger import (
     register,
     revision,
 )
-from .gateway_policy import Budgets, Catalog, Contract, Identifier, Preferences, Privacy, Revision, protect
+from .gateway_policy import Budgets, Catalog, Category, Contract, Identifier, Preferences, Privacy, Revision, protect
 from .gateway_providers import ProviderProfiles, router_model, router_models, usd_cny_rate
 from .gateway_setup import (
     ExtendedPermissions,
@@ -355,19 +355,30 @@ _PREF: Final = "/gateway/instances/{instance_id}/agents/{agent_id}/preferences"
 
 
 @router.get(_PREF, openapi_extra=_META)
-async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier) -> _Result:
+async def get_preferences(admin: _Admin, instance_id: str, agent_id: Identifier, session_only: bool = False) -> _Result:
+    """Use session_only for chats without a registered request context, which ignore saved agent preferences."""
     identity: Final = await _personal(admin, instance_id, agent_id)
+    if session_only and os.getenv("ASKPEPIO_GATEWAY_V2_ENABLED") != "1":
+        raise HTTPException(503, "gateway_v2_disabled")
     db: Final = admin.store.gateway_reader()
-    saved: Final = await revision(db, admin.org, identity.preference_key())
+    saved: Final = Settings() if session_only else await revision(db, admin.org, identity.preference_key())
     policy: Final = await revision(db, admin.org, "privacy")
     privacy: Final = Privacy.model_validate(policy.payload).for_member(identity.member_id)
     prefs: Final = Preferences.model_validate(saved.payload)
+    categories: Final[tuple[Category, ...]] = get_args(Category)
+    rules: Final = {category: privacy.mode(category) for category in categories}
     return {
         "version": saved.version,
         "preferences": prefs,
         "policy_version": policy.version,
         "scope": privacy.scope,
         "effective": {"body": privacy.enabled("body", prefs), "attachment": privacy.enabled("attachment", prefs)},
+        "rules": rules,
+        "has_mandatory_keywords": any(
+            keyword.mandatory and privacy.keyword_action(keyword, False) != "off" for keyword in privacy.keywords
+        ),
+        "has_block_rules": "block" in rules.values()
+        or any(privacy.keyword_action(keyword, False) == "block" for keyword in privacy.keywords),
     }
 
 
