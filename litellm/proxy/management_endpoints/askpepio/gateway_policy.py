@@ -415,8 +415,14 @@ def _scan(
     }
     pack: Final = detector.config.remote_analyzer_url and not blocking and policy.scope != "all"
     standalone: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.definitions)
-    dynamic: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.instructions)
-    instructions: Final = frozenset(parts[i][1] for i in context.instructions) - dynamic
+
+    def exclusive(indexes: frozenset[int]) -> frozenset[str]:
+        if not indexes:
+            return frozenset()
+        others: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in indexes)
+        return frozenset(parts[i][1] for i in indexes) - others
+
+    instructions: Final = exclusive(context.instructions)
     definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
     exclusions: Final = {text: static_lines(text) for text in instructions if optional and text in needed}
     # Only pack opted-in desktop dialogue. Never borrow a partial scan for a tool or attachment with identical text.
@@ -429,7 +435,18 @@ def _scan(
     try:
         prepared: Final = {
             **(tool_analyses(definitions, detector, history) if definitions else {}),
-            **(dialogue_analyses(dialogue, exclusions, detector, history) if dialogue else {}),
+            **(
+                dialogue_analyses(
+                    dialogue,
+                    exclusions,
+                    detector,
+                    history,
+                    exclusive(context.users),
+                    exclusive(context.acknowledgements),
+                )
+                if dialogue
+                else {}
+            ),
         }
         cache: Final = {
             text: _detected(

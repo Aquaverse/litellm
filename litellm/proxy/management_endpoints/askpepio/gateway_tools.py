@@ -191,7 +191,24 @@ def protect_chat(
         for i, msg in enumerate(messages)
         if msg.role in ("system", "developer", "user", "assistant") and sources[i] == "body"
     )
-    context: Final = ScanContext(session, definitions, frozenset(trusted), instructions, dialogue)
+    users: Final = frozenset(i for i in dialogue if messages[i].role == "user")
+    acknowledgements: Final = frozenset(
+        i
+        for i in dialogue
+        if messages[i].role == "assistant"
+        and not messages[i].tool_calls
+        and messages[i].reasoning_content is None
+        and messages[i].content in ("OK", "Okay", "Done", "好的", "收到", "明白")
+    )
+    context: Final = ScanContext(
+        session=session,
+        definitions=definitions,
+        trusted=frozenset(trusted),
+        instructions=instructions,
+        dialogue=dialogue,
+        users=users,
+        acknowledgements=acknowledgements,
+    )
     protected: Final = protect(bodies + tuple(parts), privacy, prefs, context=context)
     if protected.blocked:
         return protected, (), None
