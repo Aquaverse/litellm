@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Final
@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from litellm.caching.dual_cache import DualCache
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .input_sources import InputRanges
 from .models import DetectedEntity
 from .recognizers import (
     PiiDetector,
@@ -58,6 +59,7 @@ class ScanContext:
     instructions: frozenset[int] = frozenset()
     dialogue: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
+    input_ranges: Mapping[int, InputRanges] = field(default_factory=dict[int, InputRanges])
     notice_users: frozenset[int] = frozenset()
     tool_inputs: frozenset[int] = frozenset()
     acknowledgements: frozenset[int] = frozenset()

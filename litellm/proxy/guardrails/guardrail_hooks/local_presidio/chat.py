@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from functools import partial
 from itertools import groupby
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 
 from fastapi import HTTPException
@@ -16,6 +17,7 @@ from pydantic_core import PydanticCustomError
 
 from . import privacy as policies
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
+from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS
 from .notices import clean_request_history, latest_direct_user_index
 from .privacy import Contract, Preferences, Privacy, Protection, Source, protect
@@ -225,11 +227,12 @@ def _tool(tool: Tool, visit: _Visit) -> Tool:
     )
 
 
-def _notice_users(
+def _user_inputs(
     messages: tuple[Message, ...],
     bodies: tuple[tuple[Source, str], ...],
     message_indexes: tuple[int, ...],
-) -> frozenset[int]:
+    metadata: Mapping[str, object] | None,
+) -> tuple[Mapping[int, InputRanges], frozenset[int]]:
     # File expansion splits a single user message. An image after a tool-result banner belongs to that banner.
     groups: Final = tuple(
         tuple(group)
@@ -243,8 +246,36 @@ def _notice_users(
         }
         for group in groups
     )
-    latest: Final = latest_direct_user_index(turns)
-    return frozenset(i for i in groups[latest] if bodies[i][0] == "body") if latest >= 0 else frozenset()
+    user_texts: Final = (
+        {
+            position: "".join(messages[i].content for i in group if bodies[i][0] == "body")
+            for position, group in enumerate(groups)
+            if messages[group[0]].role == "user"
+        }
+        if metadata and "openclaw_input" in metadata
+        else {}
+    )
+    # Validate the whole envelope against the wire. Removing a pasted notice only invalidates that turn's offsets.
+    explicit: Final = {
+        position: ranges
+        for position, ranges in openclaw_input_ranges(metadata, user_texts).items()
+        if all(messages[i].content == bodies[i][1] for i in groups[position] if bodies[i][0] == "body")
+    }
+
+    def expanded_ranges() -> Iterator[tuple[int, InputRanges]]:
+        for position, ranges in explicit.items():
+            offset = 0  # Count only text code points in this wire message.
+            for i in groups[position]:
+                if bodies[i][0] == "body":
+                    length = len(bodies[i][1])
+                    yield i, input_range_slice(ranges, offset, length)
+                    offset += length
+
+    latest: Final = latest_direct_user_index(turns, input_ranges=explicit)
+    selected: Final = (
+        frozenset(i for i in groups[latest] if bodies[i][0] == "body") if latest >= 0 else frozenset[int]()
+    )
+    return MappingProxyType(dict(expanded_ranges())), selected
 
 
 def protect_chat(
@@ -316,6 +347,7 @@ def protect_chat(
         and messages[i].content in ("OK", "Okay", "Done", "好的", "收到", "明白")
     )
     detector: Final = policies.gateway_detector()
+    input_ranges, notice_users = _user_inputs(messages, bodies, message_indexes, metadata)
     context: Final = ScanContext(
         session=session,
         symbols=frozenset(symbols),
@@ -325,7 +357,8 @@ def protect_chat(
         instructions=instructions,
         dialogue=dialogue,
         users=users,
-        notice_users=frozenset() if summary else _notice_users(messages, bodies, message_indexes),
+        input_ranges=input_ranges,
+        notice_users=frozenset() if summary else notice_users,
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
     )

@@ -23,7 +23,7 @@ from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
     protect,
 )
 from litellm.proxy.management_endpoints.askpepio.gateway_providers import ProviderProfile, ProviderProfiles
-from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, check_route, enabled
+from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, _Checked, check_route, enabled
 from litellm.proxy.management_endpoints.askpepio.store import PrismaAskPepioStore
 
 
@@ -941,23 +941,18 @@ def _picture_url(fmt: str = "PNG", text: str = "sample@example.org") -> str:
     return f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bool = False) -> gateway_runtime._Checked:
+def _checked_wire(policy: Privacy, body: Mapping[str, object], *, attachment_opt_in: bool = False) -> _Checked:
     import json
 
     from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
     from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
 
-    body: Final = {
-        "model": "demo",
-        "metadata": {"pii_replace": opted},
-        "messages": [{"role": "user", "name": "owner", "content": parts}],
-    }
     fields, layout = expand(json.dumps(body).encode())
     access: Final = gateway_runtime._Access(
         Identity(member_id="alice", instance_id="device"),
         None,
         Settings(version=1, payload=policy.model_dump()),
-        Settings(payload={"attachment_opt_in": not opted}),
+        Settings(payload={"attachment_opt_in": attachment_opt_in}),
     )
     return gateway_runtime._check(Chat.model_validate(fields), layout, access)
 
@@ -992,6 +987,15 @@ def test_opt_out_forwards_original_images_in_order_without_ocr(
         {"role": "user", "name": "owner", "content": parts}
     ]
     assert result.image_tokens > 0 and not result.protected.hits and not result.protected.restore
+
+
+def _checked_image(policy: Privacy, parts: list[dict[str, object]], *, opted: bool = False) -> _Checked:
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": opted},
+        "messages": [{"role": "user", "name": "owner", "content": parts}],
+    }
+    return _checked_wire(policy, body, attachment_opt_in=not opted)
 
 
 @pytest.mark.parametrize(
@@ -1758,6 +1762,94 @@ def test_managed_notice_follows_the_current_input_across_automatic_updates(
             Preferences(body_opt_in=True),
         )
         assert not summary.notice
+
+
+@pytest.mark.parametrize("policy", [Privacy(), Privacy(scope="all")])
+def test_openclaw_input_tracks_the_wire_message_across_attachments_and_automatic_turns(
+    policy: Privacy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import hashlib
+    import json
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    detector: Final = PiiDetector(LocalPresidioConfig(show_replacements=True), analyzer=RegexFallbackAnalyzer())
+    monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+    prefix: Final = "📌 prepared@example.org\n"
+    left: Final = "请通知 first@example.org"
+    right: Final = "and second@example.org"
+    suffix: Final = "\nGenerated for internal@example.org"
+    update: Final = "Background update for status@example.org"
+    text: Final = prefix + left + right + suffix
+    file: Final = {"filename": "note.txt", "file_data": base64.b64encode(b"file@example.org").decode()}
+    parts: Final = [
+        {"type": "text", "text": prefix},
+        {"type": "text", "text": left},
+        {"type": "file", "file": file},
+        {"type": "text", "text": right + suffix},
+    ]
+    markers: Final[tuple[Mapping[str, object], ...]] = (
+        {
+            "index": 2,
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "ranges": [[len(prefix), len(text) - len(suffix)]],
+        },
+        {"index": 3, "sha256": hashlib.sha256(update.encode()).hexdigest(), "ranges": []},
+    )
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "openclaw_input": {"version": 1, "messages": markers}},
+        "messages": [
+            {"role": "user", "content": "old@example.org"},
+            {"role": "assistant", "content": "Done"},
+            {"role": "user", "content": parts},
+            {"role": "user", "content": update},
+        ],
+    }
+    checked: Final = _checked_wire(policy, body)
+    result: Final = checked.protected
+    expected: Final = {"first@example.org", "second@example.org", "file@example.org", "old@example.org"}
+    automatic: Final = {"prepared@example.org", "internal@example.org", "status@example.org"}
+    assert set(result.restore.values()) == (expected | automatic if policy.scope == "all" else expected)
+    assert re.findall(r"^- `([^`]+)`", result.notice, re.M) == ["first@example.org", "second@example.org"]
+    assert "隐私保护记录" in result.notice
+    managed: Final = gateway_runtime.Managed(
+        "call", "demo", checked.messages, result.restore, _restoration_store(), "active", None, notice=result.notice
+    )
+    outbound: Final = json.dumps(managed.sanitized())
+    assert "openclaw_input" not in outbound and "sha256" not in outbound
+    assert all(value not in outbound for value in expected)
+    assert all((value in outbound) == (policy.scope != "all") for value in automatic)
+
+
+def test_openclaw_input_authored_update_is_analyzed_and_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    detector: Final = PiiDetector(LocalPresidioConfig(show_replacements=True), analyzer=RegexFallbackAnalyzer())
+    monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+    entry: Final = {
+        "index": 0,
+        "sha256": hashlib.sha256(_PROMPT_UPDATE.encode()).hexdigest(),
+        "ranges": [[0, len(_PROMPT_UPDATE)]],
+    }
+    result, messages, _ = protect_chat(
+        (Message(role="user", content=_PROMPT_UPDATE),),
+        None,
+        ("body",),
+        Privacy(),
+        Preferences(body_opt_in=True),
+        metadata={"openclaw_input": {"version": 1, "messages": [entry]}},
+    )
+    assert "internal@example.org" not in messages[0].content
+    assert "internal@example.org" in result.notice
 
 
 def _managed_reply(

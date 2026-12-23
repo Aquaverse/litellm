@@ -26,6 +26,7 @@ from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
+from .input_sources import InputRanges
 from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
 from .notices import (
@@ -77,7 +78,6 @@ _ARITHMETIC: Final = re.compile(
     re.I,
 )
 Source: TypeAlias = Literal["body", "attachment"]
-_Ranges: TypeAlias = tuple[tuple[int, int], ...]
 _Fields: TypeAlias = tuple[tuple[tuple[int, str], ...], ...]
 _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
     {
@@ -319,7 +319,7 @@ def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
     )
 
 
-def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: _Ranges) -> Iterator[Match]:
+def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
     for cat, pattern in _PATTERNS.items():
         action = policy.mode(cat)
         if action == "off" or not (enabled or action == "block"):
@@ -339,7 +339,7 @@ def _matches(
     enabled: bool,
     terms: tuple[_Term, ...],
     credentials: tuple[DetectedEntity, ...],
-    ranges: _Ranges,
+    ranges: InputRanges,
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
@@ -541,7 +541,7 @@ def _scan(
     detector: PiiDetector,
     context: ScanContext,
     tier: EffectiveRequestPolicy,
-    ranges: Mapping[int, _Ranges],
+    ranges: Mapping[int, InputRanges],
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -564,7 +564,7 @@ def _scan(
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
 
-    def segments(index: int, text: str, enabled: bool, windows: _Ranges) -> tuple[tuple[int, str], ...]:
+    def segments(index: int, text: str, enabled: bool, windows: InputRanges) -> tuple[tuple[int, str], ...]:
         if not text.strip() or not (blocking or enabled):
             return ()
         if blocking or index not in ranges:
@@ -627,7 +627,7 @@ def _scan_with_files(
     tier: EffectiveRequestPolicy,
 ) -> tuple[tuple[Match, ...], ...]:
     # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
-    ranges: Final[Mapping[int, _Ranges]] = (
+    ranges: Final[Mapping[int, InputRanges]] = (
         {}
         if policy.scope == "all"
         else {
@@ -635,8 +635,9 @@ def _scan_with_files(
             **{
                 i: direct_user_notice_ranges(parts[i][1])
                 for i in context.users
-                if has_openclaw_user_wrapper(parts[i][1])
+                if i not in context.input_ranges and has_openclaw_user_wrapper(parts[i][1])
             },
+            **context.input_ranges,
         }
     )
 
@@ -645,7 +646,11 @@ def _scan_with_files(
         for index, (source, text) in enumerate(parts):
             if source == "body" and "<file " in text:
                 for block in DESKTOP_FILE_RE.finditer(text):
-                    if index not in ranges or range_is_within_any(block.start(), block.end(), ranges[index]):
+                    if (
+                        index not in ranges
+                        or index in context.input_ranges
+                        or range_is_within_any(block.start(), block.end(), ranges[index])
+                    ):
                         yield index, block
 
     blocks: Final = tuple(islice(files(), _MAX_FILE_BLOCKS + 1))
@@ -698,23 +703,24 @@ def _tool_aliases(
 
 def _notice(
     cfg: LocalPresidioConfig,
-    users: frozenset[int],
+    context: ScanContext,
     parts: tuple[tuple[Source, str], ...],
     matches: tuple[tuple[Match, ...], ...],
     edits: tuple[tuple[ReplacementEdit, ...], ...],
     restore: Mapping[str, str],
     engine: ConversationAnonymizer,
 ) -> str:
-    if not restore or not cfg.show_replacements or not users:
+    if not restore or not cfg.show_replacements or not context.notice_users:
         return ""
 
-    def segments() -> Iterator[tuple[str, tuple[ReplacementEdit, ...]]]:
-        for i in sorted(users):
+    def segments() -> Iterator[tuple[str, tuple[ReplacementEdit, ...], InputRanges | None]]:
+        for i in sorted(context.notice_users):
             yield (
                 parts[i][1],
                 tuple(
                     edit for m, edit in zip(matches[i], edits[i], strict=True) if not m.embedded and edit[2] in restore
                 ),
+                context.input_ranges.get(i),
             )
 
     text, shown = user_replacements(segments(), engine)
@@ -839,5 +845,5 @@ def protect(
         False,
         changes_by_part,
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
-        notice=_notice(cfg, scan.notice_users, parts, merged, changes_by_part, mapping, engine),
+        notice=_notice(cfg, scan, parts, merged, changes_by_part, mapping, engine),
     )

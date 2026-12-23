@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 
 from .config import LocalPresidioConfig
 from .image_redactor import enforce_non_text_policy, is_text_part
+from .input_sources import InputRanges
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import ReplacementEdit, TextSegment
 from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
@@ -700,7 +701,9 @@ def is_openclaw_request(data: Mapping[str, object]) -> bool:
     return _items_indicate_openclaw(data.get("messages")) or _items_indicate_openclaw(data.get("input"))
 
 
-def latest_direct_user_index(messages: Sequence[object]) -> int:
+def latest_direct_user_index(
+    messages: Sequence[object], *, input_ranges: Mapping[int, InputRanges] | None = None
+) -> int:
     for index in reversed(range(len(messages))):
         message = as_str_mapping(messages[index])
         if message is None:
@@ -710,11 +713,14 @@ def latest_direct_user_index(messages: Sequence[object]) -> int:
             parts = as_object_list(message.get("content")) or ()
             if not any(is_str_keyed_dict(p) and p.get("type") == "tool_use" for p in parts):
                 return -1
-        if role == "user" and not is_synthetic_user_message(message):
+        if role == "user":
             parts = as_object_list(message.get("content"))
             if parts and all(is_str_keyed_dict(p) and p.get("type") == "tool_result" for p in parts):
                 continue
-            return index
+            explicit = input_ranges.get(index) if input_ranges is not None else None
+            direct = bool(explicit) if explicit is not None else not is_synthetic_user_message(message)
+            if direct:
+                return index
     return -1
 
 
@@ -819,13 +825,17 @@ def mask_for_log(value: str) -> str:
 
 
 def user_replacements(
-    segments: Iterable[tuple[str, Sequence[ReplacementEdit]]],
+    segments: Iterable[
+        tuple[str, Sequence[ReplacementEdit]] | tuple[str, Sequence[ReplacementEdit], InputRanges | None]
+    ],
     anonymizer: ConversationAnonymizer,
 ) -> tuple[str, dict[str, str]]:  # mutable-ok: callers merge authorized turn entries in first-seen order
     pieces: Final[list[str]] = []  # mutable-ok: concatenate only human-authored ranges
     shown: Final[dict[str, str]] = {}  # mutable-ok: preserve first occurrence across message parts
-    for text, edits in segments:
-        ranges = direct_user_notice_ranges(text)
+    for segment in segments:
+        text, edits = segment[:2]
+        explicit = segment[2] if len(segment) == 3 else None
+        ranges = direct_user_notice_ranges(text) if explicit is None else explicit
         pieces.extend(text[start:end] for start, end in ranges)
         files = tuple(block.span() for block in DESKTOP_FILE_RE.finditer(text))
         for start, end, alias in edits:

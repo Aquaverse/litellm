@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -128,6 +129,7 @@ def _run(
     instance: str = "device",
     session: str = "chat",
     requester_metadata: Mapping[str, object] | None = None,
+    openclaw_input: object = None,
     revision: int = 1,
     policy: Privacy | None = None,
     enabled: bool = True,
@@ -142,6 +144,7 @@ def _run(
         "session_id": session,
         "no_retention": no_retention,
         **({"requester_metadata": requester_metadata} if requester_metadata is not None else {}),
+        **({"openclaw_input": openclaw_input} if openclaw_input is not None else {}),
     }
     chat: Final = Chat.model_validate(
         {
@@ -545,6 +548,123 @@ def test_short_desktop_dialogue_batches_once_then_only_sends_changes(sent: list[
 
 _RUNTIME: Final = "Runtime: agent=main | session=agent:main:qa | channel=webchat"
 _TURN: Final = "OpenClaw runtime context:\nCurrent turn instructions (apply only to this turn):"
+
+
+def _source(text: str, ranges: Sequence[Sequence[int]], index: int = 1) -> Mapping[str, object]:
+    return {"index": index, "sha256": hashlib.sha256(text.encode()).hexdigest(), "ranges": ranges}
+
+
+def test_openclaw_input_sends_only_explicit_user_ranges_and_preserves_offsets(sent: list[str]) -> None:
+    prefix: Final = f"📌 {_LABEL} assistant@example.org\n"
+    first: Final = f"Contact {_LABEL}"
+    separator: Final = "\nGenerated context for internal@example.org\n"
+    second: Final = "请通知 current@example.org"
+    text: Final = prefix + first + separator + second
+    ranges: Final = [[len(prefix), len(prefix + first)], [len(text) - len(second), len(text)]]
+    marker: Final = {"version": 1, "messages": [_source(text, ranges)]}
+    checked: Final = _run(text, openclaw_input=marker)
+    assert sent == [first + "\n\n" + second]
+    aliases: Final = {value: key for key, value in checked.protected.restore.items()}
+    assert set(aliases) == {_LABEL, "current@example.org"}
+    assert checked.messages[-1].content == (
+        prefix
+        + first.replace(_LABEL, aliases[_LABEL])
+        + separator
+        + second.replace("current@example.org", aliases["current@example.org"])
+    )
+
+
+@pytest.mark.parametrize("valid_history", [True, False])
+def test_openclaw_input_validates_history_before_removing_pasted_notices(valid_history: bool, sent: list[str]) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+
+    original: Final = _LABEL + build_replacement_notice({"pasted@example.org": "alias@example.org"})
+    current: Final = "Contact current@example.org"
+    text: Final = "Generated for internal@example.org\n" + current
+    entries: Final = (
+        _source(original if valid_history else _LABEL, []),
+        _source(text, [[len(text) - len(current), len(text)]], 2),
+    )
+    checked: Final = _run(text, history=(("user", original),), openclaw_input={"version": 1, "messages": entries})
+    assert sent == [_LABEL + "\n\n" + (current if valid_history else text)]
+    assert _LABEL in checked.protected.restore.values()
+    assert ("internal@example.org" in checked.protected.restore.values()) is not valid_history
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_openclaw_input_bounds_ranges_per_message(count: int, sent: list[str]) -> None:
+    prefix: Final = "x" * count
+    text: Final = f"{prefix} {_LABEL}"
+    entry: Final = _source(text, [[i, i + 1] for i in range(count)])
+    checked: Final = _run(text, openclaw_input={"version": 1, "messages": [entry]})
+    assert sent == [prefix if count == 64 else text]
+    assert (_LABEL in checked.protected.restore.values()) == (count > 64)
+
+
+def test_openclaw_input_adjacent_ranges_preserve_entities(sent: list[str]) -> None:
+    marker: Final = {"version": 1, "messages": [_source(_LABEL, [[0, 4], [4, len(_LABEL)]])]}
+    checked: Final = _run(_LABEL, openclaw_input=marker)
+    assert sent == [_LABEL]
+    assert checked.messages[-1].content != _LABEL and _LABEL in checked.protected.restore.values()
+
+
+def test_openclaw_input_does_not_exempt_inline_attachments(sent: list[str]) -> None:
+    text: Final = 'outside@example.org\n<file name="note.txt">inside@example.org</file>'
+    marker: Final = {"version": 1, "messages": [_source(text, [])]}
+    checked: Final = _run(text, enabled=False, policy=Privacy(scope="attachments"), openclaw_input=marker)
+    assert set(checked.protected.restore.values()) == {"inside@example.org"}
+    assert checked.protected.texts[-1].startswith("outside@example.org")
+    assert sent and all("outside" not in segment for segment in sent)
+
+
+def test_openclaw_input_never_exempts_a_matching_tool_value_or_assistant(sent: list[str]) -> None:
+    marker: Final = {"version": 1, "messages": [_source(_LABEL, [], 2)]}
+    checked: Final = _run(_LABEL, openclaw_input=marker, history=(("assistant", _LABEL),), defaults=(_LABEL,))
+    assert checked.messages[-1].content == _LABEL
+    assert checked.messages[1].content != _LABEL and _LABEL in checked.protected.restore.values()
+    assert checked.tools and _LABEL not in str(checked.tools[0].function.parameters)
+    assert _LABEL in sent
+
+
+@pytest.mark.parametrize(
+    "marker",
+    (
+        {"version": 2, "messages": [_source(_LABEL, [])]},
+        {"version": True, "messages": [_source(_LABEL, [])]},
+        {"version": 1, "messages": [_source("different", [])]},
+        {"version": 1, "messages": [_source(_LABEL, []), _source(_LABEL, [])]},
+        {"version": 1, "messages": [{**_source(_LABEL, []), "index": True}]},
+        {"version": 1, "messages": [{**_source(_LABEL, []), "index": "1"}]},
+        {"version": 1, "messages": [_source(_LABEL, [], 0)]},
+        {"version": 1, "messages": [_source(_LABEL, [], 2)]},
+        {"version": 1, "messages": [_source(_LABEL, [[0, 0]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[1, 5], [3, 6]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[5, 8], [1, 4]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[-1, 4]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[4, 1]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[1, len(_LABEL) + 1]])]},
+        {"version": 1, "messages": [_source(_LABEL, [[False, 4]])]},
+        {"version": 1, "messages": [{**_source(_LABEL, []), "ranges": [[0, 4.0]]}]},
+    ),
+)
+def test_invalid_openclaw_input_keeps_legacy_protection(marker: object, sent: list[str]) -> None:
+    checked: Final = _run(_LABEL, system=_LABEL, openclaw_input=marker)
+    assert sent == [_LABEL]
+    assert checked.messages[-1].content != _LABEL and _LABEL in checked.protected.restore.values()
+
+
+def test_openclaw_input_automatic_text_still_obeys_mandatory_rules(sent: list[str]) -> None:
+    def check(text: str, policy: Privacy) -> privacy.Protection:
+        marker: Final = {"version": 1, "messages": [_source(text, [])]}
+        return _run(text, openclaw_input=marker, policy=policy).protected
+
+    assert check("password=" + "synthetic", Privacy()).blocked
+    identifier: Final = privacy.IdentifierRule(rule_id="record", prefix="EMP-", digits=4)
+    assert check("EMP-1234", Privacy(identifiers=(identifier,))).blocked
+    term: Final = Keyword(term="internal", rule_id="internal", mandatory=True, action="mask")
+    assert check("internal", Privacy(keywords=(term,))).texts[-1] == "[REDACTED]"
+    assert not sent
+    assert check(_LABEL, Privacy(rules={"PERSON": "block"})).blocked and _LABEL in sent
 
 
 @pytest.mark.parametrize("policy", [Privacy(), Privacy(scope="attachments")])
