@@ -393,7 +393,7 @@ def _local_history(size: int) -> DualCache:
 
 
 def _remote_history(
-    detector: PiiDetector, session: ManagedSession | None, tier: EffectiveRequestPolicy
+    detector: PiiDetector, session: ManagedSession | None, tier: EffectiveRequestPolicy, *, tools: bool = False
 ) -> AnalysisCache | None:
     config: Final = detector.config
     if not config.remote_analyzer_url:
@@ -403,9 +403,13 @@ def _remote_history(
     )
     if not session or tier.no_retention or config.session_map_ttl_seconds <= 0:
         return None
+    digest: Final = session.tool_digest if tools else session.digest
+    if not digest:
+        return None
+    namespace: Final = "managed-tools" if tools else "managed-chunks"
     shared: Final = None if config.local_only or tier.local_only else session.cache
     cache: Final = shared or _local_history(config.analysis_cache_size)
-    return AnalysisCache(cache, config, f"managed-chunks:v1:{session.digest}:{tier.policy_version}")
+    return AnalysisCache(cache, config, f"{namespace}:v1:{digest}:{tier.policy_version}")
 
 
 def _scan(
@@ -463,6 +467,12 @@ def _scan(
 
     instructions: Final = exclusive(context.instructions)
     definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
+    # Only definition-exclusive inputs can reuse detector offsets across conversations on this device.
+    tool_history: Final = (
+        _remote_history(detector, context.session, tier, tools=True)
+        if definitions and context.session and context.session.tool_digest
+        else history
+    )
     exclusions: Final = {text: static_lines(text) for text in instructions if optional and text in needed}
     # Only pack opted-in desktop dialogue. Never borrow a partial scan for a tool or attachment with identical text.
     separate: Final = frozenset(text for i, (_, text) in enumerate(parts) if i not in context.dialogue)
@@ -473,7 +483,7 @@ def _scan(
     )
     try:
         prepared: Final = {
-            **(tool_analyses(definitions, detector, history) if definitions else {}),
+            **(tool_analyses(definitions, detector, tool_history) if definitions else {}),
             **(
                 dialogue_analyses(
                     dialogue,
@@ -492,14 +502,17 @@ def _scan(
                 text,
                 sample,
                 detector,
-                prepared.get(text) or OnnxAnalysis(chunks=history, excluded=exclusions.get(text, ())),
+                prepared.get(text)
+                or OnnxAnalysis(
+                    chunks=tool_history if text in definitions else history, excluded=exclusions.get(text, ())
+                ),
             )
             for text, sample in needed.items()
         }
     except DetectorExecutionError:
         raise HTTPException(503, "privacy_detector_unavailable") from None
 
-    def scan(src: Source, text: str, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
+    def scan(index: int, src: Source, text: str, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
         enabled: Final = policy.enabled(src, prefs)
         if not text.strip() or not (enabled or blocking):
             return baseline
@@ -509,11 +522,19 @@ def _scan(
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or policy.mode(m.category) == "block")
+            # Only discard fuzzy replacement guesses at this position. The same text can also be a user value.
+            and not (
+                optional
+                and src == "body"
+                and index in context.symbols
+                and m.category in {"PERSON", "ADDRESS", "ORGANIZATION"}
+                and policy.mode(m.category) == "replace"
+            )
         )
         return tuple(dict.fromkeys((*baseline, *extra)))
 
     return tuple(
-        matches if i in trusted else scan(src, text, matches)
+        matches if i in trusted else scan(i, src, text, matches)
         for i, ((src, text), matches) in enumerate(zip(parts, local, strict=True))
     )
 

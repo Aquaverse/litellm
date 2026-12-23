@@ -96,8 +96,11 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                 200, json=[dict(start=pos, end=text.index("query", pos) + 5, entity_type="PERSON", score=1.0)]
             )
         hits: Final = [
-            dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0)
-            for m in re.finditer(rf"{_LABEL}|Li\.Ming", text)
+            dict(start=m.start(), end=m.end(), entity_type=m.lastgroup or "PERSON", score=1.0)
+            for m in re.finditer(
+                rf"{_LABEL}|Li\.Ming|call_Grace42|(?P<STREET_ADDRESS>fetch_records|recordKey)|(?P<ORGANIZATION>browser)",
+                text,
+            )
         ]
         return httpx.Response(200, json=hits)
 
@@ -232,6 +235,122 @@ def test_block_scans_tool_fields_separately_and_mandatory_keywords_run_on_hits(s
     keyword: Final = Keyword(term="query", rule_id="term", action="block")
     result: Final = _run("test", enabled=False, policy=Privacy(keywords=(keyword,)), descriptions=(desc,))
     assert result.protected.blocked and not sent
+
+
+@pytest.mark.usefixtures("sent")
+def test_tool_identifiers_survive_remote_matches_while_identical_values_are_redacted() -> None:
+    import json
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    parameters: Final = {"type": "object", "properties": {"recordKey": {"type": "string"}}, "required": ["recordKey"]}
+    function: Final = {"name": "fetch_records", "arguments": json.dumps({"recordKey": "recordKey"})}
+    call: Final = {"id": "call_Grace42", "type": "function", "function": function}
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [
+                {"type": "function", "function": {"name": "fetch_records", "parameters": parameters}},
+                {"type": "function", "function": {"name": "browser"}},
+            ],
+            "messages": [
+                {"role": "user", "content": "recordKey"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_Grace42", "content": _LABEL},
+            ],
+        }
+    )
+    result, messages, tools = protect_chat(
+        chat.messages, chat.tools, ("body",) * 3, Privacy(), privacy.Preferences(body_opt_in=True)
+    )
+    assert not result.blocked and tools == chat.tools
+    assert messages[1].tool_calls
+    history: Final = messages[1].tool_calls[0]
+    assert history.id == messages[2].tool_call_id == "call_Grace42"
+    assert history.function.name == "fetch_records"
+    assert messages[0].content != "recordKey" and messages[2].content != _LABEL
+    assert result.restore == {messages[0].content: "recordKey", messages[2].content: _LABEL}
+    assert json.loads(history.function.arguments) == {"recordKey": messages[0].content}
+
+
+@pytest.mark.usefixtures("sent")
+@pytest.mark.parametrize(
+    ("name", "policy"),
+    [
+        ("lookup_13800138000", Privacy()),
+        ("EMP-0123", Privacy(identifiers=(privacy.IdentifierRule(rule_id="staff", prefix="EMP-", digits=4),))),
+        ("fetch_records", Privacy(keywords=(Keyword(rule_id="restricted", term="fetch_records", action="block"),))),
+        ("fetch_records", Privacy(rules={"ADDRESS": "block"})),
+        ("browser", Privacy(rules={"ORGANIZATION": "block"})),
+        ("fetch_records", Privacy(rules={"ADDRESS": "mask"})),
+        ("fetch_records", Privacy(scope="all")),
+    ],
+)
+def test_protected_tool_identifiers_still_reject_the_request(name: str, policy: Privacy) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [{"type": "function", "function": {"name": name}}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+    result, messages, tools = protect_chat(
+        chat.messages, chat.tools, ("body",), policy, privacy.Preferences(body_opt_in=True)
+    )
+    assert result.blocked and not messages and tools is None
+
+
+@pytest.mark.usefixtures("sent")
+def test_dynamic_argument_keys_cannot_borrow_a_declared_name_from_another_path() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    parameters: Final = {"properties": {"recordKey": {"type": "string"}, "rows": {"type": "object"}}}
+    function: Final = {"name": "list_rows", "arguments": '{"rows":{"recordKey":1}}'}
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [{"type": "function", "function": {"name": "list_rows", "parameters": parameters}}],
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+            ],
+        }
+    )
+    result, messages, tools = protect_chat(
+        chat.messages, chat.tools, ("body",) * 3, Privacy(), privacy.Preferences(body_opt_in=True)
+    )
+    assert result.blocked and not messages and tools is None
+
+
+@pytest.mark.usefixtures("sent")
+def test_nested_schema_names_are_preserved_but_defaults_and_examples_are_data() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
+
+    item: Final = {"properties": {"recordKey": {"type": "string"}}, "required": ["recordKey"]}
+    data: Final = {"required": ["recordKey"]}
+    schema: Final = {"type": "array", "items": item, "default": data, "examples": [data]}
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "tools": [{"type": "function", "function": {"name": "list_rows", "parameters": schema}}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+    )
+    result, _, tools = protect_chat(
+        chat.messages, chat.tools, ("body",), Privacy(), privacy.Preferences(body_opt_in=True)
+    )
+    assert not result.blocked and tools and tools[0].function.parameters
+    parameters: Final = tools[0].function.parameters
+    assert parameters["items"] == item
+    assert "recordKey" not in str(parameters["default"]) and "recordKey" not in str(parameters["examples"])
+    assert "recordKey" in result.restore.values()
 
 
 def test_remote_failures_do_not_poison_cache(sent: list[str]) -> None:
@@ -878,3 +997,73 @@ def test_partial_name_and_nested_ip_conflicts_still_mask_email(sent: list[str], 
     result: Final = _run(email)
     assert result.messages[-1].content == "[REDACTED]"
     assert not result.protected.restore
+
+
+def test_first_tool_scan_runs_independent_chunks_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Barrier
+
+    ready: Final = Barrier(2, timeout=5)
+    tools: Final = tuple(f"Batch {i}. " + "List inventory. " * 10 for i in range(2))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        text: Final = _Payload.model_validate_json(request.content).text
+        if "Batch " in text:
+            assert len(text) <= 256
+            ready.wait()
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        detector: Final = PiiDetector(
+            LocalPresidioConfig(
+                remote_analyzer_url=_URL, remote_analyzer_chunk_chars=256, scope_hash_key=os.urandom(32)
+            ),
+            analyzer=RemotePresidioOnnxAnalyzer(
+                base_url=_URL, http_client=HTTPHandler(client=client), max_chunk_chars=256, concurrency=2
+            ),
+        )
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+        checked: Final = _run("original", descriptions=tools)
+    assert checked.tools and tuple(t.function.description for t in checked.tools) == tools
+
+
+def test_tool_definitions_are_reused_without_sharing_conversation_fields(sent: list[str]) -> None:
+    tools: Final = tuple(f"Search inventory {i} for {_LABEL}. " + "Returns available records. " * 4 for i in range(29))
+    _run("original", descriptions=tools)
+    assert len(sent) == 31 and sum("Search inventory" in text for text in sent) == 29
+    assert all(len(text) <= 256 for text in sent)
+    sent.clear()
+    next_chat: Final = _run("original", session="new", descriptions=tools)
+    assert sorted(sent) == ["answer briefly", "original"]
+    assert next_chat.tools and all(_LABEL not in str(tool.function.description) for tool in next_chat.tools)
+    assert _LABEL in next_chat.protected.restore.values()
+    sent.clear()
+    changed: Final = _run("next", session="new", descriptions=(*tools[:-1], "Changed contact " + _LABEL))
+    assert any("Changed contact" in text for text in sent) and "next" in sent
+    assert not any("Search inventory 0 " in text for text in sent)
+    assert changed.tools and _LABEL not in str(changed.tools[-1].function.description)
+
+
+def test_missing_session_reuses_only_exclusive_tool_fields(sent: list[str]) -> None:
+    tools: Final = ("Look up the inventory", _LABEL)
+    for _ in range(2):
+        result = _run(_LABEL, descriptions=tools, session="")
+        assert result.tools and _LABEL not in str(result.tools[1].function.description)
+        assert result.messages[-1].content != _LABEL
+    assert sent.count(_LABEL) == sent.count("answer briefly") == 2
+    assert sum(tools[0] in text for text in sent) == 1
+
+
+def test_definition_cache_obeys_device_policy_and_retention_boundaries(sent: list[str]) -> None:
+    tools: Final = ("Custom tool description",)
+    _run("test", descriptions=tools)
+    _run("test", descriptions=tools, org="other")
+    _run("test", descriptions=tools, member="other")
+    _run("test", descriptions=tools, instance="other")
+    _run("test", descriptions=tools, revision=2)
+    for _ in range(2):
+        _run("test", descriptions=tools, no_retention=True)
+    assert sum(tools[0] in text for text in sent) == 7
+    sent.clear()
+    policy: Final = Privacy(rules={"PERSON": "block"})
+    _run("test", descriptions=tools, policy=policy)
+    assert tools[0] in sent

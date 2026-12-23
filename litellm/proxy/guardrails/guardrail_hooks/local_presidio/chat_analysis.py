@@ -45,13 +45,15 @@ _SCHEMA_WORDS: Final = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class ManagedSession:
-    digest: str
+    digest: str | None
     cache: DualCache | None = None
+    tool_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ScanContext:
     session: ManagedSession | None = None
+    symbols: frozenset[int] = frozenset()
     definitions: range = range(0)
     trusted: frozenset[int] = frozenset()
     instructions: frozenset[int] = frozenset()
@@ -115,50 +117,28 @@ def static_lines(text: str) -> tuple[tuple[int, int], ...]:
     return tuple(_instruction_ranges(text))
 
 
-def _groups(fields: Mapping[str, str], limit: int) -> Iterator[tuple[str, ...]]:
-    pending: Final[list[str]] = []  # mutable-ok: flush a bounded group in definition order
-    length = 0  # rebind-ok: packed character count including separators
-    for text, sample in fields.items():
-        if text in _SCHEMA_WORDS or not sample.strip() or len(sample) > limit:
-            continue
-        if catalog_metadata_ranges(sample):
-            continue
-        if pending and length + len(sample) > limit:
-            yield tuple(pending)
-            pending.clear()
-            length = 0
-        pending.append(text)
-        length += len(sample) + 2
-    if pending:
-        yield tuple(pending)
-
-
 def tool_analyses(
     fields: Mapping[str, str], detector: PiiDetector, history: AnalysisCache | None
 ) -> Mapping[str, OnnxAnalysis]:
-    results: Final[dict[str, OnnxAnalysis]] = {  # mutable-ok: map packed offsets to individual fields
-        text: OnnxAnalysis(cached=()) for text in fields if text in _SCHEMA_WORDS
-    }
-    for group in _groups(fields, detector.config.remote_analyzer_chunk_chars):
-        if len(group) == 1:
-            continue
-        joined = "\n\n".join(fields[text] for text in group)
-        if catalog_metadata_ranges(joined):
-            continue
-        spans = detector.analyze_packed_fields(joined, history)
-        if spans is None:
-            continue
-        start = 0
-        for name in group:
-            end = start + len(name)
-            overlaps = tuple(s for s in spans if s.start < end and s.end > start)
-            # A match crossing a separator requires an independent scan of each affected field.
-            if all(start <= s.start < s.end <= end for s in overlaps):
-                results[name] = OnnxAnalysis(
-                    cached=tuple(replace(s, start=s.start - start, end=s.end - start) for s in overlaps)
-                )
-            start = end + 2
-    return results
+    known: Final = {text: OnnxAnalysis(cached=()) for text in fields if text in _SCHEMA_WORDS}
+    pieces: Final = tuple(
+        _Piece(text, 0, sample)
+        for text, sample in fields.items()
+        if text not in known
+        and len(sample) <= detector.config.remote_analyzer_chunk_chars
+        and sample.strip()
+        and not catalog_metadata_ranges(sample)
+    )
+    if len(pieces) < 2:
+        return known
+    joined: Final = "\n\n".join(p.content for p in pieces)
+    if catalog_metadata_ranges(joined):
+        return known
+    # Send distinct fields through the analyzer's bounded chunk scheduler. It can then pack whole fields,
+    # rescan ambiguous spans at separators and run independent chunks concurrently under one deadline.
+    separators: Final = tuple((end, end + 2) for _, end in _offsets(pieces[:-1]))
+    spans: Final = detector.analyze_packed_fields(joined, history, excluded=separators)
+    return {**known, **_unpack(pieces, spans)} if spans is not None else known
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,18 +148,27 @@ class _Piece:
     content: str
 
 
-def _unpack(pieces: tuple[_Piece, ...], spans: tuple[DetectedEntity, ...]) -> Mapping[str, OnnxAnalysis]:
-    rows: Final[dict[str, list[DetectedEntity]]] = {}  # mutable-ok: reconstruct original message offsets
+def _offsets(pieces: tuple[_Piece, ...]) -> Iterator[tuple[int, int]]:
     start = 0  # rebind-ok: cursor in the packed ONNX input
     for piece in pieces:
         end = start + len(piece.content)
-        shift = piece.offset - start
-        rows.setdefault(piece.field, []).extend(
-            replace(s, start=s.start + shift, end=s.end + shift) for s in spans if start <= s.start < s.end <= end
-        )
+        yield start, end
         start = end + 2
-    # A span on or across a separator is ambiguous. Recheck the original fields independently.
-    if sum(map(len, rows.values())) != len(spans):
+
+
+def _unpack(pieces: tuple[_Piece, ...], spans: tuple[DetectedEntity, ...]) -> Mapping[str, OnnxAnalysis]:
+    rows: Final[dict[str, list[DetectedEntity]]] = {}  # mutable-ok: reconstruct original message offsets
+    cursor = 0  # rebind-ok: merge the analyzer's sorted spans with the ordered fields in one pass
+    for piece, (start, end) in zip(pieces, _offsets(pieces), strict=True):
+        shift = piece.offset - start
+        hits = rows.setdefault(piece.field, [])
+        while cursor < len(spans) and spans[cursor].start < end:
+            span = spans[cursor]
+            if not start <= span.start < span.end <= end:
+                return {}  # Ambiguous separator. Recheck the original fields independently.
+            hits.append(replace(span, start=span.start + shift, end=span.end + shift))
+            cursor += 1
+    if cursor != len(spans):
         return {}
     return {text: OnnxAnalysis(cached=tuple(hits)) for text, hits in rows.items()}
 

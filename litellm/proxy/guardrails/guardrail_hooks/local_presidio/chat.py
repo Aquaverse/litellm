@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
-from typing import Annotated, Final, Literal, Self, TypeAlias
+from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
@@ -23,6 +23,20 @@ from .recognizers import CREDENTIAL_FIELD_RE
 _Name: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 _CallId: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.:-]{1,256}$")]
 _ARGUMENTS: Final = TypeAdapter(dict[str, JsonValue])
+_TOOL_SYMBOL: Final = re.compile(r"[A-Za-z_$][A-Za-z0-9_$-]{0,127}")
+_CALL_SYMBOL: Final = re.compile(
+    r"(?:call|toolu)[_:-][A-Za-z0-9_.:-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+)
+_SCHEMA_MAPS: Final = frozenset(("properties", "$defs", "definitions"))
+_SUBSCHEMAS: Final = frozenset(("items", "additionalProperties", "not", "if", "then", "else"))
+_SCHEMA_ARRAYS: Final = frozenset(("allOf", "anyOf", "oneOf", "prefixItems"))
+_SCHEMA_KEYS: Final = (
+    _SCHEMA_MAPS
+    | _SUBSCHEMAS
+    | _SCHEMA_ARRAYS
+    | {"$ref", "type", "title", "description", "required", "enum", "default", "examples", "const", "format", "pattern"}
+)
+_Schemas: TypeAlias = Mapping[str, Mapping[str, JsonValue] | None]
 
 
 class FunctionName(Contract):
@@ -88,11 +102,25 @@ def phone_tail_requested(latest: Message) -> bool:
     return bool(_PHONE_CONTEXT.search(question) and _TAIL_QUESTION.search(question))
 
 
-def _rewrite(value: JsonValue, visit: Callable[[str], str], key: str = "") -> JsonValue:
+class _Visit(Protocol):
+    def __call__(self, text: str, /, *, symbol: bool = False) -> str: ...
+
+
+def _rewrite(
+    value: JsonValue, visit: _Visit, key: str = "", *, schema: Mapping[str, JsonValue] | None = None
+) -> JsonValue:
     if isinstance(value, dict):
-        return {_fixed(name, visit): _rewrite(item, visit, name) for name, item in value.items()}
+        properties: Final = schema.get("properties") if schema else None
+        declared: Final[Mapping[str, JsonValue]] = properties if isinstance(properties, dict) else {}
+        return {
+            _fixed(name, visit, symbol=name in declared): _rewrite(
+                item, visit, name, schema=child if isinstance(child := declared.get(name), dict) else None
+            )
+            for name, item in value.items()
+        }
     if isinstance(value, list):
-        return [_rewrite(item, visit, key) for item in value]
+        items: Final = schema.get("items") if schema else None
+        return [_rewrite(item, visit, key, schema=items if isinstance(items, dict) else None) for item in value]
     if value is None or isinstance(value, bool):
         return value
     if CREDENTIAL_FIELD_RE.fullmatch(key):
@@ -108,17 +136,43 @@ class _ProtectedIdentifier(Exception):
     pass
 
 
-def _fixed(text: str, visit: Callable[[str], str]) -> str:
-    if visit(text) != text:
+def _fixed(text: str, visit: _Visit, *, symbol: bool = False, call_id: bool = False) -> str:
+    identifier: Final = (symbol or call_id) and _TOOL_SYMBOL.fullmatch(text) is not None
+    if visit(text, symbol=identifier or (call_id and _CALL_SYMBOL.fullmatch(text) is not None)) != text:
         raise _ProtectedIdentifier
     return text
 
 
-def _call(call: ToolCall, visit: Callable[[str], str]) -> ToolCall:
-    _fixed(call.id, visit)
-    _fixed(call.function.name, visit)
+def _schema(value: JsonValue, visit: _Visit) -> JsonValue:
+    if not isinstance(value, dict):
+        return _rewrite(value, visit)
+    properties: Final = value.get("properties")
+
+    def field(key: str, item: JsonValue) -> JsonValue:
+        if key in _SCHEMA_MAPS and isinstance(item, dict):
+            return {_fixed(name, visit, symbol=True): _schema(child, visit) for name, child in item.items()}
+        if key == "required" and isinstance(item, list) and isinstance(properties, dict):
+            return [
+                _fixed(name, visit, symbol=True)
+                if isinstance(name, str) and name in properties
+                else _rewrite(name, visit)
+                for name in item
+            ]
+        if key in _SUBSCHEMAS:
+            return _schema(item, visit)
+        if key in _SCHEMA_ARRAYS and isinstance(item, list):
+            return [_schema(child, visit) for child in item]
+        # Examples, defaults and enum values are user data, even when their keys resemble schema keywords.
+        return _rewrite(item, visit, key)
+
+    return {_fixed(key, visit, symbol=key in _SCHEMA_KEYS): field(key, item) for key, item in value.items()}
+
+
+def _call(call: ToolCall, visit: _Visit, schemas: _Schemas) -> ToolCall:
+    _fixed(call.id, visit, call_id=True)
+    _fixed(call.function.name, visit, symbol=True)
     args: Final = _ARGUMENTS.validate_json(call.function.arguments)
-    rewritten: Final = _rewrite(args, visit)
+    rewritten: Final = _rewrite(args, visit, schema=schemas.get(call.function.name))
     return call.model_copy(
         update={
             "function": call.function.model_copy(
@@ -128,29 +182,29 @@ def _call(call: ToolCall, visit: Callable[[str], str]) -> ToolCall:
     )
 
 
-def _message(msg: Message, content: str, visit: Callable[[str], str]) -> Message:
+def _message(msg: Message, content: str, visit: _Visit, schemas: _Schemas) -> Message:
     if msg.name:
-        _fixed(msg.name, visit)
+        _fixed(msg.name, visit, symbol=msg.role == "tool")
     if msg.tool_call_id:
-        _fixed(msg.tool_call_id, visit)
+        _fixed(msg.tool_call_id, visit, call_id=True)
     return msg.model_copy(
         update={
             "content": content,
             "reasoning_content": visit(msg.reasoning_content) if msg.reasoning_content else msg.reasoning_content,
-            "tool_calls": tuple(_call(call, visit) for call in msg.tool_calls) if msg.tool_calls else None,
+            "tool_calls": tuple(_call(call, visit, schemas) for call in msg.tool_calls) if msg.tool_calls else None,
         }
     )
 
 
-def _tool(tool: Tool, visit: Callable[[str], str]) -> Tool:
+def _tool(tool: Tool, visit: _Visit) -> Tool:
     fn: Final = tool.function
-    _fixed(fn.name, visit)
+    _fixed(fn.name, visit, symbol=True)
     return tool.model_copy(
         update={
             "function": fn.model_copy(
                 update={
                     "description": visit(fn.description) if fn.description else fn.description,
-                    "parameters": _rewrite(dict(fn.parameters), visit) if fn.parameters is not None else None,
+                    "parameters": _schema(dict(fn.parameters), visit) if fn.parameters is not None else None,
                 }
             )
         }
@@ -170,17 +224,21 @@ def protect_chat(
     message_indexes: tuple[int, ...] = (),
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
+    schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
+    symbols: Final[set[int]] = set()  # mutable-ok: track structural positions alongside the ordered input fields
 
-    def collect(source: Source, text: str) -> str:
+    def collect(source: Source, text: str, *, symbol: bool = False) -> str:
         if len(parts) >= 20000:
             raise HTTPException(422, "too_many_tool_fields")
+        if symbol:
+            symbols.add(len(messages) + len(parts))
         parts.append((source, text))
         return text
 
     try:
         for msg, src in zip(messages, sources, strict=True):
-            _message(msg, msg.content, partial(collect, src))
+            _message(msg, msg.content, partial(collect, src), schemas)
         first: Final = len(messages) + len(parts)
         trusted: Final[set[int]] = set()  # mutable-ok: record each verified definition's field offsets
         for tool in tools or ():
@@ -233,6 +291,7 @@ def protect_chat(
     )
     context: Final = ScanContext(
         session=session,
+        symbols=frozenset(symbols),
         definitions=definitions,
         trusted=frozenset(trusted),
         instructions=instructions,
@@ -249,14 +308,15 @@ def protect_chat(
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])
 
-    def rewrite(_: str) -> str:
+    def rewrite(_: str, *, symbol: bool = False) -> str:
         return next(values)
 
     try:
         return (
             protected,
             tuple(
-                _message(m, text, rewrite) for m, text in zip(messages, protected.texts[: len(messages)], strict=True)
+                _message(m, text, rewrite, schemas)
+                for m, text in zip(messages, protected.texts[: len(messages)], strict=True)
             ),
             tuple(_tool(t, rewrite) for t in tools) if tools is not None else None,
         )

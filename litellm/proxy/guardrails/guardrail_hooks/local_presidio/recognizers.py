@@ -2059,11 +2059,13 @@ class PiiDetector:
                 self._cache.popitem(last=False)
         return lang, spans, False
 
-    def analyze_packed_fields(self, text: str, history: AnalysisCache | None) -> tuple[DetectedEntity, ...] | None:
+    def analyze_packed_fields(
+        self, text: str, history: AnalysisCache | None, *, excluded: tuple[tuple[int, int], ...] = ()
+    ) -> tuple[DetectedEntity, ...] | None:
         engine: Final = self._get_analyzer()
         if not isinstance(engine, RemotePresidioOnnxAnalyzer):
             return None
-        analysis: Final = OnnxAnalysis(chunks=history)
+        analysis: Final = OnnxAnalysis(chunks=history, excluded=excluded)
         engine.analyze(
             text=text,
             language="auto",

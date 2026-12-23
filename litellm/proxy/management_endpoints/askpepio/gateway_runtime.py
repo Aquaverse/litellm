@@ -365,18 +365,25 @@ def _analysis_session(org: str, chat: Chat, access: _Access, cache: DualCache | 
         ),
         None,
     )
-    if not (explicit or runtime):
+    cache_tools: Final = bool(chat.tools and access.owner.member_id and access.owner.instance_id)
+    if not (explicit or runtime or cache_tools):
         return None
-    scope: Final = (
+    identity: Final = (
         org,
         access.owner.member_id,
         access.owner.instance_id,
         access.context.agent_id if access.context else None,
-        explicit,
-        runtime,
-        access.policy.version,
     )
-    return ManagedSession(hashlib.sha256(json.dumps(scope).encode()).hexdigest(), cache)
+
+    def digest(*conversation: str | None) -> str:
+        scope: Final = (*identity, *conversation, access.policy.version)
+        return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+    return ManagedSession(
+        digest=digest(explicit, runtime) if explicit or runtime else None,
+        cache=cache,
+        tool_digest=digest() if cache_tools else None,
+    )
 
 
 def _check(
