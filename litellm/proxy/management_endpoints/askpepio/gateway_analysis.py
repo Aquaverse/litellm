@@ -55,12 +55,15 @@ class ScanContext:
     trusted: frozenset[int] = frozenset()
     instructions: frozenset[int] = frozenset()
     dialogue: frozenset[int] = frozenset()
+    users: frozenset[int] = frozenset()
+    acknowledgements: frozenset[int] = frozenset()
 
 
 class _Catalog(BaseModel):
     model_config = ConfigDict(frozen=True)
     instructions: frozenset[str]
     tools: Mapping[str, frozenset[str]]
+    file_delivery: tuple[str, str] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -92,11 +95,21 @@ _BUILD: Final = re.compile(
 )
 
 
+def _instruction_ranges(text: str) -> Iterator[tuple[int, int]]:
+    known: Final = _catalog()
+    for match in re.finditer(r"(?m)^[^\r\n]+", text):
+        line = match.group()
+        if _digest(_BUILD.sub("{build}", line)) in known.instructions:
+            yield match.span()
+        elif known.file_delivery and line.startswith("When delivering a file "):
+            left, right = line.find('"'), line.rfind('"')
+            if 0 < left < right and (_digest(line[:left]), _digest(line[right + 1 :])) == known.file_delivery:
+                yield match.start(), match.start() + left
+                yield match.start() + right + 1, match.end()
+
+
 def static_lines(text: str) -> tuple[tuple[int, int], ...]:
-    known: Final = _catalog().instructions
-    return tuple(
-        m.span() for m in re.finditer(r"(?m)^[^\r\n]+", text) if _digest(_BUILD.sub("{build}", m.group())) in known
-    )
+    return tuple(_instruction_ranges(text))
 
 
 def _groups(fields: Mapping[str, str], limit: int) -> Iterator[tuple[str, ...]]:
@@ -179,11 +192,22 @@ def _pieces(
                 yield _Piece(text, start, sample[start:end])
 
 
+def _repeated_body(text: str, spans: tuple[DetectedEntity, ...]) -> tuple[str, OnnxAnalysis] | None:
+    body, _, runtime = text.rpartition("\n\n")
+    if not body.strip() or not runtime.startswith("Runtime: agent=") or " | session=" not in runtime:
+        return None
+    if "\n" in runtime or any(s.start < len(body) + 2 and s.end > len(body) for s in spans):
+        return None
+    return body, OnnxAnalysis(cached=tuple(s for s in spans if s.end <= len(body)))
+
+
 def dialogue_analyses(
     fields: Mapping[str, str],
     exclusions: Mapping[str, tuple[tuple[int, int], ...]],
     detector: PiiDetector,
     history: AnalysisCache | None,
+    users: frozenset[str],
+    acknowledgements: frozenset[str],
 ) -> Mapping[str, OnnxAnalysis]:
     # Keep derived rows separate from standalone chunks, including tool results and mandatory scans.
     # Include the exclusions so the same text in a different role cannot reuse a partial scan.
@@ -197,6 +221,17 @@ def dialogue_analyses(
         for text, key in keys.items()
         if history and (cached := history.load_chunk(key)) is not None
     }
+    if results:
+        # Only reuse the visible first turn while its full, checked message is still present.
+        # A new body/Runtime combination always needs a joint scan for cross-boundary entities.
+        for text, row in tuple(results.items()):
+            if text not in users or fields[text] != text or row.cached is None:
+                continue
+            repeat = _repeated_body(text, row.cached)
+            if repeat and repeat[0] in users and fields.get(repeat[0]) == repeat[0]:
+                results.setdefault(*repeat)
+        for text in acknowledgements.intersection(fields):
+            results.setdefault(text, OnnxAnalysis(cached=()))
     pieces: Final = tuple(_pieces(fields, exclusions, results))
     if not pieces or sum(len(p.content) + 2 for p in pieces) - 2 > detector.config.remote_analyzer_chunk_chars:
         return results

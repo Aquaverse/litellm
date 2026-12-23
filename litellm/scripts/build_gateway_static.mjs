@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { RUNTIME_CONTEXT_FOOTER, RUNTIME_CONTEXT_HEADER } from "@openclaw/llm-core/types";
 import { createBrowserToolDefinition } from "./extensions/browser/src/browser-tool-description.ts";
 import { canvasToolDefinition } from "./extensions/canvas/src/tool-schema.ts";
 import { createCodexPluginsTool } from "./extensions/codex/src/native-plugin-tool.ts";
@@ -38,9 +39,17 @@ import {
 import { wrapPluginSystemContextSection } from "./src/agents/hook-system-context-boundary.ts";
 import { buildAgentSystemPrompt } from "./src/agents/system-prompt.ts";
 import { registerHeadlessToolSearchCatalog } from "./src/agents/tool-search-catalog.ts";
-import { buildToolSchemaDirectoryPrompt } from "./src/agents/tool-search-directory.ts";
+import {
+  buildRunGrantedToolDirectory,
+  buildToolSchemaDirectoryPrompt,
+} from "./src/agents/tool-search-directory.ts";
 import { createInstalledSkillTools } from "./src/agents/tools/installed-skill-tools.ts";
 import { createPdfTool } from "./src/agents/tools/pdf-tool.ts";
+import { createSkillLibraryTool } from "./src/agents/tools/skill-library-tool.ts";
+import { createTaskSuggestionTools } from "./src/agents/tools/task-suggestion-tools.ts";
+import { buildSourceConversationContext } from "./src/auto-reply/reply/groups.ts";
+import { markInboundContextLabel } from "./src/auto-reply/reply/inbound-context-marker.ts";
+import { buildInboundMetaSystemPrompt } from "./src/auto-reply/reply/inbound-meta.ts";
 import { setPluginToolMeta } from "./src/plugins/tool-metadata.ts";
 import { loadSingleSkillDirectory } from "./src/skills/loading/local-loader.ts";
 import { formatSkillsForPromptCore } from "./src/skills/loading/skill-contract.ts";
@@ -207,6 +216,33 @@ registerHeadlessToolSearchCatalog({
 });
 const directory = buildToolSchemaDirectoryPrompt({ catalogRef });
 
+const sessionCtx = { Provider: "webchat", Surface: "webchat", ChatType: "direct" };
+const grants = {};
+registerHeadlessToolSearchCatalog({
+  catalogRef: grants,
+  tools: [
+    createSkillLibraryTool({}),
+    ...createTaskSuggestionTools({ sessionKey: runtimeInfo.sessionKey, cwd: workspaceDir }),
+  ],
+});
+const runtimeInstructions = [
+  RUNTIME_CONTEXT_HEADER,
+  RUNTIME_CONTEXT_FOOTER,
+  markInboundContextLabel("Conversation info:"),
+  "Current turn instructions (apply only to this turn):",
+  ...buildInboundMetaSystemPrompt(sessionCtx, {}, { includeFormattingHints: false })
+    .split("\n")
+    .filter((line) => !["```json", "```", "{", "}"].includes(line)),
+  buildSourceConversationContext({ sessionCtx }),
+  buildRunGrantedToolDirectory(grants),
+  "Active exec sessions at turn start (snapshot):",
+  "Scope: exec-tool process sessions only; persistent automations and other background work are not included.",
+  "No active exec-tool sessions in this scope at turn start.",
+  "## Active Subagents",
+  "## Temporal Context",
+  "For the exact current time, use `session_status`.",
+];
+
 const skillPaths = git(
   "ls-files",
   "skills/*/SKILL.md",
@@ -285,7 +321,7 @@ function sortedKeys(_, value) {
   return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
-const instructions = sections
+const instructions = [...sections, ...runtimeInstructions]
   .flatMap((text) => text.split(/\r?\n/))
   .filter((line) => line.trim() && !line.includes(placeholder))
   .map(digest);
@@ -303,4 +339,10 @@ for (const group of [standard, direct, deferred]) {
     if (!variants.includes(signature)) variants.push(signature);
   }
 }
-console.log(JSON.stringify({ revision, instructions: [...new Set(instructions)], tools }, null, 2));
+const delivery = readFileSync("extensions/nexus-agent-core/src/task-module.ts", "utf8").match(
+  /`(When delivering a file you generated,[^`$]+)\$\{JSON\.stringify\(replyOutputDirectory\)\}([^`$]+)`/,
+);
+const fileDelivery = [digest(delivery[1]), digest(delivery[2])];
+console.log(
+  JSON.stringify({ revision, instructions: [...new Set(instructions)], file_delivery: fileDelivery, tools }, null, 2),
+);

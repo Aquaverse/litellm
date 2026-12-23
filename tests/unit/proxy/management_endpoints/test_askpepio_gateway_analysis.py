@@ -81,13 +81,18 @@ def _run(
     no_retention: bool = False,
     system: str = "answer briefly",
     descriptions: tuple[str, ...] = (),
+    history: tuple[tuple[str, str], ...] = (),
 ) -> gateway_runtime._Checked:
     metadata: Final = {"pii_replace": enabled, "session_id": session, "no_retention": no_retention}
     chat: Final = Chat.model_validate(
         {
             "metadata": metadata,
             "model": "demo",
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
+            "messages": [
+                {"role": "system", "content": system},
+                *({"role": role, "content": text} for role, text in history),
+                {"role": "user", "content": question},
+            ],
             "tools": [
                 {
                     "type": "function",
@@ -330,6 +335,99 @@ def test_short_desktop_dialogue_batches_once_then_only_sends_changes(sent: list[
     changed: Final = _run("next question", system=f"{_INSTRUCTION}\nNew memory for {_LABEL}")
     assert len(sent) == 1 and sent[0].strip() == f"New memory for {_LABEL}"
     assert _LABEL not in changed.messages[0].content
+
+
+_RUNTIME: Final = "Runtime: agent=main | session=agent:main:qa | channel=webchat"
+_TURN: Final = "OpenClaw runtime context:\nCurrent turn instructions (apply only to this turn):"
+
+
+def test_desktop_followup_reuses_visible_text_and_scans_changed_runtime(sent: list[str]) -> None:
+    question: Final = f"Please contact {_LABEL}"
+    first: Final = f"{question}\n\n{_RUNTIME}"
+    context: Final = (("developer", f"{_TURN}\nMemory: {_LABEL}"),)
+    start: Final = _run(first, system=_INSTRUCTION, history=context)
+    assert len(sent) == 1 and first in sent[0] and f"Memory: {_LABEL}" in sent[0] and _TURN not in sent[0]
+    sent.clear()
+    history: Final = (*context, ("user", first), ("assistant", "OK"))
+    repeat: Final = _run(question, system=_INSTRUCTION, history=history)
+    assert not sent
+    assert _LABEL not in repeat.messages[-1].content and _LABEL not in start.messages[-1].content
+    assert _LABEL in repeat.protected.restore.values()
+    changed: Final = _run(f"{first} | host={_LABEL}", system=_INSTRUCTION, history=history)
+    assert sent == [f"{first} | host={_LABEL}"]
+    assert _LABEL not in changed.messages[-1].content
+
+
+def test_assistant_history_cannot_exempt_user_text_or_new_pii(sent: list[str]) -> None:
+    _run("hello", system=_INSTRUCTION)
+    sent.clear()
+    history: Final = (("user", "hello"), ("assistant", "OK"), ("assistant", f"OK, {_LABEL}"))
+    result: Final = _run("OK", system=_INSTRUCTION, history=history)
+    assert len(sent) == 1 and "OK" in sent[0].split("\n\n") and _LABEL in sent[0]
+    assert _LABEL not in result.messages[3].content
+
+
+def test_new_turn_memory_is_checked_even_when_the_same_user_text_is_cached(sent: list[str]) -> None:
+    first: Final = f"hello\n\n{_RUNTIME}"
+    _run(first, system=_INSTRUCTION)
+    sent.clear()
+    memory: Final = f"{_TURN}\nCall {_LABEL}"
+    history: Final = (("user", first), ("assistant", "收到"), ("developer", memory))
+    checked: Final = _run("hello", system=_INSTRUCTION, history=history)
+    assert len(sent) == 1 and sent[0].strip() == f"Call {_LABEL}"
+    assert _LABEL not in checked.messages[3].content and _LABEL in checked.protected.restore.values()
+
+
+def test_runtime_split_never_blinds_enterprise_checks(sent: list[str]) -> None:
+    first: Final = f"hello\n\n{_RUNTIME} | host={_LABEL}"
+    history: Final = (("user", first), ("assistant", "好的"))
+    _run("hello", system=_INSTRUCTION, history=history)
+    sent.clear()
+    forced: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    checked: Final = _run("hello", system=_INSTRUCTION, history=history, enabled=False, policy=forced)
+    assert "好的" in sent and "hello" in sent and _INSTRUCTION in sent
+    assert checked.messages[1].content == first.replace(_LABEL, "[REDACTED]")
+    blocking: Final = Privacy(rules={"PERSON": "block"})
+    assert _run("hello", system=_INSTRUCTION, history=history, enabled=False, policy=blocking).protected.blocked
+    rule: Final = Keyword(term="好的", rule_id="deny", action="block")
+    denied: Final = _run("hello", system=_INSTRUCTION, history=history, policy=Privacy(keywords=(rule,)))
+    assert denied.protected.blocked
+
+
+def test_runtime_boundary_match_never_seeds_a_partial_user_result(sent: list[str]) -> None:
+    question: Final = f"crossing {_LABEL}"
+    first: Final = f"{question}\n\n{_RUNTIME} | host=query"
+    _run(first, system=_INSTRUCTION)
+    sent.clear()
+    again: Final = _run(question, system=_INSTRUCTION, history=(("user", first),))
+    assert sent == [question] and _LABEL not in again.messages[-1].content
+
+
+def test_cached_body_and_new_runtime_are_analyzed_together(sent: list[str]) -> None:
+    question: Final = f"Please contact {_LABEL}"
+    _run(question, system=_INSTRUCTION)
+    sent.clear()
+    changed: Final = f"{question}\n\n{_RUNTIME} | host=desk"
+    checked: Final = _run(changed, system=_INSTRUCTION)
+    assert sent == [changed]
+    assert _LABEL in checked.protected.restore.values() and _LABEL not in checked.messages[1].content
+
+
+def test_desktop_file_instruction_keeps_the_dynamic_path_and_its_offsets(sent: list[str]) -> None:
+    template: Final = (
+        "When delivering a file you generated, place a copy of the finished file in a new unique subdirectory of "
+        f'"/home/{_LABEL}/outbound", keeping its filename. If the user specified a destination, also save the original '
+        "there. Attach the staged copy in the final reply, or link its absolute path in Markdown, so it can be filed "
+        "in the personal vault. Only stage files you actually generated for this request."
+    )
+    result: Final = _run("hi", system=template)
+    assert len(sent) == 1 and f'"/home/{_LABEL}/outbound"' in sent[0] and "personal vault" not in sent[0]
+    alias: Final = next(key for key, value in result.protected.restore.items() if value == _LABEL)
+    assert result.messages[0].content == template.replace(_LABEL, alias)
+    sent.clear()
+    modified: Final = template.replace("personal vault", _LABEL)
+    _run("hi", system=modified)
+    assert sum(t.count(_LABEL) for t in sent) == 2
 
 
 def test_dialogue_never_trusts_paths_with_custom_content_or_other_roles(sent: list[str]) -> None:
