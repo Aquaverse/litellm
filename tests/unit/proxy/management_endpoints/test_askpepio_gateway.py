@@ -1499,6 +1499,11 @@ def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
         ("请将报告发到qa@example.org。", "请将报告发到[REDACTED]。"),
         ("邮箱地址info@example.org", "邮箱地址[REDACTED]"),
         ("请登录reader@gmail.com", "请登录[REDACTED]"),
+        ("发给a@example.org和b@example.org。", "发给[REDACTED]和[REDACTED]。"),
+        ("a@team.example.org与b.qa+tag@example.org或c@example.org", "[REDACTED]与[REDACTED]或[REDACTED]"),
+        ("a@example.org 以及_b@example.org", "[REDACTED] 以及[REDACTED]"),
+        ("a@example.org还有b@example.org", "[REDACTED]还有[REDACTED]"),
+        ("和test@example.org，研发和测试@example.org", "[REDACTED]，[REDACTED]"),
         ("地址： 上海市浦东新区世纪大道100号 电话：13800001111", "地址： [REDACTED] 电话：[REDACTED]"),
     ),
 )
@@ -2065,6 +2070,25 @@ async def _managed_deltas(
     choices: Final = tuple(json.loads(part[5:])["choices"][0] for part in events[:-1])
     assert choices[-1]["finish_reason"] == finish
     return tuple(ChoiceDelta.model_validate(choice["delta"]) for choice in choices)
+
+
+@pytest.mark.asyncio
+async def test_adjacent_chinese_recipients_keep_the_conjunction_in_replies_and_out_of_the_notice() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+    from litellm.types.utils import ModelResponse
+
+    first: Final = "qa819@example.org"
+    second: Final = "second85@example.org"
+    original: Final = f"发给{first}和{second}。"
+    managed, sent = _managed_reply(original, key="active", ui=True)
+    aliases: Final = {raw: alias for alias, raw in managed.restore.items() if raw in (first, second)}
+    assert set(aliases) == {first, second}
+    assert sent == f"发给{aliases[first]}和{aliases[second]}。"
+    expected: Final = original + build_replacement_notice(aliases, "zh")
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": sent}}])
+    assert (await managed.restored(response)).choices[0].message.content == expected
+    deltas: Final = await _managed_deltas(managed, tuple({"content": char} for char in sent), "stop")
+    assert "".join(delta.content or "" for delta in deltas) == expected
 
 
 @pytest.mark.asyncio

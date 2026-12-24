@@ -101,12 +101,17 @@ _EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填�
 _CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
 _NEXT_FIELD: Final = r"[ \t](?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
 _MAX_FILE_BLOCKS: Final = 512
+_EMAIL_DOMAIN: Final = r"[\w.-]{1,253}\.[a-zA-Z]{2,}"
+_EMAIL_CONNECTOR: Final = re.compile(
+    rf"(?<=[\w.%+-])@{_EMAIL_DOMAIN}[ \t]*(?P<join>以及|或者|还有|[和与及或])"
+    rf"(?=[a-zA-Z0-9._%+-]{{1,64}}@{_EMAIL_DOMAIN})"
+)
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
         "EMAIL": re.compile(
             r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|发到|发往|联系|登录|邮箱(?:地址)?|收件人|记下|记住|抄送|密送)"
             r"(?=[a-zA-Z0-9]))?"
-            r"(?P<email>[\w.%+-]{1,64}@[\w.-]{1,253}\.[a-zA-Z]{2,})"
+            rf"(?P<email>[\w.%+-]{{1,64}}@{_EMAIL_DOMAIN})"
         ),
         "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
         "PERSON": re.compile(
@@ -327,6 +332,16 @@ def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
     )
 
 
+def _email_ranges(text: str, ranges: InputRanges) -> Iterator[tuple[int, int]]:
+    # Unicode \w can absorb the conjunction into the next local part, or even the first domain if the next name has dots.
+    for start, end in ranges:
+        if text.count("@", start, end) < 2:
+            yield start, end
+            continue
+        joins = tuple(m.span("join") for m in _EMAIL_CONNECTOR.finditer(text, start, end))
+        yield from _without_ranges(((start, end),), joins)
+
+
 def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
     for cat, pattern in _PATTERNS.items():
         action = policy.mode(cat)
@@ -335,7 +350,7 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
         if cat == "EMAIL" and "@" not in text:
             continue
         windows = ((0, len(text)),) if action == "block" or cat in _MASK_ONLY else ranges
-        for start, end in windows:
+        for start, end in _email_ranges(text, windows) if cat == "EMAIL" else windows:
             for match in pattern.finditer(text, start, end):
                 if bounds := _bounds(cat, match):
                     yield Match(*bounds, cat, cat, action)
