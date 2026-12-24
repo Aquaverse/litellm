@@ -45,15 +45,16 @@ class OnnxAnalysis:
     excluded: tuple[tuple[int, int], ...] = ()
     window_scope: AnalysisCache | None = None
     prefetched: tuple[str, tuple[DetectedEntity, ...]] | None = None
+    supplements: tuple[DetectedEntity, ...] = ()
 
     @property
     def pending(self) -> bool:
         return self.cached is None and self.prefetched is None
 
     @property
-    def address_ranges(self) -> frozenset[tuple[int, int]]:
+    def preferred_spans(self) -> Mapping[tuple[int, int, str], DetectedEntity]:
         rows: Final = self.cached if self.cached is not None else self.completed or ()
-        return frozenset((row.start, row.end) for row in rows if row.entity_type == "STREET_ADDRESS")
+        return {(row.start, row.end, row.entity_type): row for row in (*rows, *self.supplements)}
 
     def record(self, entities: tuple[DetectedEntity, ...]) -> None:
         self.completed = entities
