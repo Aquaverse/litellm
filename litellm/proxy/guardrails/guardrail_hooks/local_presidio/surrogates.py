@@ -925,6 +925,13 @@ _GIVEN_CHARS: Final = (
 )
 
 
+def _visual_email(original: str, key: bytes) -> Callable[[int], str]:
+    # A short reserved domain keeps the whole alias legible inside a small table cell.
+    digest: Final = hmac.digest(key, original.encode("utf-8", "surrogatepass"), "sha256")
+    slot: Final = int.from_bytes(digest[:8], "big")
+    return lambda n: f"{(slot + n) % 900000 + 100000}@x.test"
+
+
 def _managed_candidate(
     original: str, kind: str, lang: str, key: bytes, detector: GenderDetectorProtocol | None
 ) -> Callable[[int], str] | None:
@@ -970,6 +977,7 @@ def request_anonymizer(
     gender_detector: GenderDetectorProtocol | None = None,
     alias_scope: str | None = None,
     alias_cache: DualCache | None = None,
+    visual: bool = False,
 ) -> ConversationAnonymizer:
     """Reserve all originals before allocating a single alias space for the request."""
     engine: Final = ConversationAnonymizer(
@@ -977,6 +985,7 @@ def request_anonymizer(
         hmac_key=config.scope_hash_key,
         excluded_words=BASE_EXCLUDED_WORDS | config.extra_excluded_words,
         gender_detector=gender_detector,
+        visual=visual,
     )
     if alias_scope is not None:
         ttl: Final = config.session_map_ttl_seconds if alias_scope and not config.default_no_retention else 0
@@ -997,7 +1006,9 @@ class ConversationAnonymizer:
         hmac_key: bytes = _DEFAULT_HMAC_KEY,
         excluded_words: AbstractSet[str] = BASE_EXCLUDED_WORDS,
         gender_detector: GenderDetectorProtocol | None = None,
+        visual: bool = False,
     ) -> None:
+        self._visual: Final = visual
         self._hmac_key: Final = hmac_key
         self._excluded_words: Final = excluded_words
         self._gender_detector: Final = gender_detector
@@ -1028,7 +1039,11 @@ class ConversationAnonymizer:
                 value = text[start:end]
                 if value in factories or kind in IRREVERSIBLE_ENTITY_TYPES:
                     continue
-                factory = _managed_candidate(value, kind, lang, key, self._gender_detector)
+                factory = (
+                    _visual_email(value, key)
+                    if self._visual and kind == "EMAIL_ADDRESS"
+                    else _managed_candidate(value, kind, lang, key, self._gender_detector)
+                )
                 if factory is not None:
                     factories[value] = factory
                     self.entity_types[value] = kind
@@ -1146,7 +1161,9 @@ class ConversationAnonymizer:
             return
         self.entity_map[original] = self.allocator.allocate(
             entity_type,
-            lambda n: fake_other_value(entity_type, lang, n, original, self._hmac_key),
+            _visual_email(original, self._hmac_key)
+            if self._visual and entity_type == "EMAIL_ADDRESS"
+            else lambda n: fake_other_value(entity_type, lang, n, original, self._hmac_key),
         )
 
     def register(self, text: str, spans: Sequence[SpanTuple], lang: str) -> None:
@@ -1324,8 +1341,9 @@ class ConversationAnonymizer:
     def reversible_entity_count(self) -> int:
         return sum(1 for orig in self.entity_map if self.entity_types.get(orig) not in IRREVERSIBLE_ENTITY_TYPES)
 
-    def snapshot(self) -> ConversationAnonymizer:
+    def snapshot(self, *, visual: bool = False) -> ConversationAnonymizer:
         clone: Final = ConversationAnonymizer(
+            visual=visual,
             hmac_key=self._hmac_key,
             excluded_words=self._excluded_words,
             gender_detector=self._gender_detector,

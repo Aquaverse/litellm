@@ -1,0 +1,380 @@
+"""Synthetic inline media only. Intercept the provider HTTP boundary and run the actual OCR engine."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import time
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from dataclasses import replace
+from typing import Final
+
+import httpx
+import pytest
+import respx
+from fastapi import HTTPException
+from PIL import Image, ImageDraw, ImageFont
+from pydantic import ValidationError
+
+import litellm
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
+    LocalPresidioDependencies,
+    LocalPresidioGuardrail,
+)
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import find_font_path
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RecognizerResultProtocol
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Privacy
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.vision_pixels import encode, recognize
+from litellm.proxy.management_endpoints.askpepio import gateway_runtime
+from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
+
+_URL: Final = "http://127.0.0.1:8093/v1"
+_EXTERNAL: Final = "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
+_NUMBER: Final = "13900001234"
+
+
+def _config(**overrides: object) -> LocalPresidioConfig:
+    return LocalPresidioConfig.from_env(
+        {
+            "pii_replace_enable": True,
+            "non_text_policy": "redact",
+            "show_replacements": False,
+            "attachment_vision": {
+                "enabled": True,
+                "base_url": _URL,
+                "api_key": "<API_KEY>",
+                "endpoint_scope": "internal",
+                **overrides,
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"base_url": _EXTERNAL},
+        {"endpoint_scope": "external", "base_url": _EXTERNAL},
+        {"endpoint_scope": "external", "allow_external_pages": True, "base_url": _EXTERNAL + ".example.org"},
+        {"rapidocr": {"intra_op_num_threads": 8}},
+        {"api_key": ""},
+        {"model": "other"},
+        {"concurrency": 0},
+    ],
+)
+def test_vision_config_fails_closed(settings: Mapping[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        _config(**settings)
+    assert _config(enabled=False).attachment_vision is None
+
+
+def test_alignment_keeps_source_offsets_and_repeated_values() -> None:
+    items: Final = (Candidate(category="PHONE", value="13900001234"),)
+    assert align("１３９\n00001234 13900001234", items, {"PHONE": "PHONE_NUMBER"}) == (
+        (0, 12, "PHONE_NUMBER", 1.0),
+        (13, 24, "PHONE_NUMBER", 1.0),
+    )
+    assert align("139000O1234", items, {"PHONE": "PHONE_NUMBER"}) is None
+
+
+class _TextAnalyzer:
+    def __init__(self) -> None:
+        self.seen: Final[list[str]] = []  # mutable-ok: record the text analyzer boundary
+
+    def analyze(
+        self, *, text: str, language: str, score_threshold: float, entities: list[str]
+    ) -> Sequence[RecognizerResultProtocol]:
+        self.seen.append(text)
+        return RegexFallbackAnalyzer().analyze(
+            text=text, language=language, score_threshold=score_threshold, entities=entities
+        )
+
+
+def _guard(cfg: LocalPresidioConfig, analyzer: _TextAnalyzer) -> LocalPresidioGuardrail:
+    return LocalPresidioGuardrail(config=cfg, dependencies=LocalPresidioDependencies(analyzer=analyzer))
+
+
+@pytest.mark.asyncio
+async def test_plain_text_does_not_depend_on_vision() -> None:
+    analyzer: Final = _TextAnalyzer()
+    guard: Final = _guard(_config(), analyzer)
+    request: Final = {"messages": [{"role": "user", "content": "Phone " + _NUMBER}]}
+    with respx.mock as provider:
+        await guard.async_pre_call_hook(data=request)
+        assert not provider.calls
+    assert analyzer.seen and _NUMBER not in request["messages"][0]["content"]
+
+
+def _image(number: int) -> Image.Image:
+    pytest.importorskip("rapidocr_onnxruntime")
+    font_path: Final = find_font_path(False)
+    if not font_path:
+        pytest.skip("The OCR integration suite needs a TrueType font")
+    image: Final = Image.new("RGB", (900, 220), "white")
+    draw: Final = ImageDraw.Draw(image)
+    font: Final = ImageFont.truetype(font_path, 36)
+    draw.text((50, 30), f"Sample {number}", font=font, fill="black")
+    draw.text((50, 118), "Phone    " + _NUMBER, font=font, fill="black")
+    return image
+
+
+def _pdf() -> str:
+    pytest.importorskip("pypdfium2")
+    buffer: Final = io.BytesIO()
+    _image(2).save(buffer, format="PDF", save_all=True, append_images=[_image(3)], resolution=144)
+    return "data:application/pdf;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _reply(value: str = _NUMBER, reason: str = "stop") -> httpx.Response:
+    payload: Final = {"entities": [{"value": value, "category": "PHONE"}]}
+    return httpx.Response(
+        200,
+        json={
+            "model": "qwen3.8-27b",
+            "choices": [{"finish_reason": reason, "message": {"content": json.dumps(payload)}}],
+        },
+    )
+
+
+def _checked(request: Mapping[str, object], policy: Privacy) -> gateway_runtime._Checked:
+    fields, layout = expand(json.dumps(request).encode())
+    access: Final = gateway_runtime._Access(
+        Identity(member_id="alice", instance_id="device"),
+        None,
+        Settings(version=1, payload=policy.model_dump()),
+        Settings(),
+    )
+    return gateway_runtime._check(gateway_runtime.Chat.model_validate(fields), layout, access)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_mixed_request_single_page_calls_and_shared_alias(monkeypatch: pytest.MonkeyPatch, managed: bool) -> None:
+    analyzer: Final = _TextAnalyzer()
+    guard: Final = _guard(_config(), analyzer)
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    original: Final = image_url(encode(_image(1)))
+    parts: Final = [
+        {"type": "text", "text": "Body " + _NUMBER},
+        {"type": "image_url", "image_url": {"url": original}},
+        {"type": "file", "file": {"filename": "private.pdf", "file_data": _pdf()}},
+    ]
+    request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        if managed:
+            checked = _checked(request, Privacy(scope="all"))
+            outgoing = checked.messages[0].model_dump()["content"]
+        else:
+            await guard.async_pre_call_hook(data=request)
+            outgoing = request["messages"][0]["content"]
+        assert route.call_count == 3
+        for call in route.calls:
+            body = json.loads(call.request.content)
+            assert len(body["messages"]) == 1 and not body["stream"] and "tools" not in body
+            assert b"Body" not in call.request.content and b"private.pdf" not in call.request.content
+            assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert not any("Sample" in text or "pdf" in text or "Phone" in text for text in analyzer.seen)
+    assert _NUMBER not in json.dumps(outgoing) and "private.pdf" not in json.dumps(outgoing)
+    assert [p["type"] for p in outgoing] == ["text", "image_url", "text", "image_url", "text", "image_url"]
+    alias: Final = outgoing[0]["text"].split()[-1]
+    for page, part in enumerate(outgoing[1::2], 1):
+        url = part["image_url"]["url"]
+        assert url != original
+        scan = recognize(base64.b64decode(url.split(",")[1]), time.monotonic() + 10)
+        assert f"Sample{page}" in scan.text.replace(" ", "")
+        assert alias in scan.text and _NUMBER not in scan.text
+    if managed:
+        assert checked.protected.restore[alias] == _NUMBER
+    else:
+        response = litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": json.dumps({alias: [alias, 2]})}}]
+        )
+        result = await guard.async_post_call_success_hook(request, UserAPIKeyAuth(), response)
+        assert json.loads(result.choices[0].message.content) == {alias: [_NUMBER, 2]}
+        assert _NUMBER not in response.choices[0].message.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["429", "redirect", "invalid", "unmatched", "timeout", "truncated", "font"])
+async def test_responses_fails_closed(fault: str) -> None:
+    cfg: Final = replace(_config(), image_font="/missing/font.ttf" if fault == "font" else "")
+    guard: Final = _guard(cfg, _TextAnalyzer())
+    request: Final = {"input": [{"type": "input_image", "image_url": image_url(encode(_image(1)))}]}
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions")
+        if fault == "timeout":
+            route.mock(side_effect=httpx.ReadTimeout("private detail"))
+        elif fault == "redirect":
+            route.respond(302, headers={"Location": _EXTERNAL})
+        elif fault in ("429", "invalid"):
+            route.respond(429 if fault == "429" else 200, content="private detail")
+        else:
+            route.mock(
+                return_value=_reply(
+                    "99999999999" if fault == "unmatched" else _NUMBER, "length" if fault == "truncated" else "stop"
+                )
+            )
+        with pytest.raises(HTTPException) as error:
+            await guard.async_pre_call_hook(data=request, call_type="responses")
+        assert route.call_count == 1 and len(provider.calls) == 1
+        assert "private detail" not in str(error.value) and _NUMBER not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_restricted_request_and_unsafe_carriers_never_call_provider() -> None:
+    cfg: Final = _config(endpoint_scope="external", base_url=_EXTERNAL, allow_external_pages=True)
+    with respx.mock as provider:
+        for config, url in ((replace(cfg, local_only=True), image_url(b"dummy")), (cfg, "https://example.org/raw")):
+            with pytest.raises(HTTPException):
+                await _guard(config, _TextAnalyzer()).async_pre_call_hook(
+                    data={"input": [{"type": "input_image", "image_url": url}]}, call_type="responses"
+                )
+        assert not provider.calls
+
+
+@pytest.mark.asyncio
+async def test_managed_block_on_later_page_prevents_all_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    parts: Final = [
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+        {"type": "file", "file": {"filename": "private.pdf", "file_data": _pdf()}},
+    ]
+    with respx.mock as provider:
+        with pytest.raises(HTTPException, match="privacy_blocked"):
+            _checked(
+                {"model": "demo", "messages": [{"role": "user", "content": parts}]},
+                Privacy(scope="user", keywords=[{"term": "Sample 3", "action": "block", "rule_id": "stop"}]),
+            )
+        assert not provider.calls
+
+
+@pytest.mark.asyncio
+async def test_streaming_json_restores_values_only_after_authorization() -> None:
+    async def events() -> AsyncGenerator[str, None]:
+        for piece in ('{"alias":["al', 'ias",3]}'):
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": piece}}]}) + "\n\n"
+        yield 'data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}]}\n\n'
+
+    async def allowed() -> bool:
+        return True
+
+    chunks: Final = [
+        chunk
+        async for chunk in restore_stream(
+            events(),
+            restore={"alias": '原"值'},
+            tool_restore={},
+            notice="",
+            phone_tail_requested=False,
+            allowed=allowed,
+        )
+    ]
+    result: Final = "".join(json.loads(chunk[5:])["choices"][0]["delta"].get("content", "") for chunk in chunks)
+    assert json.loads(result) == {"alias": ['原"值', 3]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["responses", "anthropic"])
+async def test_page_protocols_and_empty_candidates_keep_local_matches(protocol: str) -> None:
+    analyzer: Final = _TextAnalyzer()
+    guard: Final = _guard(_config(), analyzer)
+    page: Final = image_url(encode(_image(1)))
+    parts: Final = (
+        [{"type": "input_image", "image_url": page}]
+        if protocol == "responses"
+        else [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": page.split(",")[1]}}]
+    )
+    request: Final = {"input": parts} if protocol == "responses" else {"messages": [{"role": "user", "content": parts}]}
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").respond(
+            200,
+            json={
+                "model": "qwen3.8-27b",
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"entities": []})}}],
+            },
+        )
+        await guard.async_pre_call_hook(
+            data=request, call_type="responses" if protocol == "responses" else "anthropic_messages"
+        )
+        assert route.call_count == 1
+    assert not analyzer.seen
+    output: Final = parts[0]["image_url"].split(",")[1] if protocol == "responses" else parts[0]["source"]["data"]
+    assert _NUMBER not in recognize(base64.b64decode(output), time.monotonic() + 10).text
+
+
+@pytest.mark.parametrize("action", ["mask", "block"])
+def test_mandatory_managed_policy_on_image(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    request: Final = {
+        "model": "demo",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}}]}
+        ],
+    }
+    policy: Final = Privacy(scope="attachments", rules={"PHONE": action})
+    with respx.mock(assert_all_called=False) as provider:
+        route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        if action == "block":
+            with pytest.raises(HTTPException, match="privacy_blocked"):
+                _checked(request, policy)
+            assert not route.calls
+        else:
+            checked = _checked(request, policy)
+            assert not checked.protected.restore
+            assert route.call_count == 1
+            url = checked.messages[0].model_dump()["content"][0]["image_url"]["url"]
+            assert _NUMBER not in recognize(base64.b64decode(url.split(",")[1]), time.monotonic() + 10).text
+
+
+def test_json_protects_ids_keys_and_malformed_payloads() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    aliases: Final = {"fake": "original"}
+    assert restore_sensitive_text('{"fake":"fake","row_id":"fake","id":"fake"}', aliases) == (
+        '{"fake":"original","row_id":"fake","id":"fake"}'
+    )
+    assert restore_sensitive_text('{"fake":"fake"', aliases) == '{"fake":"fake"'
+
+
+@pytest.mark.asyncio
+async def test_incompatible_model_and_disallowed_region_block_before_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg: Final = _config(endpoint_scope="external", base_url=_EXTERNAL, allow_external_pages=True)
+    monkeypatch.setattr(litellm, "model_cost", {"text-only": {"supports_vision": False}})
+    with respx.mock as provider:
+        for model, region in (("text-only", "cn-beijing"), ("demo", "private")):
+            with pytest.raises(HTTPException) as blocked:
+                await _guard(replace(cfg, allowed_regions=(region,)), _TextAnalyzer()).async_pre_call_hook(
+                    data={"model": model, "input": [{"type": "input_image", "image_url": image_url(b"dummy")}]},
+                    call_type="responses",
+                )
+            assert blocked.value.detail in ("target_does_not_support_images", "external_attachment_forbidden")
+        assert not provider.calls
+
+
+@pytest.mark.asyncio
+async def test_managed_marker_is_bound_to_server_call_id() -> None:
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    request: Final = {
+        "litellm_call_id": "verified",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url(b"already processed")}}]}
+        ],
+    }
+    with respx.mock as provider:
+        with gateway_placeholders((), managed_call="verified"):
+            assert await guard.async_pre_call_hook(data=request) is request
+        with pytest.raises(HTTPException):
+            await guard.async_pre_call_hook(data=request)
+        assert not provider.calls

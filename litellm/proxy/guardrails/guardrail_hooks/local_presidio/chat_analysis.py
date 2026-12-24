@@ -16,7 +16,7 @@ from litellm.caching.dual_cache import DualCache
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .input_sources import InputRanges
-from .models import DetectedEntity
+from .models import DetectedEntity, SpanTuple
 from .recognizers import (
     PiiDetector,
     catalog_metadata_ranges,
@@ -51,6 +51,7 @@ class ManagedSession:
 
 @dataclass(frozen=True, slots=True)
 class ScanContext:
+    visual: Mapping[int, tuple[SpanTuple, ...]] = field(default_factory=dict[int, tuple[SpanTuple, ...]])
     session: ManagedSession | None = None
     symbols: frozenset[int] = frozenset()
     numeric_call_ids: frozenset[int] = frozenset()

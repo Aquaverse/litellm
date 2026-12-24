@@ -283,6 +283,11 @@ def _restore_text_with_hits(
 ) -> tuple[str, int]:
     if not text:
         return text, 0
+    if not left_context and not protected_ranges and text.lstrip().startswith(("{", "[")):
+        if json_value_ranges(text) is not None:
+            return _restore_arguments_with_hits(text, restore_map, protect_ids=True)
+        if re.match(r'^\s*(?:\{\s*"|\[\s*[{"\[])', text):
+            return text, 0
     compiled: Final = _REGEX_CACHE.get(restore_map)
     if compiled is None:
         return text, 0
@@ -392,7 +397,12 @@ def count_restore_hits(text: object, restore_map: Mapping[str, str], *, left_con
     return hits
 
 
-def _restore_arguments_with_hits(arguments: str, restore: Mapping[str, str]) -> tuple[str, int]:
+_STRUCTURAL_FIELD: Final = re.compile(r'"(?:[a-z0-9_]*_)?(?:id|index|page|page_number)"\s*:\s*$', re.I)
+
+
+def _restore_arguments_with_hits(
+    arguments: str, restore: Mapping[str, str], *, protect_ids: bool = False
+) -> tuple[str, int]:
     compiled: Final = _REGEX_CACHE.get(restore)
     if compiled is None:
         return arguments, 0
@@ -413,11 +423,13 @@ def _restore_arguments_with_hits(arguments: str, restore: Mapping[str, str]) -> 
     pieces: Final[list[str]] = []  # mutable-ok: assemble disjoint JSON edits
     cursor = 0  # rebind-ok: end of the last edited string
     for start, end in json_value_ranges(arguments) or ():
+        if protect_ids and _STRUCTURAL_FIELD.search(arguments, max(0, start - 160), start - 1):
+            continue
         value = json_loaded(arguments[start - 1 : end + 1])
         if isinstance(value, str):
             restored = pattern.sub(replace, value)
             if restored != value:
-                pieces.extend((arguments[cursor : start - 1], json.dumps(restored)))
+                pieces.extend((arguments[cursor : start - 1], json.dumps(restored, ensure_ascii=False)))
                 cursor = end + 1
     return ("".join((*pieces, arguments[cursor:])) if pieces else arguments), hits
 
@@ -1138,6 +1150,8 @@ def _safe_path_component(value: object) -> str:
 
 
 def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
+    if not left_context and text.lstrip().startswith(("{", "[")):
+        return len(text)
     base: Final = max(
         longest_fake_prefix_suffix(text, restore_map), _tail_stream_holdback(text, left_context, restore_map)
     )

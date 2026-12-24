@@ -4,7 +4,11 @@ import hashlib
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final
+from ipaddress import ip_address
+from typing import Final, Literal, Self
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, model_validator
 
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import object_items
@@ -130,6 +134,66 @@ def _resolve_env_ref(value: str) -> str:
     return trimmed
 
 
+class RapidOptions(BaseModel, frozen=True, extra="forbid"):
+    intra_op_num_threads: Literal[2] = 2
+    inter_op_num_threads: Literal[1] = 1
+    return_word_box: Literal[True] = True
+
+
+class AttachmentVision(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True, strict=True)
+    enabled: Literal[True] = True
+    rapidocr: RapidOptions = RapidOptions()
+    model: Literal["qwen3.8-27b"] = "qwen3.8-27b"
+    base_url: str
+    api_key: SecretStr = Field(repr=False)
+    endpoint_scope: Literal["external", "internal"]
+    allow_external_pages: bool = False
+    pdf_output: Literal["page_images"] = "page_images"
+    concurrency: int = Field(default=2, ge=1, le=16)
+    page_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    request_deadline_seconds: float = Field(default=90, gt=0, le=600)
+
+    @model_validator(mode="after")
+    def validate_route(self) -> Self:
+        url: Final = urlsplit(self.base_url)
+        host: Final = url.hostname or ""
+        if (
+            not self.api_key.get_secret_value().strip()
+            or any((url.username, url.query, url.fragment))
+            or "\\" in self.base_url
+        ):
+            raise ValueError("invalid attachment vision credentials or URL")
+        if self.endpoint_scope == "external":
+            if not self.allow_external_pages or self.base_url.rstrip("/") != (
+                "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
+            ):
+                raise ValueError("external page processing not authorized")
+        else:
+            if self.allow_external_pages or url.scheme not in ("http", "https") or any((not host, "@" in url.netloc)):
+                raise ValueError("invalid internal vision route")
+            if host != "localhost" and not host.endswith((".svc.cluster.local", ".internal")):
+                addr: Final = ip_address(host)
+                if not addr.is_private or addr.is_link_local or addr.is_unspecified:
+                    raise ValueError("internal vision endpoint required")
+        return self
+
+
+def _vision(raw: object) -> AttachmentVision | None:
+    if raw is None:
+        return None
+    options: Final = {
+        k: _resolve_env_ref(v) if isinstance(v, str) else v
+        for k, v in TypeAdapter(dict[str, object]).validate_python(raw).items()
+    }
+    enabled: Final = options.get("enabled", False)
+    if enabled is False or enabled in ("false", "0", ""):
+        return None
+    if enabled is not True and enabled not in ("true", "1"):
+        raise ValueError("invalid attachment_vision.enabled")
+    return AttachmentVision.model_validate({**options, "enabled": True})
+
+
 def _raw_to_str_tuple(raw_val: object, env_name: str) -> tuple[str, ...]:
     if raw_val is not None and not isinstance(raw_val, Mapping):
         if isinstance(raw_val, str):
@@ -162,6 +226,7 @@ class LocalPresidioConfig:
     ocr_langs: str = DEFAULT_OCR_LANGS
     image_max_bytes: int = 10 * 1024 * 1024
     image_font: str = ""
+    attachment_vision: AttachmentVision | None = None
     ocr_cache_size: int = 32
     analysis_cache_size: int = 256
     restore_map_ttl_seconds: int = 300
@@ -360,6 +425,7 @@ class LocalPresidioConfig:
             ocr_engine=pick_str("ocr_engine", "PII_OCR_ENGINE", "auto").lower(),
             ocr_langs=pick_str("ocr_langs", "PII_OCR_LANGS", DEFAULT_OCR_LANGS),
             image_max_bytes=pick_int("image_max_bytes", "PII_IMAGE_MAX_BYTES", 10 * 1024 * 1024, 1),
+            attachment_vision=_vision(params.get("attachment_vision")),
             image_font=pick_str("image_font", "PII_IMAGE_FONT", ""),
             ocr_cache_size=pick_int("ocr_cache_size", "PII_OCR_CACHE_SIZE", 32, 1),
             analysis_cache_size=pick_int("analysis_cache_size", "PII_ANALYSIS_CACHE_SIZE", 256, 1),

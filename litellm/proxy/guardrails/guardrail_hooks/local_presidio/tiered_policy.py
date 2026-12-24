@@ -9,6 +9,8 @@ from enum import IntEnum
 from types import MappingProxyType
 from typing import Final
 
+from fastapi import HTTPException
+
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
 from litellm.proxy.guardrails.keyword_match import SearchText
@@ -16,7 +18,7 @@ from litellm.proxy.guardrails.keyword_match import SearchText
 from .config import LocalPresidioConfig
 from .errors import PolicyRelaxationFailure, TaskFidelityPausedFailure, raise_guardrail_blocked
 from .lexicons import IRREVERSIBLE_ENTITY_TYPES
-from .models import SpanTuple, TextSegment
+from .models import ReplacementEdit, SpanTuple, TextSegment
 from .surrogates import ConversationAnonymizer
 
 
@@ -926,6 +928,7 @@ def apply_segment_with_policy(
     *,
     anonymizer: ConversationAnonymizer,
     policy: EffectiveRequestPolicy,
+    edits: list[ReplacementEdit] | None = None,  # mutable-ok: pixel edits follow the same policy decisions
 ) -> tuple[str, tuple[str, ...]]:
     ordered: Final = _policy_spans(seg, policy)
     cursor = 0  # rebind-ok: scans original text left-to-right
@@ -952,6 +955,10 @@ def apply_segment_with_policy(
             rep = anonymizer.replace(raw_val, ((0, len(raw_val), entity_type, 1.0),))
             pieces.append(rep)
             actions_used.append(f"pseudonymize:{entity_type}")
+        if edits is not None and action != PolicyAction.ALLOW_RAW:
+            if action == PolicyAction.AGGREGATE or pieces[-1] == raw_val:
+                raise HTTPException(422, "unsupported_attachment_action")
+            edits.append((start, end, pieces[-1]))
         cursor = end
     pieces.append(seg.text[cursor:])
     return "".join(pieces), tuple(dict.fromkeys(actions_used))

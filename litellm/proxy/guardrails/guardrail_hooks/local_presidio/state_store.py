@@ -48,6 +48,7 @@ class InflightRequestSnapshot:
     created_at: float
     effective_policy: EffectiveRequestPolicy | None = None
     policy_receipt: PrivacyPolicyReceipt | None = None
+    verified_pages: bool = False
 
 
 def _nonempty_str(value: object) -> str:
@@ -366,6 +367,7 @@ class PresidioStateStore:
 
     async def persist_session_anonymizer(self, session_key: str, anonymizer: ConversationAnonymizer) -> None:
         with self._lock:
+            self._session_anonymizers[session_key] = anonymizer
             self._session_last_seen[session_key] = time.time()
         if self._dual_cache is not None and self._config.session_map_ttl_seconds > 0:
             await self._dual_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # DualCache method is untyped

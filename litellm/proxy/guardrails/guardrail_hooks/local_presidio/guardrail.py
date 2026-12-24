@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain
@@ -31,6 +32,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.local_presidio import (
 )
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
 
+from . import vision_inputs
 from .analysis_cache import AnalysisCache
 from .config import LocalPresidioConfig
 from .dual_check import (
@@ -474,6 +476,45 @@ class LocalPresidioGuardrail(CustomGuardrail):
             await self._state_store.persist_session_anonymizer(session_key, stable)
             return stable.snapshot()
 
+    @asynccontextmanager
+    async def _request_aliases(
+        self,
+        raw_session_key: str,
+        blocked_vals: frozenset[str],
+        analyze_segments: Sequence[TextSegment],
+        policy: EffectiveRequestPolicy,
+        constraints: RequestPrivacyConstraints,
+        *,
+        visual: bool,
+    ) -> AsyncGenerator[ConversationAnonymizer, None]:
+        # A visual request must not publish any new aliases until its last page passes readback.
+        cfg: Final = self._config
+        staged: Final = bool(visual and raw_session_key)
+        lock: Final = self._state_store.get_session_lock(raw_session_key) if staged else nullcontext()
+        async with lock:
+            if visual:
+                base: Final = (
+                    await self._state_store.get_or_create_session_anonymizer(raw_session_key, blocked_vals)
+                    if staged
+                    else ConversationAnonymizer(
+                        blocked_vals, hmac_key=cfg.scope_hash_key, gender_detector=self._gender_detector
+                    )
+                )
+                anonymizer = base.snapshot(visual=True)  # rebind-ok: independent candidate until all pages pass
+                for segment in analyze_segments:
+                    anonymizer.register(segment.text, _pseudonymize_spans_for_segment(segment, policy), segment.lang)
+            else:
+                anonymizer = await self._build_anonymizer_for_request(  # rebind-ok: existing text session flow
+                    raw_session_key,
+                    analyze_segments,
+                    blocked_vals,
+                    no_retention=constraints.no_retention,
+                    policy=policy,
+                )
+            yield anonymizer
+            if staged:
+                await self._state_store.persist_session_anonymizer(raw_session_key, anonymizer)
+
     async def _prepare_image_ocr(
         self,
         messages: Sequence[object],
@@ -522,7 +563,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         image_segments: Sequence[tuple[ImageJob, OcrLine, TextSegment]],
         *,
         policy: EffectiveRequestPolicy | None = None,
-    ) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
+    ) -> tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        written: Final[list[str]] = []  # mutable-ok: only keep references to rewritten values
         expected_img_regions: Final = _populate_image_job_edits(anonymizer, image_jobs, image_segments)
         actual_img_regions: Final = (
             await asyncio.to_thread(apply_image_redactions, image_jobs, self._config.image_font) if image_jobs else 0
@@ -548,12 +590,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 seg_paths.append(seg.field_path or seg.role)
             if seg.setter is not None and new_text != seg.text:
                 seg.setter(new_text)
+                written.append(new_text)
                 changed_segments += 1
             residual_high_risk.extend(_collect_high_risk_residuals(new_text, anonymizer))
 
         if residual_high_risk:
             raise_blocked("PII safety validation failed: high-risk source values remain in the outbound model payload")
-        return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths))
+        return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths)), tuple(written)
 
     def _replacement_notice(
         self, anonymizer: ConversationAnonymizer, segments: Sequence[TextSegment], user_index: int
@@ -661,6 +704,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if effective_raw == snap.applied_allowed_raw_entities and effective_no_retention == snap.applied_no_retention:
             return
 
+        if snap.verified_pages:
+            raise HTTPException(403, "attachment_policy_changed")
         for payload_key in (
             "messages",
             "input",
@@ -842,6 +887,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         view_segments: Sequence[TextSegment],
         policy: EffectiveRequestPolicy,
         constraints: RequestPrivacyConstraints,
+        pages: Sequence[TextSegment] = (),
     ) -> tuple[tuple[tuple[SpanTuple, ...], ...], frozenset[str], frozenset[str]]:
         if policy.enabled:
             for seg in all_segments:
@@ -864,7 +910,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             else constraints.allowed_raw_entities
         )
         if effective_allowed_raw:
-            for seg in view_segments:
+            for seg in chain(view_segments, pages):
                 seg.spans = _filter_spans_for_raw_allowlist(seg.spans, effective_allowed_raw)
         return detected_spans_per_seg, detected_entity_types, effective_allowed_raw
 
@@ -930,7 +976,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             local_only=constraints.local_only,
             has_external_model_provider=(self._model_provider is not None),
         )
-        if not cfg.retain_business_payload_in_logs:
+        if not cfg.retain_business_payload_in_logs or cfg.attachment_vision:
             _ensure_no_payload_logging_controls(data)
         if constraints.no_retention:
             _ensure_no_retention_cache_controls(data)
@@ -946,7 +992,9 @@ class LocalPresidioGuardrail(CustomGuardrail):
             else None
         )
         opted_out: Final = choices == (False, False) or not self._pii_replace_enabled(data)
-        if not policy.enabled and (managed_privacy_applied(data.get("litellm_call_id")) or opted_out):
+        managed: Final = managed_privacy_applied(data.get("litellm_call_id"))
+        bypass: Final = not policy.enabled and (managed or opted_out)
+        if (managed and cfg.attachment_vision) or bypass:
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
             extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
             self._state_store.drop_pending_restore_map(data)
@@ -959,15 +1007,27 @@ class LocalPresidioGuardrail(CustomGuardrail):
         enforce_multimodal_admission(data, cfg, policy_version=policy.policy_version)
         messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
         is_context_summary: Final = clean_request_history(messages) if messages else False
-        pdf_jobs, pdf_segments = await prepare_pdf_jobs(
-            data,
-            cfg,
-            self._ocr_manager,
-            policy_version=policy.policy_version,
-            renderer=self._pdf_renderer,
+        scan_visual: Final = policy.enabled or choices is None or choices[1]
+        visual: Final = (
+            await asyncio.to_thread(vision_inputs.prepare, data, cfg, policy, constraints)
+            if cfg.attachment_vision and scan_visual
+            else ()
+        )
+        pdf_jobs, pdf_segments = (
+            ((), ())
+            if visual
+            else await prepare_pdf_jobs(
+                data,
+                cfg,
+                self._ocr_manager,
+                policy_version=policy.policy_version,
+                renderer=self._pdf_renderer,
+            )
         )
         agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
-        skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
+        skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs) | frozenset(
+            id(item.carrier.part) for item in visual
+        )
         image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(
             messages, skip_pdf_ids, scan_images=choices is None or choices[1]
         )
@@ -989,25 +1049,28 @@ class LocalPresidioGuardrail(CustomGuardrail):
             else -1
         )
 
-        all_segments: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
-        analyze_segments: Final = tuple(seg for seg in all_segments if seg.analyze and seg.text.strip())
-        has_policy_work: Final = bool(pdf_jobs or agg_changed or policy.enabled)
+        regular: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
+        pages: Final = tuple(chain.from_iterable(job.segments for job in visual))
+        all_segments: Final = (*regular, *pages)
+        text_segments: Final = tuple(seg for seg in regular if seg.analyze and seg.text.strip())
+        analyze_segments: Final = (*text_segments, *pages)
+        has_policy_work: Final = bool(visual or pdf_jobs or agg_changed or policy.enabled)
         if not analyze_segments and not has_policy_work:
             return data
 
         history: Final = (
             self._analysis_history(data, user_api_key_dict, cache, constraints)
-            if analyze_segments and cfg.remote_analyzer_url
+            if text_segments and cfg.remote_analyzer_url
             else None
         )
         rule_cnt, sem_cnt, cache_hits, char_len = (
             await self._dual_check.inspect_segments(
-                segments=analyze_segments,
+                segments=text_segments,
                 payload_version=payload_version,
                 is_internal_call=is_internal_call,
                 history=history,
             )
-            if analyze_segments
+            if text_segments
             else (0, 0, 0, 0)
         )
         for job in image_jobs:
@@ -1015,7 +1078,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)
 
         detected_spans_per_seg, detected_entity_types, effective_allowed_raw = self._merge_custom_and_check_disallowed(
-            all_segments, view.segments, policy, constraints
+            all_segments, view.segments, policy, constraints, pages
         )
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
@@ -1023,41 +1086,42 @@ class LocalPresidioGuardrail(CustomGuardrail):
             return data
 
         self._state_store.cleanup_stale_restore_maps()
-        anonymizer: Final = await self._build_anonymizer_for_request(
-            raw_session_key,
-            analyze_segments,
-            blocked_vals,
-            no_retention=constraints.no_retention,
-            policy=policy,
-        )
-        struct_actions, struct_paths = process_structured_records_in_payload(
-            data,
-            policy=policy,
-            anonymizer=anonymizer,
-            skip_aggregate=agg_changed,
-        )
-        changed_segments, seg_actions, seg_paths = await self._apply_image_and_text_replacements(
-            anonymizer,
-            all_segments,
-            image_jobs,
-            image_segments,
-            policy=policy,
-        )
-        pdf_paths: Final[tuple[str, ...]] = (
-            (
-                await finalize_pdf_jobs(
-                    pdf_jobs,
-                    anonymizer,
-                    cfg,
-                    self._ocr_manager,
-                    policy_version=policy.policy_version,
-                )
-            )[1]
-            if pdf_jobs
-            else ()
-        )
-        if scan_raw_leaves_for_secrets(data):
-            raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
+        async with self._request_aliases(
+            raw_session_key, blocked_vals, analyze_segments, policy, constraints, visual=bool(visual)
+        ) as anonymizer:
+            struct_actions, struct_paths = process_structured_records_in_payload(
+                data,
+                policy=policy,
+                anonymizer=anonymizer,
+                skip_aggregate=agg_changed,
+            )
+            changed_segments, seg_actions, seg_paths, written = await self._apply_image_and_text_replacements(
+                anonymizer,
+                all_segments,
+                image_jobs,
+                image_segments,
+                policy=policy,
+            )
+            emitted: Final = (
+                await asyncio.to_thread(vision_inputs.finalize, visual, anonymizer, policy, cfg.image_font)
+                if visual
+                else None
+            )
+            pdf_paths: Final[tuple[str, ...]] = (
+                (
+                    await finalize_pdf_jobs(
+                        pdf_jobs,
+                        anonymizer,
+                        cfg,
+                        self._ocr_manager,
+                        policy_version=policy.policy_version,
+                    )
+                )[1]
+                if pdf_jobs
+                else ()
+            )
+            if scan_raw_leaves_for_secrets(data):
+                raise_guardrail_blocked(RecipientPolicyViolationFailure("Unredacted secret found in outbound payload"))
 
         allow_tool_restore: Final = tool_restore_authorized(as_str_mapping(data.get("metadata")), cfg, policy)
         pdf_actions: Final[tuple[str, ...]] = ("pdf_sanitize",) if pdf_paths else ()
@@ -1069,13 +1133,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
             redacted_secrets=redacted_secrets,
             agg_changed=agg_changed,
             pdf_paths=pdf_paths,
-            has_redacted_images=any(bool(job.edits) for job in image_jobs),
+            has_redacted_images=bool(visual) or any(bool(job.edits) for job in image_jobs),
             allow_tool_restore=allow_tool_restore,
         )
         if receipt is not None:
             _store_receipt_in_metadata(data, receipt)
         restore_map: Final = RestoreMap(
-            anonymizer.restore_map(),
+            vision_inputs.restoration(anonymizer, emitted, written),
             notice=self._replacement_notice(anonymizer, view.segments, notice_user),
             allow_tool_restore=allow_tool_restore,
             allow_ui_restore=policy.allow_ui_restore,
@@ -1102,6 +1166,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             created_at=time.time(),
             effective_policy=policy,
             policy_receipt=receipt,
+            verified_pages=bool(visual),
         )
         self._state_store.save_inflight_snapshot(data, inflight_snap)
         audit_id: Final = stream_key or (keys[0] if keys else "")

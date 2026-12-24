@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import check_target, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
     MAX_CHAT_CHARS,
     Message,
@@ -37,12 +38,19 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import session_choices
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, Protection, Source
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
+    Preferences,
+    Privacy,
+    Protection,
+    Source,
+    gateway_detector,
+    managed_pages,
+)
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
-from .gateway_files import ImagePart, Incoming, Layout, expand
+from .gateway_files import ImagePart, ImageURL, Incoming, Layout, Picture, expand
 from .gateway_ledger import Context, Entry, Identity, Settings, Snapshot, can_restore, denial, record, resolve, revision
 from .gateway_policy import Catalog, Contract, ModelRule
 from .gateway_providers import Providers, RouterModel, router_model, usd_cny_rate
@@ -458,16 +466,35 @@ def _check(
         for i in range(len(chat.messages))
     )
     images: Final[Mapping[int, ImagePart]] = layout.images if layout else {}
-    scans: Final = (
-        tuple(image.scan() for image in images.values()) if images and privacy.requires_attachment_scan(prefs) else ()
+    scan: Final = bool(images) and privacy.requires_attachment_scan(prefs)
+    cfg: Final = gateway_detector().config
+    vision: Final = cfg.attachment_vision if scan else None
+    if vision:
+        check_target(chat.model)
+        if "image" not in cfg.admitted_modalities:
+            raise HTTPException(422, "unsupported_modality")
+    pages: Final = (
+        managed_pages(
+            tuple((image.raw, image.layer) for image in images.values()),
+            privacy,
+            prefs,
+            chat.metadata,
+            time.monotonic() + vision.request_deadline_seconds,
+        )
+        if vision
+        else ()
     )
+    scans: Final = tuple(image.scan() for image in images.values()) if scan and not vision else ()
+    recognized: Final = tuple(page.scan.text for page in pages) or tuple(line.text for line in scans)
     protected, messages, tools = protect_chat(
         chat.messages,
         chat.tools,
         sources,
         privacy,
         prefs,
-        tuple(line.text for line in scans),
+        recognized,
+        visual_spans=tuple(page.spans for page in pages),
+        visual_names=frozenset(images) if vision else frozenset(),
         session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
         message_indexes=layout.indexes if layout else (),
@@ -476,6 +503,16 @@ def _check(
         return _Checked(protected, messages, tools)
     pictures: Final = (
         {
+            i: Picture(
+                type="image_url",
+                image_url=ImageURL(
+                    url=image_url(page.render(edits, cfg.image_font)), detail=images[i].picture.image_url.detail
+                ),
+            )
+            for i, page, edits in zip(images, pages, protected.edits[-len(pages) :], strict=True)
+        }
+        if pages
+        else {
             i: image.render(line, edits)
             for (i, image), line, edits in zip(images.items(), scans, protected.edits[-len(scans) :], strict=True)
         }
@@ -485,7 +522,7 @@ def _check(
     tokens: Final = sum(
         estimate_image_tokens(chat.model, p.image_url.url, p.image_url.detail) for p in pictures.values()
     )
-    result: Final = replace(protected, texts=protected.texts[: len(protected.texts) - len(scans)], edits=())
+    result: Final = replace(protected, texts=protected.texts[: len(protected.texts) - len(recognized)], edits=())
     return _Checked(result, tuple(layout.assemble(messages, pictures)), tools, tokens)
 
 
@@ -538,6 +575,48 @@ async def admit(
     owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
     catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
     privacy, prefs = access.effective_policy(chat)
+    rate: Final = details.rate if details else None
+    bound: Final = chat.max_completion_tokens or chat.max_tokens
+    if chat.max_tokens and chat.max_completion_tokens:
+        raise HTTPException(422, "conflicting_output_limits")
+    maximum: Final = details.max_output_tokens if details else None
+    if maximum and bound and bound > maximum:
+        raise HTTPException(422, "output_limit")
+    limit: Final = details.max_input_tokens if details else None
+    has_pages: Final = bool(layout and layout.images)
+    if has_pages and gateway_detector().config.attachment_vision and privacy.requires_attachment_scan(prefs):
+        assert layout is not None
+        if not model or not model.enabled:
+            raise HTTPException(403, "model_disabled")
+        if not model.allows(owner.member_id):
+            raise HTTPException(403, "outside_model_scope")
+        if not details or not catalog.permits_providers(owner.member_id, details.providers):
+            raise HTTPException(403, "outside_provider_scope")
+        before: Final = (
+            8
+            + 12 * len(chat.messages)
+            + sum(
+                estimate_image_tokens(chat.model, i.picture.image_url.url, i.picture.image_url.detail)
+                for i in layout.images.values()
+            )
+            + await asyncio.to_thread(token_counter, model=chat.model, text="\n".join(m.content for m in chat.messages))
+        )
+        if limit and before > limit:
+            raise HTTPException(422, "input_limit")
+        cap: Final = bound or (rate.output_limit if rate else None)
+        cost: Final = rate.price(before, cap or 0) if rate and (cap or not rate.output_price) else None
+        async with store.gateway_transaction(org) as db:
+            rejected: Final = await denial(
+                db,
+                org,
+                owner.member_id,
+                chat.model,
+                model.daily_limit,
+                cost,
+                missing_limit=rate is not None and cap is None,
+            )
+            if rejected:
+                raise HTTPException(429 if rejected in ("budget_exceeded", "daily_limit") else 403, rejected)
     pref_key: Final = context.preference_key() if context else None
     options: Final[tuple[Source, ...]] = ("body", "attachment")
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
@@ -549,14 +628,6 @@ async def admit(
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
     outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
-    rate: Final = details.rate if details else None
-    bound: Final = chat.max_completion_tokens or chat.max_tokens
-    if chat.max_tokens and chat.max_completion_tokens:
-        raise HTTPException(422, "conflicting_output_limits")
-    maximum: Final = details.max_output_tokens if details else None
-    if maximum and bound and bound > maximum:
-        raise HTTPException(422, "output_limit")
-    limit: Final = details.max_input_tokens if details else None
     input_bound: Final = (
         8
         + checked.image_tokens

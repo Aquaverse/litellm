@@ -18,7 +18,7 @@ from pydantic_core import PydanticCustomError
 from . import privacy as policies
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
-from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS
+from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
 from .notices import clean_request_history, latest_direct_user_index
 from .privacy import Contract, Preferences, Privacy, Protection, Source, protect
 from .recognizers import CREDENTIAL_FIELD_RE
@@ -289,6 +289,8 @@ def protect_chat(
     session: ManagedSession | None = None,
     metadata: Mapping[str, object] | None = None,
     message_indexes: tuple[int, ...] = (),
+    visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
+    visual_names: frozenset[int] = frozenset(),
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
@@ -348,7 +350,9 @@ def protect_chat(
     )
     detector: Final = policies.gateway_detector()
     input_ranges, notice_users = _user_inputs(messages, bodies, message_indexes, metadata)
+    image_start: Final = len(messages) + len(parts) - len(image_texts)
     context: Final = ScanContext(
+        visual={**dict.fromkeys(visual_names, ()), **{image_start + i: spans for i, spans in enumerate(visual_spans)}},
         session=session,
         symbols=frozenset(symbols),
         numeric_call_ids=frozenset(i for i, field in symbols.items() if field == "numeric_call_id"),

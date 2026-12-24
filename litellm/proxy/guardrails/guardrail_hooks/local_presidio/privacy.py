@@ -23,6 +23,7 @@ from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .attachment_vision import Page, prepare_pages, restrict_external
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
 from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
@@ -46,6 +47,7 @@ from .person_rules import (
     find_labeled_chinese_name_ranges,
     is_plausible_chinese_name,
 )
+from .recipient_policy import extract_privacy_constraints
 from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
@@ -786,6 +788,15 @@ def _address_matches(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
             yield Match(start, right, item.category, item.rule, item.action)
 
 
+def _visual_matches(policy: Privacy, spans: tuple[SpanTuple, ...], enabled: bool) -> Iterator[Match]:
+    for start, end, kind, _ in spans:
+        category = _CATEGORIES.get(kind)
+        if category is not None:
+            action = policy.mode(category)
+            if action == "block" or (enabled and action != "off"):
+                yield Match(start, end, category, category, action)
+
+
 def _scan(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -810,14 +821,18 @@ def _scan(
         (text, enabled, windows): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()), windows)
         for text, enabled, windows in dict.fromkeys(keys)
     }
-    local: Final = tuple(matches_by_key[key] for key in keys)
+
+    local: Final = tuple(
+        (*matches_by_key[key], *_visual_matches(policy, context.visual.get(i, ()), key[1]))
+        for i, key in enumerate(keys)
+    )
     if any(any(m.action == "block" for m in matches) for matches in local):
         return local
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
 
     def segments(index: int, text: str, enabled: bool, windows: InputRanges) -> tuple[tuple[int, str], ...]:
-        if not text.strip() or not (blocking or enabled):
+        if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
         if blocking or index not in ranges:
             return ((0, text),)
@@ -1055,6 +1070,51 @@ def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
     )
 
 
+def managed_tier(cfg: LocalPresidioConfig, metadata: Mapping[str, object] | None) -> EffectiveRequestPolicy:
+    # The caller may restrict access, but must not override the configured tenant policy.
+    restrictions: Final = {
+        k: v
+        for k, v in (metadata or {}).items()
+        if k in ("privacy_policy", "request_privacy_policy", "app_privacy_policy")
+    }
+    return evaluate_policy_intersection({"metadata": restrictions}, cfg)
+
+
+def vision_categories(kinds: tuple[str, ...]) -> Mapping[str, str]:
+    return {c: k for c, k in _ENTITIES.items() if c not in ("TERM", "OTHER_IP") and k in kinds}
+
+
+def managed_pages(
+    inputs: tuple[tuple[bytes, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    metadata: Mapping[str, object] | None,
+    deadline: float,
+) -> tuple[Page, ...]:
+    cfg: Final = gateway_detector().config
+    vision: Final = cfg.attachment_vision
+    if not vision:
+        raise HTTPException(503, "attachment_vision_unavailable")
+    tier: Final = managed_tier(cfg, metadata)
+    enabled: Final = policy.enabled("attachment", prefs)
+    terms: Final = _terms(policy, enabled)
+    categories: Final = vision_categories(
+        tuple(k for c, k in _ENTITIES.items() if policy.mode(c) == "block" or (enabled and policy.mode(c) != "off"))
+    )
+
+    def check(text: str) -> tuple[SpanTuple, ...]:
+        hits: Final = _matches(
+            text, policy, enabled, terms, tuple(iter_execution_secret_candidates(text)), ((0, len(text)),)
+        )
+        if any(m.action == "block" for m in hits):
+            raise HTTPException(403, "privacy_blocked")
+        return ()
+
+    constraints: Final = extract_privacy_constraints({"metadata": metadata or {}}, cfg)
+    restricted: Final = tier.local_only or tier.no_retention or restrict_external(cfg, constraints)
+    return prepare_pages(vision, inputs, categories, check, restricted=restricted, deadline=deadline)
+
+
 def protect(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1066,13 +1126,7 @@ def protect(
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
-    # The caller may restrict access, but must not override the configured tenant policy.
-    restrictions: Final = {
-        k: v
-        for k, v in (metadata or {}).items()
-        if k in ("privacy_policy", "request_privacy_policy", "app_privacy_policy")
-    }
-    tier: Final = evaluate_policy_intersection({"metadata": restrictions}, cfg)
+    tier: Final = managed_tier(cfg, metadata)
     scan: Final = context or ScanContext()
     with remote_analysis_budget(cfg):
         spans: Final = _scan_with_files(
@@ -1136,6 +1190,7 @@ def protect(
         cfg,
         originals(),
         segments(),
+        visual=bool(scan.visual),
         alias_scope=f"{session.digest}:{tier.policy_version}" if session and session.digest else unscoped,
         alias_cache=session.cache if session and session.digest and not (cfg.local_only or tier.local_only) else None,
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import ConfigDict, Field
@@ -59,6 +60,11 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
         default=None,
         description="Policy for standalone images and non-text parts when PII replacement is active.",
     )
+    attachment_vision: Mapping[str, object] | None = Field(
+        default=None, repr=False, description="Opt-in Qwen page recognition with verified local RapidOCR redaction."
+    )
+    image_font: str | None = Field(default=None, description="TrueType font for image pseudonyms.")
+    image_max_bytes: int | None = Field(default=None, gt=0, description="Maximum decoded image bytes.")
     ocr_engine: Literal["auto", "rapidocr", "tesseract"] | None = Field(
         default=None,
         description="OCR engine selection for image redaction.",

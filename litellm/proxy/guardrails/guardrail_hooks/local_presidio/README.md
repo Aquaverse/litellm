@@ -28,3 +28,40 @@ Authentication failures, redirects, invalid results and explicit `analysis_busy`
 The standard proxy masks recognized credentials locally before remote detection. A credential discovered only after this step stops the call before the gateway saves a session mapping. Extracted PDF and OCR text with credentials also stops the call. Managed chat defaults to blocking credentials and treats a replacement request for a secret as irreversible masking.
 
 Managed chat uses `ORGANIZATION` for organizations and `DATE_OF_BIRTH` for both birth date labels, including `DE_BIRTHDATE`. If the gateway sets an explicit `entities` list, include these three labels and `API_KEY`, `SECRET` and `OTP`. Omitting the list uses the configured defaults.
+
+## Optional Qwen and RapidOCR attachment processing
+
+Install the pinned [attachment dependencies](../../../management_endpoints/askpepio/requirements-attachments.txt) and a CJK TrueType font in each proxy worker image. The guardrail loads RapidOCR on the first protected page. Detection, classification and recognition each use two intra-op threads and one inter-op thread. Both entry points share a single OCR execution lock per worker. The text analyzer stays on its existing route.
+
+Merge these fields into the guardrail's existing `litellm_params` only on deployments authorized to send **unredacted page pixels** to the Beijing endpoint. Keep prompt logging, spend-log payloads and payload tracing disabled. Set `PII_VISION_API_KEY` through the deployment secret manager. Omitting `attachment_vision` or setting `enabled` to `false` keeps the legacy attachment processor.
+
+```yaml
+non_text_policy: redact
+doc_image_policy: redact
+retain_business_payload_in_logs: false
+attachment_vision:
+  enabled: true
+  model: qwen3.8-27b
+  base_url: https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1
+  api_key: os.environ/PII_VISION_API_KEY
+  endpoint_scope: external
+  allow_external_pages: true
+  pdf_output: page_images
+  concurrency: 2
+  page_timeout_seconds: 30
+  request_deadline_seconds: 90
+  rapidocr:
+    intra_op_num_threads: 2
+    inter_op_num_threads: 1
+    return_word_box: true
+```
+
+For an internal OpenAI-compatible deployment, use `endpoint_scope: internal`, `allow_external_pages: false`, a private service URL and dedicated credentials. Supported host forms include private IP addresses, localhost and names ending in `.internal` or `.svc.cluster.local`. Enforce private DNS and outbound firewall rules in the deployment. No automatic cloud fallback is performed. External processing is blocked under local-only or no-retention constraints. If recipient or region allowlists are configured they must also permit `qwen3.8-27b` and `cn-beijing` respectively.
+
+Use an image-capable downstream deployment. The gateway accepts inline base64 images and PDFs, emits PNGs in page order with generic attachment labels and discards original filenames. Each Qwen call receives one normalized page and fixed classification instructions. The local preflight can miss secrets. Only enable this route when raw document processing is authorized. A page that cannot be read, aligned, rendered or verified blocks the request. The feature protects visible text. Faces, signatures, barcodes and generated binary responses require separate controls.
+
+Run the synthetic regression suite with the attachment dependencies installed.
+
+```sh
+python -m pytest -q tests/unit/proxy/guardrails/guardrail_hooks/test_local_presidio_vision.py
+```

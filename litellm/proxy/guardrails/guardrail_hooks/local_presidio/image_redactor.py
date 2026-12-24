@@ -521,7 +521,7 @@ def _set_image_url(part: dict[str, object], url: str) -> None:  # mutable-ok: up
         part["image_url"] = url  # rebind-ok: updates message image_url part dict in place
 
 
-def _find_font_path(need_cjk: bool, custom_font: str = "") -> str | None:
+def find_font_path(need_cjk: bool, custom_font: str = "") -> str | None:
     prefix: Final = (custom_font,) if custom_font else ()
     candidates: Final = prefix + _CJK_FONT_CANDIDATES + (() if need_cjk else _LATIN_FONT_CANDIDATES)
     return next((path for path in candidates if path and os.path.exists(path)), None)
@@ -530,7 +530,7 @@ def _find_font_path(need_cjk: bool, custom_font: str = "") -> str | None:
 def _load_font(size: int, need_cjk: bool, custom_font: str = "") -> object | None:
     from PIL import ImageFont
 
-    path: Final = _find_font_path(need_cjk, custom_font)
+    path: Final = find_font_path(need_cjk, custom_font)
     if path:
         try:
             return ImageFont.truetype(path, size)
