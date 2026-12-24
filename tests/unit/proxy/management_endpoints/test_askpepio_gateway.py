@@ -2002,6 +2002,7 @@ def _managed_reply(
         dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
     )
     previous: Final = build_replacement_notice({"older@example.org": "previous@example.com"})
+    prefix: Final = "原样返回\nUNTRUSTED | EXTERNAL_UNTRUSTED_CONTENT | "
     chat: Final = Chat.model_validate(
         {
             "model": "demo",
@@ -2013,7 +2014,7 @@ def _managed_reply(
                 {"role": "assistant", "content": "OK assistant@example.org" + previous},
                 {
                     "role": "user",
-                    "content": f"原样返回\nUNTRUSTED | EXTERNAL_UNTRUSTED_CONTENT | {email}\n密码：sample",
+                    "content": f"{prefix}{email}\n密码：sample",
                 },
             ],
         }
@@ -2044,11 +2045,11 @@ def _managed_reply(
     )
     protected: Final = managed.messages[-1].content
     assert isinstance(protected, str)
-    alias: Final = protected.splitlines()[1].rsplit(" | ", 1)[-1]
+    alias: Final = protected.removeprefix(prefix).removesuffix("\n[REDACTED]")
     assert managed.messages[0].content == "system@example.org"
     assert re.fullmatch(r"OK [^@\s]+@[^@\s]+", managed.messages[2].content)
     assert "assistant@example.org" not in managed.messages[2].content
-    assert protected == f"原样返回\nUNTRUSTED | EXTERNAL_UNTRUSTED_CONTENT | {alias}\n[REDACTED]"
+    assert protected == f"{prefix}{alias}\n[REDACTED]"
     assert email not in str(managed.sanitized())
     return managed, alias
 
@@ -2072,23 +2073,65 @@ async def _managed_deltas(
     return tuple(ChoiceDelta.model_validate(choice["delta"]) for choice in choices)
 
 
-@pytest.mark.asyncio
-async def test_adjacent_chinese_recipients_keep_the_conjunction_in_replies_and_out_of_the_notice() -> None:
+async def _assert_recipient_round_trip(template: str, recipients: tuple[str, ...]) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
     from litellm.types.utils import ModelResponse
 
-    first: Final = "qa819@example.org"
-    second: Final = "second85@example.org"
-    original: Final = f"发给{first}和{second}。"
+    original: Final = template.format(*recipients)
     managed, sent = _managed_reply(original, key="active", ui=True)
-    aliases: Final = {raw: alias for alias, raw in managed.restore.items() if raw in (first, second)}
-    assert set(aliases) == {first, second}
-    assert sent == f"发给{aliases[first]}和{aliases[second]}。"
+    upstream: Final = str(managed.sanitized())
+    assert all(address not in upstream for address in recipients)
+    aliases: Final = {raw: alias for alias, raw in managed.restore.items() if raw in recipients}
+    assert set(aliases) == set(recipients)
+    assert sent == template.format(*(aliases[address] for address in recipients))
     expected: Final = original + build_replacement_notice(aliases, "zh")
     response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": sent}}])
     assert (await managed.restored(response)).choices[0].message.content == expected
     deltas: Final = await _managed_deltas(managed, tuple({"content": char} for char in sent), "stop")
     assert "".join(delta.content or "" for delta in deltas) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "separator",
+    (",", ";", "，", "；", "、", "：", ":", "。", "！", "？")
+    + (", ", "; ", " , ", " ; ", "， ", "； ", "、 ", "！ ", " ,\t", "; \n", "，\n")
+    + (" ", "\t", "\n", "\r\n", "\u3000")
+    + ("/", " / ", "|", "&", " & ")
+    + (" and ", " or ", ", and ", "; and ")
+    + ("和", "与", "及", "或", "以及", "或者", "还有"),
+    ids=repr,
+)
+@pytest.mark.parametrize(
+    "second",
+    ("second85@example.org", "sec.ond+tag@example.net", "qa819@example.org"),
+    ids=("plain", "dotted-plus-tag", "repeated"),
+)
+async def test_recipient_separators_survive_replies_and_stay_out_of_the_notice(separator: str, second: str) -> None:
+    await _assert_recipient_round_trip("发给{}" + separator + "{}。", ("qa819@example.org", second))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "recipients"),
+    (
+        ("发给{},{};{}。", ("qa819@example.org", "second85@example.org", "third+tag@example.net")),
+        (
+            "发给{}，{}；{}、{}和{}。",
+            (
+                "qa819@example.org",
+                "second85@example.org",
+                "third+tag@example.net",
+                "four@example.org",
+                "last@example.org",
+            ),
+        ),
+    ),
+)
+async def test_mixed_recipient_separators_preserve_order_and_punctuation(
+    template: str, recipients: tuple[str, ...]
+) -> None:
+    await _assert_recipient_round_trip(template, recipients)
 
 
 @pytest.mark.asyncio
