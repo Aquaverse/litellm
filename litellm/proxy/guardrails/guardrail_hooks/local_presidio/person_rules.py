@@ -117,6 +117,10 @@ _ZH_EXPLICIT_NAME_RE: Final = re.compile(
     r"([\u4e00-\u9fff]{2,4}?)(?=(?:先生|女士|老师|博士|教授|主任|经理|同学)?(?:$|[\s，。！？；：、,.;!?:）)\"”’<]))"
 )
 PAREN_CONTACT_RE: Final = re.compile(r"[(（][ \t]*(?:联系人|收件人|负责人)[ \t]*([\u4e00-\u9fff]{2,4})[ \t]*[)）]")
+_ZH_TITLED_NAME_RE: Final = re.compile(
+    r"(?<!\w)([\u4e00-\u9fff]{2,4}?)(?=(?:先生|女士)"
+    r"(?:$|[\s，。！？；：,.;!?:]|(?:今天|今日|明天|昨天|已|将)?(?:来访|到访|来电|出席|参加|签收|确认|出差)))"
+)
 _ZH_CONTACT_ACTION_RE: Final = re.compile(r"(?:联系|通知)[ \t]*([\u4e00-\u9fff]{2,4}?)(?=确认|核实|处理|跟进)")
 _ZH_NAME_LIST_LABEL: Final = re.compile(r"(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为][ \t]*")
 _ZH_NAME_LIST_JOIN: Final = (
@@ -384,6 +388,9 @@ def find_contextual_chinese_names(text: str) -> Iterator[DetectedEntity]:
         for match in pattern.finditer(text):
             if is_plausible_chinese_name(match[1]):
                 yield DetectedEntity(*match.span(1), "PERSON", 0.95, context_validated=True)
+    for match in _ZH_TITLED_NAME_RE.finditer(text):
+        if is_plausible_chinese_name(match[1]) and match[1] not in BASE_ZH_PERSON_EXCLUDED_WORDS:
+            yield DetectedEntity(*match.span(1), "PERSON", 0.9, context_validated=True)
     for match in _OCR_NAME_RE.finditer(text):
         if _is_ocr_name(match[1]):
             yield DetectedEntity(*match.span(1), "PERSON", 0.95, context_validated=True)
