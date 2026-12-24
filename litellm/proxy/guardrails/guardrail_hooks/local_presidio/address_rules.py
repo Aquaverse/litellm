@@ -101,17 +101,20 @@ _ZH_TWO_CHAR_PLACE: Final = r"(?:小区|大厦|大楼|广场|中心|花园|公�
 _ZH_LONG_PLACE_SUFFIX: Final = rf"(?:中心城|{_ZH_TWO_CHAR_PLACE})"
 _ZH_SHORT_PLACE_SUFFIX: Final = r"[苑村城]"
 _ZH_PLACE_SUFFIX: Final = rf"(?:{_ZH_LONG_PLACE_SUFFIX}|{_ZH_SHORT_PLACE_SUFFIX})"
-_ZH_ADMIN_SUFFIX: Final = r"(?:[省市县]|(?<![小社])区)"
+_ZH_ADMIN_SUFFIX: Final = r"(?:[省市县]|(?<![小社园])区)"
 _ZH_ADDRESS_SEPARATOR: Final = (
     rf"{_ZH_HSPACE}*(?:以及|或者|还有|[和与及或、|&/]|and|or){_ZH_HSPACE}*"
     r"(?:地址[ \t]*[：:][ \t]*)?"
 )
+_ZH_NEXT_ADDRESS: Final = rf"{_ZH_ADDRESS_SEPARATOR}(?={_ZH}{{1,32}}(?:{_ZH_ROAD_SUFFIX}|{_ZH_PLACE_SUFFIX}))"
 _ZH_ADDRESS_JOIN: Final = re.compile(
-    rf"(?:(?<=[号室栋幢座层])|(?<=号院)|(?<=中心城)|(?<={_ZH_TWO_CHAR_PLACE})"
+    rf"(?:(?<=[号室栋幢座层])|(?<=\d{{3}})|(?<=号院)|(?<=中心城)|(?<={_ZH_TWO_CHAR_PLACE})"
     rf"|(?<={_ZH_SHORT_ROAD_SUFFIX})|(?<={_ZH_LONG_ROAD_SUFFIX}))"
-    rf"{_ZH_ADDRESS_SEPARATOR}(?={_ZH}{{1,32}}(?:{_ZH_ROAD_SUFFIX}|{_ZH_PLACE_SUFFIX}))"
-    rf"|(?<=[省市区县]){_ZH_ADDRESS_SEPARATOR}(?=(?:(?![省市区县]){_ZH}){{2,8}}{_ZH_ADMIN_SUFFIX})"
+    rf"{_ZH_NEXT_ADDRESS}"
+    rf"|(?<=[省市区县]){_ZH_ADDRESS_SEPARATOR}(?=(?:(?![省市区县]){_ZH}){{2,8}}(?P<admin>{_ZH_ADMIN_SUFFIX}))"
 )
+_ZH_STREET_END: Final = re.compile(rf"{_ZH_ROAD_SUFFIX}(?:{_ZH_NUMBER})?$")
+_ZH_ATTACHED_PLACE: Final = re.compile(rf"(?:(?!{_ZH_ROAD_SUFFIX}|{_ZH_ADMIN_SUFFIX}){_ZH}){{2,10}}{_ZH_PLACE_SUFFIX}")
 _ZH_PLACE: Final = rf"(?:{_ZH}{{2,10}}{_ZH_PLACE_SUFFIX})"
 _ZH_SPACED_PLACE: Final = rf"(?:{_ZH}{{2,10}}{_ZH_GAP}{_ZH_LONG_PLACE_SUFFIX}|{_ZH}{{2,10}}{_ZH_SHORT_PLACE_SUFFIX})"
 _ZH_BUILDING: Final = (
@@ -121,7 +124,7 @@ _ZH_BUILDING: Final = (
     rf"|{_ZH_GAP}\d{{1,2}}{_ZH_GAP}单元(?:{_ZH_GAP}\d{{1,5}}{_ZH_GAP}(?:室|号房))?)"
 )
 _ZH_UNIT_ROOM_RE: Final = re.compile(
-    rf"(?<=单元){_ZH_GAP}\d{{3,4}}(?=$|[\s，。！？；、,;!?）)\"”’]|[.](?!\d)|即可|请|收件)"
+    rf"(?<=单元){_ZH_GAP}\d{{3,4}}(?=$|[\s，。！？；、,;!?）)\"”’]|[.](?!\d)|即可|请|收件|{_ZH_NEXT_ADDRESS})"
 )
 
 _EN_STREET_WORD: Final = r"(?:Street|Avenue|Road|Boulevard|Lane|Drive|Court|Way|Place|Terrace|Highway|Parkway)"
@@ -234,7 +237,8 @@ _ADDRESS_GROUPS: Final = (
     (re.compile(r"\d"), _NUMBERED_ADDRESS_PATTERNS),
 )
 
-_ZH_ADDRESS_LEADING_NOISE: Final = "在于到去从往住的是与及或位我你他她它这那哪条讨论研究分析"
+_ZH_ADDRESS_LEADING_NOISE: Final = "在于到去从往住的是或位我你他她它这那哪条讨论研究分析"
+_ZH_ADDRESS_LABEL: Final = re.compile(r"地址[为是]")
 _ZH_ADDRESS_HARD_SIGNAL: Final = re.compile(
     r"\d|号院|号楼|单元|室|小区|大厦|大楼|广场|花园|公寓|家园|园区|商场|苑|村|城"
 )
@@ -322,9 +326,11 @@ def trim_address_span(
     end: int,
     extra_excluded: AbstractSet[str] = frozenset(),
 ) -> tuple[int, int]:
-    head: Final = text[start : min(end, start + 8)]
+    label: Final = _ZH_ADDRESS_LABEL.search(text, max(0, start - 2), min(end, start + 8))
+    lead: Final = label.end() if label else start
+    head: Final = text[lead : min(end, start + 8)]
     cut: Final = max((head.rfind(ch) for ch in _ZH_ADDRESS_LEADING_NOISE), default=-1)
-    raw_after_noise: Final = start + cut + 1 if cut >= 0 and _has_cjk(head) else start
+    raw_after_noise: Final = lead + cut + 1
     after_noise = raw_after_noise  # rebind-ok: advances past leading horizontal whitespace
     while after_noise < end and text[after_noise] in " \t\u00a0\u3000":
         after_noise += 1
@@ -371,10 +377,26 @@ def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
                     )
 
 
+def _continues_address(text: str, start: int, end: int, join: re.Match[str]) -> bool:
+    boundary: Final = join.start()
+    if text[boundary - 1].isdigit():
+        return not _ZH_UNIT_ROOM_RE.search(text, max(0, boundary - 6), boundary)
+    if join[0] not in ("和", "与", "及") or text[join.end()] in "和与及":
+        return False
+    if admin := join["admin"]:
+        if text[join.end() : join.start("admin")] in _ALL_CN_ALIASES:
+            return False
+        if text.endswith(("省", "自治区", "特别行政区"), start, boundary):
+            return admin in "市区县"
+        return text.endswith("市", start, boundary) and admin in "区县"
+    return bool(_ZH_STREET_END.search(text, start, boundary) and _ZH_ATTACHED_PLACE.match(text, boundary, end))
+
+
 def split_address_list(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
-    # Require address features on both sides so names such as 和平区 keep their first character.
     cursor = start  # rebind-ok: advance over the separators without changing source offsets
     for join in _ZH_ADDRESS_JOIN.finditer(text, start, end):
+        if _continues_address(text, cursor, end, join):
+            continue
         if cursor < join.start():
             yield cursor, join.start()
         cursor = join.end()
