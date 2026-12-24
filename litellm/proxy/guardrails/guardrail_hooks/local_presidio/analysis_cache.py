@@ -50,6 +50,11 @@ class OnnxAnalysis:
     def pending(self) -> bool:
         return self.cached is None and self.prefetched is None
 
+    @property
+    def address_ranges(self) -> frozenset[tuple[int, int]]:
+        rows: Final = self.cached if self.cached is not None else self.completed or ()
+        return frozenset((row.start, row.end) for row in rows if row.entity_type == "STREET_ADDRESS")
+
     def record(self, entities: tuple[DetectedEntity, ...]) -> None:
         self.completed = entities
 

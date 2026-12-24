@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
-from .address_rules import find_addresses, trim_address_span
+from .address_rules import find_addresses, is_non_address_word, trim_address_span
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .config import (
     DEFAULT_PII_ENTITIES,
@@ -2078,8 +2078,13 @@ class PiiDetector:
         text: str,
         *,
         german_document: bool,
+        remote_addresses: frozenset[tuple[int, int]],
     ) -> DetectedEntity | None:
         if res.entity_type == "STREET_ADDRESS":
+            if (res.start, res.end) in remote_addresses and CJK_CHAR_RE.search(text, res.start, res.end):
+                if is_non_address_word(text, res.start, res.end, self._config.extra_zh_address_excluded_words):
+                    return None
+                return res
             addr_start, addr_end = trim_address_span(
                 text, res.start, res.end, self._config.extra_zh_address_excluded_words
             )
@@ -2110,6 +2115,7 @@ class PiiDetector:
         german_document: bool,
         german_person: bool,
         excluded_words: AbstractSet[str],
+        remote_addresses: frozenset[tuple[int, int]],
     ) -> DetectedEntity | None:
         cfg: Final = self._config
         if res.entity_type == "CN_ID_CARD" and not cfg.detect_cn_id:
@@ -2137,7 +2143,9 @@ class PiiDetector:
         if after_person is None:
             return None
 
-        narrowed: Final = self._narrow_address_or_birthdate(after_person, text, german_document=german_document)
+        narrowed: Final = self._narrow_address_or_birthdate(
+            after_person, text, german_document=german_document, remote_addresses=remote_addresses
+        )
         if narrowed is None:
             return None
 
@@ -2225,11 +2233,11 @@ class PiiDetector:
         return analysis.completed
 
     def detect_managed_spans(self, text: str, analysis: OnnxAnalysis | None = None) -> tuple[SpanTuple, ...]:
-        _, spans = self._detect(text, analysis, name_lines=True)
+        _, spans = self._detect(text, analysis or OnnxAnalysis(), managed=True)
         return spans
 
     def _detect(
-        self, text: str, analysis: OnnxAnalysis | None, *, name_lines: bool = False
+        self, text: str, analysis: OnnxAnalysis | None, *, managed: bool = False
     ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
         detected_lang: Final = detect_language(text)
@@ -2248,7 +2256,7 @@ class PiiDetector:
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
-        collected.extend(_local_contact_candidates(text, cfg, name_lines=name_lines, is_remote=is_remote_engine))
+        collected.extend(_local_contact_candidates(text, cfg, name_lines=managed, is_remote=is_remote_engine))
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:
@@ -2331,6 +2339,7 @@ class PiiDetector:
                     break
             trimmed_addresses.append(DetectedEntity(new_start, res.end, res.entity_type, res.score))
 
+        remote_addresses: Final = analysis.address_ranges if managed and analysis else frozenset[tuple[int, int]]()
         filtered: Final[list[DetectedEntity]] = []  # mutable-ok: accumulates validated entities
         for res in trimmed_addresses:
             kept = self._filter_entity(
@@ -2339,6 +2348,7 @@ class PiiDetector:
                 german_document=german_doc,
                 german_person=german_person,
                 excluded_words=excluded_words,
+                remote_addresses=remote_addresses,
             )
             if kept is not None:
                 filtered.append(kept)
