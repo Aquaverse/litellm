@@ -48,6 +48,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
     PiiDetector,
     RegexFallbackAnalyzer,
     RemotePresidioOnnxAnalyzer,
+    normalize_spans,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import (
@@ -3184,7 +3185,9 @@ async def test_onnx_history_reuses_only_unchanged_user_and_tool_segments_across_
         assert "Alice Woods" not in messages[1]["content"]
 
     await turn("a", "one", "Contact Alice Woods", "First question")
-    assert len(observed) == 3
+    assert len(observed) == 2
+    assert "Contact Alice Woods" in observed
+    assert any(text.endswith("\n\nFirst question") for text in observed)
     observed.clear()
     await turn("a", "one", "Contact Alice Woods", "Second question")
     assert observed == ["Second question"]
@@ -3194,7 +3197,8 @@ async def test_onnx_history_reuses_only_unchanged_user_and_tool_segments_across_
     observed.clear()
     await turn("a", "two", "Contact Alice Woods", "First question")
     await turn("b", "one", "Contact Alice Woods", "First question")
-    assert len(observed) == 6
+    assert len(observed) == 4
+    assert observed.count("Contact Alice Woods") == 2
 
 
 @pytest.mark.asyncio
@@ -3898,7 +3902,7 @@ async def test_onnx_sees_only_business_values_and_reuses_unchanged_messages() ->
 
         await turn("generated preface", "first city")
         assert sorted(sent) == sorted(
-            ("Ask Alice Woods", "Reply for Alice Woods", "Alice Woods", "first city", "result")
+            ("Ask Alice Woods\n\nReply for Alice Woods", "Alice Woods", "first city", "result")
         )
         sent.clear()
         await turn("different preface", "second city")
@@ -3945,7 +3949,7 @@ async def test_responses_and_anthropic_send_only_visible_text_and_tool_data() ->
                 "extra_body": {"description": "hidden"},
             },
         )
-        assert sorted(sent) == ["owner", "question", "reply", "result"]
+        assert sorted(sent) == ["owner", "question\n\nreply", "result"]
         sent.clear()
         await guard.async_pre_call_hook(
             call_type="anthropic_messages",
@@ -3965,3 +3969,83 @@ async def test_responses_and_anthropic_send_only_visible_text_and_tool_data() ->
             },
         )
         assert sorted(sent) == ["checking", "output", "recipient"]
+
+
+@pytest.mark.parametrize("marker", ("[REDACTED]", "[REDACTED:PASSWORD]"))
+def test_address_spans_leave_existing_markers_intact(marker: str) -> None:
+    address: Final = "示例路测试小区3栋2单元501"
+    text: Final = marker + address
+    hit: Final = DetectedEntity(len(marker) - 1, len(text), "STREET_ADDRESS", 0.9)
+    spans: Final = normalize_spans(text, (hit,))
+    assert spans == ((len(marker), len(text), "STREET_ADDRESS", 0.9),)
+    session: Final = ConversationAnonymizer()
+    session.register(text, ((hit.start, hit.end, hit.entity_type, hit.score),), "zh")
+    session.register(text, spans, "zh")
+    masked: Final = session.replace(text, spans)
+    assert masked.startswith(marker) and address not in masked
+    assert session.replace(text) == masked
+    assert restore_sensitive_text(masked, session.restore_map()) == text
+    both: Final = address + marker + address
+    crossing: Final = DetectedEntity(0, len(both), "STREET_ADDRESS", 0.9)
+    assert tuple(both[left:right] for left, right, _, _ in normalize_spans(both, (crossing,))) == (address, address)
+
+
+def test_oauth_prefix_is_not_an_organization_or_a_literal_alias() -> None:
+    text: Final = "OA 使用 OAuth 或 oauth2.0"
+    hits: Final = tuple(DetectedEntity(m.start(), m.end(), "ORGANIZATION", 0.9) for m in re.finditer("(?i)oa", text))
+    spans: Final = normalize_spans(text, hits)
+    assert spans == ((0, 2, "ORGANIZATION", 0.9),)
+    session: Final = ConversationAnonymizer()
+    session.register(text, spans, "en")
+    assert session.replace(text, spans).endswith(text[2:])
+    assert not session.replace(text).startswith("OA ")
+
+
+@pytest.mark.asyncio
+async def test_packed_dialogue_rechecks_ambiguous_rows_and_keeps_tool_cache_separate() -> None:
+    sent: Final[list[str]] = []  # mutable-ok: capture analyzer requests
+    first: Final = "Ask Alice Woods"
+    second: Final = "Follow up"
+    third: Final = "Review " + "x" * 228
+    fourth: Final = "Check status"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        text: Final = str(json.loads(request.content)["text"])
+        sent.append(text)
+        if text.startswith(first):
+            return httpx.Response(200, json=[dict(entity_type="PERSON", start=4, end=len(text), score=0.95)])
+        return httpx.Response(200, json=[])
+
+    cfg: Final = LocalPresidioConfig(
+        pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.org", remote_analyzer_chunk_chars=256
+    )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url, http_client=HTTPHandler(client=client), max_chunk_chars=256
+                ),
+                semantic_classifier=_StubSemanticClassifier(),
+            ),
+        )
+        auth: Final = UserAPIKeyAuth(team_id="test")
+        for repeat in (False, True):
+            messages: Final = [
+                {"role": "user", "content": first},
+                {"role": "assistant", "content": second},
+                {"role": "user", "content": third},
+                {"role": "assistant", "content": fourth},
+            ]
+            await guard.async_pre_call_hook(user_api_key_dict=auth, data={"session_id": "chat", "messages": messages})
+            assert "Alice Woods" not in messages[0]["content"]
+            assert messages[1]["content"] == second
+            assert sorted(sent) == (
+                [] if repeat else sorted((first, second, first + "\n\n" + second, third + "\n\n" + fourth))
+            )
+            sent.clear()
+        await guard.async_pre_call_hook(
+            user_api_key_dict=auth,
+            data={"session_id": "chat", "messages": [{"role": "tool", "tool_call_id": "read", "content": fourth}]},
+        )
+        assert sent == [fourth]

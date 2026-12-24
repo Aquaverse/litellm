@@ -270,13 +270,14 @@ def _append_role_text_segment(
     explicit: InputRanges | None,
     segments: list[TextSegment],  # mutable-ok: collects writable message segments
 ) -> None:
+    dialogue: Final = role in ("user", "assistant")
     if not slice_openclaw_user:
-        segments.append(TextSegment(role, text, setter, analyze))
+        segments.append(TextSegment(role, text, setter, analyze, dialogue=dialogue))
         return
     for slice_txt, slice_setter in slice_openclaw_user_text(
         text, setter, force_openclaw=force_openclaw, explicit=explicit
     ):
-        segments.append(TextSegment(role, slice_txt, slice_setter, analyze))
+        segments.append(TextSegment(role, slice_txt, slice_setter, analyze, dialogue=dialogue))
 
 
 def append_content_segments(

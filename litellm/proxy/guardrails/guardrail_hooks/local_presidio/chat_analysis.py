@@ -1,4 +1,4 @@
-"""Packing of opted-in desktop messages for the remote analyzer."""
+"""Packing of dialogue messages for the remote analyzer."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from .recognizers import (
     PiiDetector,
     catalog_metadata_ranges,
 )
+
+SHORT_DIALOGUE_CHARS: Final = 384
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,30 @@ def _unpack(pieces: tuple[_Piece, ...], spans: tuple[DetectedEntity, ...]) -> Ma
     if cursor != len(spans):
         return {}
     return {text: OnnxAnalysis(cached=tuple(hits)) for text, hits in rows.items()}
+
+
+def pack_short_dialogue(texts: tuple[str, ...], detector: PiiDetector) -> Mapping[str, OnnxAnalysis]:
+    limit: Final = min(SHORT_DIALOGUE_CHARS, detector.config.remote_analyzer_chunk_chars)
+    results: Final[dict[str, OnnxAnalysis]] = {}  # mutable-ok: collect unambiguous per-message rows across batches
+    batch: Final[dict[str, str]] = {}  # mutable-ok: bounded batch of uncached dialogue
+    size = 0  # rebind-ok: character count including separators
+
+    def flush() -> None:
+        if len(batch) > 1:
+            rows: Final = dialogue_analyses(batch, detector, None, frozenset())
+            results.update((text, row) for text, row in rows.items() if row.cached is not None)
+        batch.clear()
+
+    for text in texts:
+        if len(text) > limit:
+            continue
+        if batch and size + 2 + len(text) > limit:
+            flush()
+            size = 0
+        size += len(text) + (2 if batch else 0)
+        batch[text] = text
+    flush()
+    return results
 
 
 def dialogue_analyses(

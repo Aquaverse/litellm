@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 InputRanges: TypeAlias = tuple[tuple[int, int], ...]
+
+
+def without_ranges(ranges: InputRanges, excluded: InputRanges) -> Iterator[tuple[int, int]]:
+    for start, end in ranges:
+        cursor = start
+        for left, right in excluded:
+            if left >= end:
+                break
+            if right <= cursor:
+                continue
+            if cursor < left:
+                yield cursor, left
+            cursor = right
+        if cursor < end:
+            yield cursor, end
 
 
 def session_choices(metadata: Mapping[str, object] | None) -> tuple[bool, bool] | None:

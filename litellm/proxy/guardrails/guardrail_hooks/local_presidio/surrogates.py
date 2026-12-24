@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date, timedelta
 from typing import Final
@@ -24,6 +24,7 @@ from .address_rules import (
 )
 from .alias_claims import alias_conflicts
 from .config import LocalPresidioConfig
+from .input_sources import without_ranges
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     CHINESE_SINGLE_SURNAMES,
@@ -56,6 +57,7 @@ from .recognizers import (
     json_value_ranges,
     normalize_spans,
     overlaps_ranges,
+    redaction_ranges,
     resolve_overlaps,
 )
 
@@ -1263,6 +1265,18 @@ class ConversationAnonymizer:
             return compact_addr
         return value
 
+    def _literal_matches(self, text: str, regex: re.Pattern[str]) -> Iterator[re.Match[str]]:
+        markers: Final = redaction_ranges(text)
+        for match in regex.finditer(text):
+            if markers and overlaps_ranges(match.start(), match.end(), markers):
+                kind = self.entity_types.get(self.replacement_key(match[0]))
+                if kind not in IRREVERSIBLE_ENTITY_TYPES:
+                    # An older alias may start with the marker's closing bracket and hide a shorter valid match.
+                    for left, right in without_ranges((match.span(),), markers):
+                        yield from regex.finditer(text, left, right)
+                    continue
+            yield match
+
     def find_replacements(
         self,
         text: str,
@@ -1280,7 +1294,7 @@ class ConversationAnonymizer:
         if regex is not None:
             ranges: Final = json_value_ranges(text)
             metadata_ranges: Final = catalog_metadata_ranges(text)
-            for match in regex.finditer(text):
+            for match in self._literal_matches(text, regex):
                 key = self.replacement_key(match.group(0))
                 entity_type = self.entity_types.get(key)
                 if entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(

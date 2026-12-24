@@ -29,7 +29,7 @@ from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
-from .input_sources import InputRanges, session_choices
+from .input_sources import InputRanges, session_choices, without_ranges
 from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
 from .notices import (
@@ -415,7 +415,7 @@ def _email_ranges(text: str, ranges: InputRanges) -> Iterator[tuple[int, int]]:
             for m in _EMAIL_CONNECTOR.finditer(text, start, end)
             if m["domain"] or _number_ends_at(text, start, m.start())
         )
-        yield from _without_ranges(((start, end),), joins)
+        yield from without_ranges(((start, end),), joins)
 
 
 def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
@@ -872,24 +872,9 @@ def _scan(
     return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
 
-def _without_ranges(ranges: InputRanges, excluded: InputRanges) -> Iterator[tuple[int, int]]:
-    for start, end in ranges:
-        cursor = start
-        for left, right in excluded:
-            if left >= end:
-                break
-            if right <= cursor:
-                continue
-            if cursor < left:
-                yield cursor, left
-            cursor = right
-        if cursor < end:
-            yield cursor, end
-
-
 def _inline_files(text: str, direct: InputRanges) -> Iterator[re.Match[str]]:
     # A pasted opening tag must not consume the rest of the user's input or an appended attachment.
-    for start, end in _without_ranges(((0, len(text)),), direct):
+    for start, end in without_ranges(((0, len(text)),), direct):
         yield from DESKTOP_FILE_RE.finditer(text, start, end)
 
 
@@ -979,7 +964,7 @@ def _scan_with_files(
     )
     windows: Final = {
         **ranges,
-        **{i: tuple(_without_ranges(ranges.get(i, ((0, len(parts[i][1])),)), files)) for i, files in excluded.items()},
+        **{i: tuple(without_ranges(ranges.get(i, ((0, len(parts[i][1])),)), files)) for i, files in excluded.items()},
     }
     model_windows: Final = {
         **model_ranges,

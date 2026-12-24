@@ -54,6 +54,7 @@ class TextSegment:
     spans: tuple[SpanTuple, ...] = ()
     msg_index: int = -1
     field_path: str = ""
+    dialogue: bool = False
 
 
 @dataclass(frozen=True, slots=True)

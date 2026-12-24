@@ -39,6 +39,7 @@ from .config import (
     LocalPresidioConfig,
 )
 from .errors import DetectorExecutionError
+from .input_sources import InputRanges, without_ranges
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     BASE_ZH_PERSON_EXCLUDED_WORDS,
@@ -86,6 +87,8 @@ from .person_rules import (
     supplemental_chinese_names,
 )
 
+_REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
+_OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
 _REDACTION_MARKERS: Final = frozenset(f"[REDACTED:{kind}]" for kind in IRREVERSIBLE_ENTITY_TYPES)
 HORIZONTAL_WHITESPACE: Final = r"[ \t\u00a0\u202f]+"
 HORIZONTAL_WHITESPACE_RE: Final = re.compile(HORIZONTAL_WHITESPACE)
@@ -640,11 +643,17 @@ def overlaps_ranges(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> 
     return any(start < right and end > left for left, right in ranges)
 
 
+def redaction_ranges(text: str) -> InputRanges:
+    return tuple(m.span() for m in _REDACTION_RE.finditer(text))
+
+
 def is_non_entity_label(text: str, start: int, end: int, value: str) -> bool:
     label: Final = value.strip(" \t:：")
     if label in {"方式", "联系方式"} and text[max(0, start - 2) : end].endswith("联系方式"):
         return True
     if label.strip("<>") in NER_NON_ENTITY_LABELS:
+        return True
+    if label == "oa" and _OAUTH_RE.match(text, start):
         return True
     if label == "google" and _GOOGLE_SERVICE_CONTEXT_RE.match(text, end, end + 40):
         return True
@@ -769,9 +778,10 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
     spans: Final[list[SpanTuple]] = []  # mutable-ok: local accumulator converted immediately to tuple
     ranges: Final = json_value_ranges(text)
     metadata_ranges: Final = catalog_metadata_ranges(text)
+    markers: Final = redaction_ranges(text)
     irreversible_ranges: Final = (
         *((res.start, res.end) for res in results if res.entity_type in IRREVERSIBLE_ENTITY_TYPES),
-        *(match.span() for match in re.finditer(r"\[REDACTED:[A-Z_]+\]", text)),
+        *((left, right) for left, right in markers if text.startswith("[REDACTED:", left)),
     )
     for res in results:
         if res.entity_type in FREEFORM_PII_TYPES and is_non_entity_label(
@@ -782,25 +792,25 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
             continue
         if res.entity_type == "URL" and overlaps_ranges(res.start, res.end, irreversible_ranges):
             continue
-        start = res.start
-        end = res.end
-        while start < end and text[start].isspace():
-            start += 1
-        while end > start and text[end - 1].isspace():
-            end -= 1
-        if start >= end:
-            continue
-        # A remote recognizer can flag a placeholder in an assignment such as MY_APP_TOKEN=...
-        if res.entity_type in IRREVERSIBLE_ENTITY_TYPES and text[start:end] in _REDACTION_MARKERS:
-            continue
-        if res.entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(start, end, metadata_ranges):
-            continue
-        if res.entity_type in FREEFORM_PII_TYPES and not freeform_span_in_field(text, start, end, ranges):
-            continue
-        key = (start, end, res.entity_type)
-        if key not in seen:
-            seen.add(key)
-            spans.append((start, end, res.entity_type, float(res.score)))
+        excluded = markers if res.entity_type in FREEFORM_PII_TYPES else ()
+        for start, end in without_ranges(((res.start, res.end),), excluded):
+            while start < end and text[start].isspace():
+                start += 1
+            while end > start and text[end - 1].isspace():
+                end -= 1
+            if start >= end:
+                continue
+            # A remote recognizer can flag a placeholder in an assignment such as MY_APP_TOKEN=...
+            if res.entity_type in IRREVERSIBLE_ENTITY_TYPES and text[start:end] in _REDACTION_MARKERS:
+                continue
+            if res.entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(start, end, metadata_ranges):
+                continue
+            if res.entity_type in FREEFORM_PII_TYPES and not freeform_span_in_field(text, start, end, ranges):
+                continue
+            key = (start, end, res.entity_type)
+            if key not in seen:
+                seen.add(key)
+                spans.append((start, end, res.entity_type, float(res.score)))
     return tuple(spans)
 
 

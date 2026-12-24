@@ -18,6 +18,7 @@ from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 from .config import LocalPresidioConfig
 from .models import DetectedEntity
 
+_PACKED_SUFFIX: Final = ":chat:v1"
 _RESULT: Final = TypeAdapter(tuple[float, tuple[DetectedEntity, ...]])
 
 
@@ -128,12 +129,18 @@ class AnalysisCache:
 
         return OnnxAnalysis(cached=entities) if time.time() < expires else OnnxAnalysis()
 
-    async def load(self, texts: Sequence[str]) -> Mapping[str, OnnxAnalysis]:
-        keys: Final = [self.cache_key(text) for text in texts]
+    async def load(self, texts: Sequence[str], *, dialogue: frozenset[str] = frozenset()) -> Mapping[str, OnnxAnalysis]:
+        standalone: Final = {text: self.cache_key(text) for text in texts}
+        packed: Final = {text: key + _PACKED_SUFFIX for text, key in standalone.items() if text in dialogue}
+        keys: Final = [*standalone.values(), *packed.values()]
         values: Final = await self._cache.async_batch_get_cache(keys=keys, throttle_redis=False)
         if values is None or len(values) != len(keys):
             return {text: OnnxAnalysis() for text in texts}
-        return {text: self._read(key, value) for text, key, value in zip(texts, keys, values, strict=True)}
+        rows: Final = {key: self._read(key, value) for key, value in zip(keys, values, strict=True)}
+        return {
+            text: rows[key] if rows[key].cached is not None or text not in packed else rows[packed[text]]
+            for text, key in standalone.items()
+        }
 
     def _encode(self, key: str, entities: tuple[DetectedEntity, ...]) -> str:
         payload: Final = _RESULT.dump_json((time.time() + self._ttl, entities)).decode()
@@ -163,6 +170,6 @@ class AnalysisCache:
         cache: Final = require_attributes(self._backend, _SyncCache, "get_cache", "set_cache")
         cache.set_cache(key=key, value={"signed": self._encode(key, entities)}, ttl=self._ttl)
 
-    async def save(self, text: str, entities: tuple[DetectedEntity, ...]) -> None:
-        key: Final = self.cache_key(text)
+    async def save(self, text: str, entities: tuple[DetectedEntity, ...], *, packed: bool = False) -> None:
+        key: Final = self.cache_key(text) + (_PACKED_SUFFIX if packed else "")
         await self._cache.async_set_cache(key=key, value=self._encode(key, entities), ttl=self._ttl)

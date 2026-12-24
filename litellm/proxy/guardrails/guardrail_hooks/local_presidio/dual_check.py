@@ -16,8 +16,10 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
+from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .chat_analysis import SHORT_DIALOGUE_CHARS, pack_short_dialogue
 from .config import LocalPresidioConfig
 from .errors import (
     DetectorExecutionError,
@@ -677,7 +679,20 @@ class DualCheckEngine:
         unique_texts: Final = tuple(dict.fromkeys(seg.text for seg in segments if seg.analyze and seg.text.strip()))
         if not unique_texts:
             return {}
-        analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
+        separate: Final = frozenset(seg.text for seg in segments if seg.analyze and not seg.dialogue)
+        limit: Final = min(SHORT_DIALOGUE_CHARS, self._config.remote_analyzer_chunk_chars)
+        dialogue: Final = frozenset(
+            txt
+            for txt in unique_texts
+            if self._config.remote_analyzer_url
+            and txt not in separate
+            and len(txt) <= limit
+            and all(isinstance(part, str) for part in analysis_parts(txt))
+        )
+        analyses: Final[Mapping[str, OnnxAnalysis]] = (
+            await history.load(unique_texts, dialogue=dialogue) if history else {}
+        )
+        cold: Final = tuple(txt for txt in unique_texts if txt in dialogue and (not history or analyses[txt].pending))
 
         async def detect(
             txt: str, analysis: OnnxAnalysis | None
@@ -693,6 +708,12 @@ class DualCheckEngine:
             return txt, res
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
+            if txt in packed:
+                row: Final = packed[txt]
+                _, (lang, spans, _) = await detect(txt, row)
+                if history and row.cached is not None and len(row.cached) <= 128:
+                    await history.save(txt, row.cached, packed=True)
+                return txt, (lang, spans, False)
             if history is None or analyses[txt].cached is not None:
                 return await detect(txt, analyses.get(txt))
             # A common first message should not serialize independent continuations.
@@ -704,6 +725,9 @@ class DualCheckEngine:
 
         results: Final[dict[str, tuple[str, tuple[SpanTuple, ...], bool]]] = {}  # mutable-ok: bounded detector batches
         try:
+            packed: Final[Mapping[str, OnnxAnalysis]] = (
+                await asyncio.to_thread(pack_short_dialogue, cold, self._detector) if len(cold) > 1 else {}
+            )
             for start in range(0, len(unique_texts), _SEGMENT_INSPECT_CONCURRENCY):
                 batch = unique_texts[start : start + _SEGMENT_INSPECT_CONCURRENCY]
                 tasks = tuple(asyncio.create_task(_run_one(txt)) for txt in batch)
