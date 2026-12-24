@@ -16,8 +16,9 @@ from pydantic import BaseModel, ConfigDict
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RemotePresidioOnnxAnalyzer
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState, restore_sensitive_text
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
 from litellm.proxy.management_endpoints.askpepio.gateway_policy import Keyword, Privacy
@@ -25,6 +26,7 @@ from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat
 
 _URL: Final = "https://analyzer.example.org"
 _LABEL: Final = "Alice Woods"
+_ADDRESS: Final = "北京市朝阳区幸福花园和美苑3栋"
 _PROMPT: Final = "Runtime: name=Demo | agent=main | session=agent:main:qa | channel=webchat"
 
 
@@ -34,17 +36,24 @@ class _Payload(BaseModel):
 
 
 def _analyze_entity(kind: str, value: str, policy: Privacy, prefix: str = "") -> privacy.Protection:
+    return _analyze_entities(kind, prefix + value, (value,), policy)
+
+
+def _analyze_entities(kind: str, source: str, values: tuple[str, ...], policy: Privacy) -> privacy.Protection:
     def respond(request: httpx.Request) -> httpx.Response:
         text: Final = _Payload.model_validate_json(request.content).text
-        start: Final = text.index(value)
-        return httpx.Response(200, json=[dict(start=start, end=start + len(value), entity_type=kind, score=0.96)])
+        hits: Final = [
+            dict(start=text.index(value), end=text.index(value) + len(value), entity_type=kind, score=0.96)
+            for value in values
+        ]
+        return httpx.Response(200, json=hits)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         detector: Final = PiiDetector(
             LocalPresidioConfig(remote_analyzer_url=_URL, scope_hash_key=os.urandom(32)),
             analyzer=RemotePresidioOnnxAnalyzer(base_url=_URL, http_client=HTTPHandler(client=client)),
         )
-        return privacy.protect((("attachment", prefix + value),), policy, privacy.Preferences(), detector=detector)
+        return privacy.protect((("attachment", source),), policy, privacy.Preferences(), detector=detector)
 
 
 @pytest.mark.parametrize(
@@ -92,6 +101,62 @@ def test_remote_span_cannot_merge_two_independently_recognized_contacts(
     assert restore_sensitive_text(result.texts[0], result.restore) == prefix + value
 
 
+@pytest.mark.parametrize("prefix", ("地址：", "地址为"))
+@pytest.mark.parametrize(
+    "address",
+    (
+        _ADDRESS,
+        "上海市春风花园与悦小区3栋",
+        "上海市幸福花园及第公寓2栋",
+        "上海市我爱我家花园3栋",
+    ),
+)
+def test_remote_address_keeps_internal_name_characters(prefix: str, address: str) -> None:
+    result: Final = _analyze_entity("STREET_ADDRESS", address, Privacy(scope="all"), prefix)
+    assert tuple(result.restore.values()) == (address,)
+    assert result.texts == (prefix + next(iter(result.restore)),)
+    assert restore_sensitive_text(result.texts[0], result.restore) == prefix + address
+
+
+@pytest.mark.parametrize("prefix", ("地址：", "地址为"))
+@pytest.mark.parametrize(
+    ("first", "separator", "second", "remote"),
+    (
+        ("上海市中山路", "和", "美景小区3栋", ("上海市中山路", "美景小区3栋")),
+        ("上海市和平路1号", "与", "北京市建国路2号", ("上海市和平路1号与", "北京市建国路2号")),
+        ("上海市和平路1号", "及", "人民路2号", ("上海市和平路1号", "及人民路2号")),
+        ("上海市和平路1号", "和", "人民路2号", ("上海市和平路1号和人民路2号",)),
+        ("幸福花园", "和", "明月小区", ("幸福花园和明月小区",)),
+        ("上海市幸福花园和悦小区3栋", "及", "人民路2号", ("上海市幸福花园和悦小区", "人民路2号")),
+        ("上海市和平路1号", "，", "北京市建国路2号", ("上海市和平路1号，北京市建国路2号",)),
+        ("上海市和平路1号", "和", "北京市建国路2号", ("上海市和平路1号和",)),
+        ("上海市和平路1号", "和", "人民路2号", ("上海市和平路1号",)),
+        ("上海市和平路1号", "和", "人民路2号", ()),
+        ("上海市和平路花园小区9栋8单元102", "和", "人民路2号", ("上海市和平路", "人民路2号")),
+    ),
+)
+def test_remote_address_list_preserves_independent_mappings(
+    prefix: str, first: str, separator: str, second: str, remote: tuple[str, ...]
+) -> None:
+    source: Final = prefix + first + separator + second
+    result: Final = _analyze_entities("STREET_ADDRESS", source, remote, Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (first, second)
+    left, right = result.restore
+    assert result.texts == (prefix + left + separator + right,)
+    assert restore_sensitive_text(right + "、" + left, result.restore) == second + "、" + first
+    state: Final = StreamRestoreState(restore_map=RestoreMap(result.restore))
+
+    def stream(content: str) -> str:
+        delta: Final = {"content": content}
+        state.process_chunk({"choices": [{"delta": delta, "finish_reason": None if content else "stop"}]})
+        return delta["content"]
+
+    assert "".join(stream(char) for char in right + separator + left) + stream("") == second + separator + first
+    masked: Final = _analyze_entities("STREET_ADDRESS", source, remote, Privacy(scope="all", rules={"ADDRESS": "mask"}))
+    assert masked.texts == (prefix + "[REDACTED]" + separator + "[REDACTED]",)
+    assert not masked.restore
+
+
 def test_remote_email_may_include_the_conjunction_but_not_the_preceding_phone() -> None:
     prefix: Final = "手机号：13800001111"
     result: Final = _analyze_entity("EMAIL_ADDRESS", "和qa@example.org", Privacy(scope="all"), prefix)
@@ -135,7 +200,8 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         hits: Final = [
             dict(start=m.start(), end=m.end(), entity_type=m.lastgroup or "PERSON", score=1.0)
             for m in re.finditer(
-                rf"{_LABEL}|Li\.Ming|call_Grace42|(?P<STREET_ADDRESS>fetch_records|recordKey)|(?P<ORGANIZATION>browser)",
+                rf"{_LABEL}|Li\.Ming|call_Grace42|(?P<STREET_ADDRESS>fetch_records|recordKey|{_ADDRESS})"
+                r"|(?P<ORGANIZATION>browser)",
                 text,
             )
         ]
@@ -216,6 +282,17 @@ def _run(
         Settings(),
     )
     return gateway_runtime._check(chat, None, access, org)
+
+
+def test_cached_remote_address_keeps_its_boundary_and_alias(sent: list[str]) -> None:
+    question: Final = "地址：" + _ADDRESS
+    first: Final = _run(question).protected
+    assert tuple(first.restore.values()) == (_ADDRESS,)
+    assert question in sent
+    sent.clear()
+    second: Final = _run(question).protected
+    assert not sent
+    assert second.restore == first.restore
 
 
 def test_only_new_fields_reach_remote_and_cached_person_is_still_hidden(sent: list[str]) -> None:

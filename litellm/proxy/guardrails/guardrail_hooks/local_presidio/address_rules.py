@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from types import MappingProxyType
@@ -103,7 +104,7 @@ _ZH_SHORT_PLACE_SUFFIX: Final = r"[苑村城]"
 _ZH_PLACE_SUFFIX: Final = rf"(?:{_ZH_LONG_PLACE_SUFFIX}|{_ZH_SHORT_PLACE_SUFFIX})"
 _ZH_ADMIN_SUFFIX: Final = r"(?:[省市县]|(?<![小社园])区)"
 _ZH_ADDRESS_SEPARATOR: Final = (
-    rf"{_ZH_HSPACE}*(?:以及|或者|还有|[和与及或、|&/]|and|or){_ZH_HSPACE}*"
+    rf"{_ZH_HSPACE}*(?:以及|或者|还有|[和与及或、，,；;|&/]|and|or){_ZH_HSPACE}*"
     r"(?:地址[ \t]*[：:][ \t]*)?"
 )
 _ZH_NEXT_ADDRESS: Final = rf"{_ZH_ADDRESS_SEPARATOR}(?={_ZH}{{1,32}}(?:{_ZH_ROAD_SUFFIX}|{_ZH_PLACE_SUFFIX}))"
@@ -392,16 +393,59 @@ def _continues_address(text: str, start: int, end: int, join: re.Match[str]) -> 
     return bool(_ZH_STREET_END.search(text, start, boundary) and _ZH_ATTACHED_PLACE.match(text, boundary, end))
 
 
-def split_address_list(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+_ZH_INDEPENDENT_DETAIL: Final = re.compile(rf"{_ZH_ROAD}|{_ZH_PLACE}")
+_ZH_EXPLICIT_REGION: Final = re.compile(rf"{_ZH}{{2,8}}?{_ZH_ADMIN_SUFFIX}")
+_ZH_NAMED_PLACE: Final = re.compile(_ZH_PLACE)
+
+
+def _confirmed_list(text: str, start: int, end: int, join: re.Match[str]) -> bool:
+    if join.start() == start or join[0] not in ("和", "与", "及", "或"):
+        return True
+    if _ZH_EXPLICIT_REGION.match(text, join.end(), end):
+        return True
+    if _ZH_NAMED_PLACE.fullmatch(text, join.end(), end) and _ZH_NAMED_PLACE.search(text, start, join.start()):
+        return True
+    return bool(
+        _ZH_INDEPENDENT_DETAIL.match(text, join.end(), end)
+        and (
+            text[join.start() - 1] in "号室栋幢座层"
+            or text[join.start() - 1].isdigit()
+            or _ZH_STREET_END.search(text, start, join.start())
+        )
+    )
+
+
+def split_address_list(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    remote: bool = False,
+    protected: tuple[tuple[int, int], ...] = (),
+) -> Iterator[tuple[int, int]]:
     cursor = start  # rebind-ok: advance over the separators without changing source offsets
     for join in _ZH_ADDRESS_JOIN.finditer(text, start, end):
+        index = bisect_right(protected, (join.start(), len(text))) - 1
+        if index >= 0 and protected[index][1] >= join.end():
+            continue
         if _continues_address(text, cursor, end, join):
+            continue
+        if remote and not _confirmed_list(text, cursor, end, join):
             continue
         if cursor < join.start():
             yield cursor, join.start()
         cursor = join.end()
     if cursor < end:
         yield cursor, end
+
+
+def remote_address_end(text: str, end: int, starts: frozenset[int]) -> int:
+    if end in starts:
+        for pos in range(max(0, end - 2), end):
+            separator = _ZH_ADDRESS_JOIN.match(text, pos)
+            if separator and separator.end() == end:
+                return pos
+    return end
 
 
 def find_addresses(text: str, *, enabled: bool = True) -> tuple[DetectedEntity, ...]:

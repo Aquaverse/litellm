@@ -21,7 +21,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 
-from .address_rules import split_address_list
+from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
 from .config import LocalPresidioConfig
@@ -299,6 +299,7 @@ class Match:
     rule: str
     action: Action
     embedded: bool = False
+    onnx_address: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,7 +441,7 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
                     yield Match(left, right, cat, cat, action)
             for match in pattern.finditer(text, start, end):
                 if bounds := _bounds(cat, match):
-                    if cat == "ADDRESS":
+                    if cat == "ADDRESS" and action == "block":
                         for left, right in split_address_list(text, *bounds):
                             yield Match(left, right, cat, cat, action)
                     else:
@@ -538,6 +539,7 @@ def _sample(text: str, credentials: tuple[DetectedEntity, ...]) -> str:
 
 def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnalysis) -> tuple[Match, ...]:
     spans: Final = detector.detect_managed_spans(sample, analysis)
+    remote: Final = analysis.address_ranges
 
     def mapped() -> Iterator[Match]:
         for start, end, kind, _ in spans:
@@ -552,8 +554,7 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
                 yield Match(*email.span("email"), category, category, "replace")
                 continue
             if category == "ADDRESS":
-                for left, right in split_address_list(text, start, end):
-                    yield Match(left, right, category, category, "replace")
+                yield Match(start, end, category, category, "replace", onnx_address=(start, end) in remote)
                 continue
             if category == "PERSON":
                 yield Match(start, chinese_name_end(text, start, end, len(text)), category, category, "replace")
@@ -716,9 +717,7 @@ def _analyze_fields(
 
 
 def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match], ends: frozenset[int]) -> bool:
-    # Ignore a broad replacement only if every value is already protected independently.
-    # A detector-only value or a stricter action must still go through normal overlap handling.
-    if guess.action != "replace" or guess.category not in _CONTACT_TYPES:
+    if guess.category not in _CONTACT_TYPES:
         return False
     leading: Final = _CONTACT_GAP.match(text, guess.start, guess.end) if guess.start in ends else None
     cursor = leading.end() if leading else guess.start  # rebind-ok: advance past each complete contact and separator
@@ -730,6 +729,38 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
             return False
         cursor = separator.end()
     return False
+
+
+def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
+    starts: Final = frozenset(m.start for m in matches if m.category == "ADDRESS")
+    for item in matches:
+        if not item.onnx_address:
+            continue
+        boundary = remote_address_end(text, item.end, starts)
+        for left, right in split_address_list(text, item.start, boundary, remote=True):
+            yield Match(left, right, item.category, item.rule, item.action)
+
+
+def _address_matches(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
+    preferred: Final = tuple(_remote_addresses(text, matches))
+    protected: Final = tuple(sorted((m.start, m.end) for m in preferred))
+    primary: Final = {m.start: m for m in preferred}
+    ends: Final = frozenset(m.end for m in primary.values())
+    yield from preferred
+    for item in matches:
+        if item.onnx_address:
+            continue
+        if item.category != "ADDRESS":
+            yield item
+            continue
+        if item.start in primary and primary[item.start].end >= item.end:
+            continue
+        if primary and _covers_contact_list(text, item, primary, ends):
+            continue
+        for left, right in split_address_list(text, item.start, item.end, protected=protected):
+            if left in primary and primary[left].end >= right:
+                continue
+            yield Match(left, right, item.category, item.rule, item.action)
 
 
 def _scan(
@@ -785,7 +816,12 @@ def _scan(
         for offset, text in fields[index]:
             for item in cache[text]:
                 yield Match(
-                    offset + item.start, offset + item.end, item.category, item.rule, policy.mode(item.category)
+                    offset + item.start,
+                    offset + item.end,
+                    item.category,
+                    item.rule,
+                    policy.mode(item.category),
+                    onnx_address=item.onnx_address,
                 )
 
     def scan(index: int, src: Source, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
@@ -798,7 +834,7 @@ def _scan(
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
-            and not _covers_contact_list(parts[index][1], m, contacts, ends)
+            and not (m.action == "replace" and _covers_contact_list(parts[index][1], m, contacts, ends))
             and (
                 index not in ranges
                 or m.action == "block"
@@ -814,7 +850,7 @@ def _scan(
                 and policy.mode(m.category) == "replace"
             )
         )
-        return tuple(dict.fromkeys((*baseline, *extra)))
+        return tuple(dict.fromkeys(_address_matches(parts[index][1], (*baseline, *extra))))
 
     return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
