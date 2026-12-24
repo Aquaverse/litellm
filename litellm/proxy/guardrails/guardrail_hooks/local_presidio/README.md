@@ -29,6 +29,16 @@ The standard proxy masks recognized credentials locally before remote detection.
 
 Managed chat uses `ORGANIZATION` for organizations and `DATE_OF_BIRTH` for both birth date labels, including `DE_BIRTHDATE`. If the gateway sets an explicit `entities` list, include these three labels and `API_KEY`, `SECRET` and `OTP`. Omitting the list uses the configured defaults.
 
+## Chat text sent to ONNX
+
+By default the proxy analyzes user text, assistant replies from the request history, tool argument values, and tool results. An explicit `PII_ANALYZE_ROLES` setting still controls which roles the standard guardrail analyzes. Tool names, argument keys, call IDs, reasoning, system and developer prompts, and tool definitions stay out of remote recognition. User attachments follow the existing attachment policy.
+
+For OpenClaw messages the proxy validates `metadata.openclaw_input` against each message before using its text ranges. An empty range list marks generated context. When a digest or offset is stale, wrapper detection handles that message. A digest checks alignment and does not authenticate the sender.
+
+Local credential checks still cover the request. Managed chat also checks mandatory keywords, identifiers, and blocking rules locally, including under `scope=all`. Entities that only the remote model recognizes can go undetected in excluded fields. Use mandatory local rules for sensitive terms in generated instructions or schemas.
+
+Within a retained session, the proxy reuses signed recognition results for unchanged text and tool values, including empty results. Changes to the surrounding runtime context or tool schema do not invalidate the text. Local checks and the current policy still apply on cache hits.
+
 ## Optional Qwen and RapidOCR attachment processing
 
 Install the pinned [attachment dependencies](../../../management_endpoints/askpepio/requirements-attachments.txt) and a CJK TrueType font in each proxy worker image. The guardrail loads RapidOCR on the first protected page. Detection, classification and recognition each use two intra-op threads and one inter-op thread. Both entry points share a single OCR execution lock per worker. The text analyzer stays on its existing route.

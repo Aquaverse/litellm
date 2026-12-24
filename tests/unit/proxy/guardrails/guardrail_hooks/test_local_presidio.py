@@ -2760,7 +2760,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     assert all("Nexus" not in text for text in analyzed_inputs)
     assert all("OpenClaw" not in text for text in analyzed_inputs)
     assert all("System prompt update." not in text for text in analyzed_inputs)
-    assert all("正在尝试短信通知" not in text for text in analyzed_inputs)
+    assert any("正在尝试短信通知" in text for text in analyzed_inputs)
 
     out_msgs: Final = chat_req["messages"]
     assert isinstance(out_msgs, list)
@@ -3829,3 +3829,139 @@ def test_sse_chat_tail_precedes_done_without_finish_reason(combined: bool) -> No
         "choices": [{"index": 3, "delta": {"reasoning_content": "reader@example.com"}}]
     }
     assert state.flush_remaining() == ()
+
+
+@pytest.mark.asyncio
+async def test_onnx_sees_only_business_values_and_reuses_unchanged_messages() -> None:
+    import hashlib
+
+    sent: Final[list[str]] = []  # mutable-ok: capture analyzer requests in order
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        text: Final = str(json.loads(request.content)["text"])
+        sent.append(text)
+        return httpx.Response(
+            200,
+            json=[
+                dict(start=m.start(), end=m.end(), entity_type="PERSON", score=1.0)
+                for m in re.finditer("Alice Woods", text)
+            ],
+        )
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.org")
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url, http_client=HTTPHandler(client=client)
+                ),
+                semantic_classifier=_StubSemanticClassifier(),
+            ),
+        )
+
+        async def turn(prefix: str, destination: str) -> None:
+            body: Final = "Ask Alice Woods"
+            text: Final = prefix + body
+            marker: Final = {
+                "index": 1,
+                "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "ranges": [[len(prefix), len(text)]],
+            }
+            function: Final = {
+                "name": "hidden_tool",
+                "arguments": json.dumps({"to": [{"name": "Alice Woods", "city": destination}]}),
+            }
+            messages: Final = [
+                {"role": "system", "content": "hidden system"},
+                {"role": "user", "content": [{"type": "text", "text": prefix}, {"type": "text", "text": body}]},
+                {
+                    "role": "assistant",
+                    "content": "Reply for Alice Woods",
+                    "tool_calls": [{"id": "hidden_call", "type": "function", "function": function}],
+                },
+                {"role": "tool", "tool_call_id": "hidden_call", "content": "result"},
+            ]
+            await guard.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(team_id="test"),
+                data={
+                    "metadata": {"session_id": "chat", "openclaw_input": {"version": 1, "messages": [marker]}},
+                    "messages": messages,
+                    "tools": [
+                        {"type": "function", "function": {"name": "hidden_tool", "description": "hidden description"}}
+                    ],
+                },
+            )
+            assert "Alice Woods" not in json.dumps(messages)
+            assert json.loads(function["arguments"])["to"][0]["city"] == destination
+            assert prefix in json.dumps(messages)
+
+        await turn("generated preface", "first city")
+        assert sorted(sent) == sorted(
+            ("Ask Alice Woods", "Reply for Alice Woods", "Alice Woods", "first city", "result")
+        )
+        sent.clear()
+        await turn("different preface", "second city")
+        assert sent == ["second city"]
+
+
+@pytest.mark.asyncio
+async def test_responses_and_anthropic_send_only_visible_text_and_tool_data() -> None:
+    import hashlib
+
+    sent: Final[list[str]] = []  # mutable-ok: record the analyzer HTTP payloads
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(str(json.loads(request.content)["text"]))
+        return httpx.Response(200, json=[])
+
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.org")
+    text: Final = "hidden:question"
+    source: Final = {"index": 0, "sha256": hashlib.sha256(text.encode()).hexdigest(), "ranges": [[7, len(text)]]}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url, http_client=HTTPHandler(client=client)
+                ),
+                semantic_classifier=_StubSemanticClassifier(),
+            ),
+        )
+        await guard.async_pre_call_hook(
+            call_type="aresponses",
+            data={
+                "metadata": {"openclaw_input": {"version": 1, "messages": [source]}},
+                "input": [
+                    {"role": "user", "content": text},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "reply", "annotations": [{"url": "hidden"}]}],
+                    },
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "private"}]},
+                    {"type": "function_call", "call_id": "one", "name": "lookup", "arguments": '{"name":"owner"}'},
+                    {"type": "function_call_output", "call_id": "one", "output": "result"},
+                ],
+                "extra_body": {"description": "hidden"},
+            },
+        )
+        assert sorted(sent) == ["owner", "question", "reply", "result"]
+        sent.clear()
+        await guard.async_pre_call_hook(
+            call_type="anthropic_messages",
+            data={
+                "system": "hidden",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "private"},
+                            {"type": "text", "text": "checking"},
+                            {"type": "tool_use", "id": "two", "name": "lookup", "input": {"name": "recipient"}},
+                        ],
+                    },
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "two", "content": "output"}]},
+                ],
+            },
+        )
+        assert sorted(sent) == ["checking", "output", "recipient"]

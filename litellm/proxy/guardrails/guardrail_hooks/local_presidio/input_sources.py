@@ -64,16 +64,16 @@ def openclaw_input_ranges(
         return {}
     if data.version != 1 or len(data.messages) > len(user_texts):
         return {}
-    validated: Final[dict[int, InputRanges]] = {}  # mutable-ok: enforce unique message indexes in one pass
-    for entry in data.messages:
-        text = user_texts.get(entry.index)
-        if text is None or entry.index in validated:
-            return {}
-        ranges = _validated_ranges(entry, text)
-        if ranges is None:
-            return {}
-        validated[entry.index] = ranges
-    return MappingProxyType(validated)
+    indexes: Final = frozenset(entry.index for entry in data.messages)
+    if len(indexes) != len(data.messages) or not indexes.issubset(user_texts):
+        return {}
+    return MappingProxyType(
+        {
+            entry.index: ranges
+            for entry in data.messages
+            if (ranges := _validated_ranges(entry, user_texts[entry.index])) is not None
+        }
+    )
 
 
 def input_range_slice(ranges: InputRanges, offset: int, length: int) -> InputRanges:

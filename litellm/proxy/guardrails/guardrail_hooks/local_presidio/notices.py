@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
@@ -8,14 +9,15 @@ from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object, set_item
 
 from .config import LocalPresidioConfig
+from .errors import UnsupportedProtocolPayloadFailure, raise_guardrail_blocked
 from .image_redactor import enforce_non_text_policy, is_text_part
-from .input_sources import InputRanges
+from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import ReplacementEdit, TextSegment
-from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
+from .recognizers import CREDENTIAL_FIELD_RE, SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
 from .surrogates import ConversationAnonymizer
 
 NOTICE_TEXTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
@@ -219,10 +221,11 @@ def slice_openclaw_user_text(
     parent_setter: Callable[[str], None] | None,
     *,
     force_openclaw: bool = False,
+    explicit: InputRanges | None = None,
 ) -> tuple[tuple[str, Callable[[str], None] | None], ...]:
-    if not force_openclaw and not has_openclaw_user_wrapper(full_text):
+    if explicit is None and not force_openclaw and not has_openclaw_user_wrapper(full_text):
         return ((full_text, parent_setter),)
-    ranges: Final = direct_user_notice_ranges(full_text)
+    ranges: Final = direct_user_notice_ranges(full_text) if explicit is None else explicit
     if not ranges:
         return ()
     if len(ranges) == 1 and ranges[0] == (0, len(full_text)):
@@ -264,16 +267,19 @@ def _append_role_text_segment(
     *,
     slice_openclaw_user: bool,
     force_openclaw: bool,
+    explicit: InputRanges | None,
     segments: list[TextSegment],  # mutable-ok: collects writable message segments
 ) -> None:
     if not slice_openclaw_user:
         segments.append(TextSegment(role, text, setter, analyze))
         return
-    for slice_txt, slice_setter in slice_openclaw_user_text(text, setter, force_openclaw=force_openclaw):
+    for slice_txt, slice_setter in slice_openclaw_user_text(
+        text, setter, force_openclaw=force_openclaw, explicit=explicit
+    ):
         segments.append(TextSegment(role, slice_txt, slice_setter, analyze))
 
 
-def _append_content_segments(
+def append_content_segments(
     message: dict[str, object],  # mutable-ok: binds writable setters onto message content
     role: str,
     analyze: bool,
@@ -281,6 +287,7 @@ def _append_content_segments(
     is_skill_result: bool,
     slice_openclaw_user: bool,
     force_openclaw: bool,
+    explicit: InputRanges | None,
     segments: list[TextSegment],  # mutable-ok: collects writable message segments
 ) -> None:
     content: Final = message.get("content")
@@ -293,6 +300,7 @@ def _append_content_segments(
                 analyze,
                 slice_openclaw_user=slice_openclaw_user,
                 force_openclaw=force_openclaw,
+                explicit=explicit,
                 segments=segments,
             )
         return
@@ -300,8 +308,9 @@ def _append_content_segments(
     if parts is None:
         return
     mixed_skill_parts: Final = is_skill_result and len(parts) > 1
+    offset = 0  # rebind-ok: count code points across text parts
     for raw_part in parts:
-        if not is_str_keyed_dict(raw_part) or raw_part.get("type") not in {None, "text", "input_text"}:
+        if not is_str_keyed_dict(raw_part) or raw_part.get("type") not in {None, "text", "input_text", "output_text"}:
             continue
         part_text = raw_part.get("text")
         if isinstance(part_text, str) and _should_include_part_text(
@@ -314,8 +323,10 @@ def _append_content_segments(
                 analyze,
                 slice_openclaw_user=slice_openclaw_user,
                 force_openclaw=force_openclaw,
+                explicit=input_range_slice(explicit, offset, len(part_text)) if explicit is not None else None,
                 segments=segments,
             )
+            offset += len(part_text)
 
 
 def _collect_call_holders(
@@ -351,19 +362,73 @@ def _collect_call_holders(
     return tuple(holders), next_legacy
 
 
+def argument_segments(
+    holder: dict[str, object],  # mutable-ok: bind replacements to the original function call
+    role: str,
+    analyze: bool,
+) -> tuple[TextSegment, ...]:
+    raw: Final = holder.get("arguments")
+    if not isinstance(raw, str) or not raw:
+        return ()
+    root: Final = loads_json_object(raw)
+    if root is None:
+        raise_guardrail_blocked(UnsupportedProtocolPayloadFailure("Expected a JSON object for tool arguments"))
+    write: Final = _make_dict_setter(holder, "arguments")
+
+    def visit(parent: object, key: str | int, value: object, depth: int) -> Iterable[TextSegment]:
+        if depth > 64:
+            raise_guardrail_blocked(UnsupportedProtocolPayloadFailure("Tool argument nesting exceeds maximum depth"))
+        if isinstance(key, str) and CREDENTIAL_FIELD_RE.fullmatch(key):
+            return
+        if is_str_keyed_dict(value):
+            for name, child in value.items():
+                yield from visit(value, name, child, depth + 1)
+            return
+        items: Final = as_object_list(value)
+        if items is not None:
+            for index, child in enumerate(items):
+                yield from visit(value, index, child, depth + 1)
+            return
+        if value is None or isinstance(value, bool):
+            return
+
+        def update(replacement: str) -> None:
+            set_item(parent, key, value if replacement == str(value) else replacement)
+            write(json.dumps(root, ensure_ascii=False, separators=(",", ":")))
+
+        yield TextSegment(role, str(value), update, analyze)
+
+    return tuple(visit(None, "", root, 0))
+
+
+def message_input_ranges(
+    messages: Sequence[object], metadata: Mapping[str, object] | None
+) -> Mapping[int, InputRanges]:
+    if not metadata or "openclaw_input" not in metadata:
+        return {}
+    texts: Final = {
+        i: "".join(message_text_values(msg))
+        for i, msg in enumerate(messages)
+        if (as_str_mapping(msg) or {}).get("role") == "user"
+    }
+    return openclaw_input_ranges(metadata, texts)
+
+
 def collect_text_segments(
     messages: Sequence[object],
     config: LocalPresidioConfig,
     *,
     include_all_roles: bool = False,
     openclaw_request: bool = False,
+    metadata: Mapping[str, object] | None = None,
 ) -> tuple[TextSegment, ...]:
     segments: Final[list[TextSegment]] = []  # mutable-ok: collects writable message segments
     starts: Final[list[int]] = []  # mutable-ok: tracks per-message segment index ranges
     skill_calls: Final[set[str]] = set()  # mutable-ok: tracks skill_read tool_call_ids
     legacy_skill_call = False  # rebind-ok: tracks legacy function_call skills_read
 
-    for message in messages:
+    explicit: Final = message_input_ranges(messages, metadata)
+    for index, message in enumerate(messages):
         starts.append(len(segments))
         if not is_str_keyed_dict(message):
             continue
@@ -372,7 +437,7 @@ def collect_text_segments(
         call_id = message.get("tool_call_id")
         if not include_all_roles and role in FIXED_INSTRUCTION_ROLES:
             continue
-        if not include_all_roles and role == "user" and is_synthetic_user_message(message):
+        if not include_all_roles and index not in explicit and is_synthetic_user_message(message):
             continue
         is_token_skill = role == "tool" and isinstance(call_id, str) and call_id in skill_calls
         is_fn_skill = role == "function" and message.get("name") == "skills_read" and legacy_skill_call
@@ -383,13 +448,14 @@ def collect_text_segments(
             continue
 
         if content_enabled:
-            _append_content_segments(
+            append_content_segments(
                 message,
                 role,
                 analyze,
                 is_skill_result=is_skill_result,
                 slice_openclaw_user=(not include_all_roles and role == "user"),
                 force_openclaw=openclaw_request,
+                explicit=explicit.get(index),
                 segments=segments,
             )
 
@@ -401,6 +467,9 @@ def collect_text_segments(
             legacy_skill_call=legacy_skill_call,
         )
         for holder in call_holders:
+            if not include_all_roles:
+                segments.extend(argument_segments(holder, "function" if role == "user" else role, analyze_arguments))
+                continue
             args = holder.get("arguments")
             if isinstance(args, str) and args:
                 segments.append(

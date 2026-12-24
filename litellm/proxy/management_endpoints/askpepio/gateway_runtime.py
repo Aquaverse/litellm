@@ -411,8 +411,7 @@ def _analysis_session(
         None,
     )
     relocated: Final = None if explicit or runtime else _relocated_session(chat, sources)
-    cache_tools: Final = bool(chat.tools)
-    if not (explicit or runtime or relocated or cache_tools):
+    if not (explicit or runtime or relocated):
         return ManagedSession(digest=None)
     identity: Final = (
         org,
@@ -429,7 +428,6 @@ def _analysis_session(
     return ManagedSession(
         digest=digest("openclaw-user", None, relocated) if relocated else session,
         cache=cache,
-        tool_digest=digest() if cache_tools else None,
     )
 
 

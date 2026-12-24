@@ -22,12 +22,16 @@ from .errors import (
     UnsupportedProtocolPayloadFailure,
     raise_guardrail_blocked,
 )
+from .input_sources import InputRanges
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import TextSegment
 from .notices import (
+    append_content_segments,
+    argument_segments,
     collect_text_segments,
     is_openclaw_request,
     is_synthetic_user_message,
+    message_input_ranges,
     slice_openclaw_user_text,
 )
 from .recognizers import CREDENTIAL_FIELD_RE, detect_language, find_execution_secrets
@@ -418,10 +422,10 @@ def _resolve_responses_item_role_and_analyze(
         return "assistant", include_all_roles or ("tool" in config.analyze_roles) or (
             "assistant" in config.analyze_roles
         )
-    if item_type == "function_call_output":
+    if item_type in {"function_call_output", "custom_tool_call_output"}:
         return "tool", include_all_roles or ("tool" in config.analyze_roles)
     if item_type == "reasoning":
-        return "assistant", include_all_roles or ("assistant" in config.analyze_roles)
+        return "assistant", include_all_roles
     eff_role: Final = role or "user"
     return eff_role, include_all_roles or (eff_role in config.analyze_roles)
 
@@ -435,6 +439,7 @@ def _extract_responses_input_item(
     include_all_roles: bool,
     openclaw_request: bool,
     user_analyze: bool,
+    explicit: InputRanges | None,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
     item_path: Final = f"input[{idx}]"
@@ -460,17 +465,48 @@ def _extract_responses_input_item(
     )
     if not include_all_roles and eff_role in FIXED_INSTRUCTION_ROLES:
         return
-    if not include_all_roles and eff_role == "user" and is_synthetic_user_message(item):
+    if not include_all_roles and explicit is None and is_synthetic_user_message(item):
         return
     if not (eff_analyze or config.apply_map_to_other_roles):
         return
+    item_type: Final = item.get("type")
+    if not include_all_roles and item_type in (None, "message") and eff_role in ("assistant", "user"):
+        start: Final = len(out)
+        append_content_segments(
+            item,
+            eff_role,
+            eff_analyze,
+            is_skill_result=False,
+            slice_openclaw_user=eff_role == "user",
+            force_openclaw=openclaw_request,
+            explicit=explicit,
+            segments=out,
+        )
+        for pos, part in enumerate(out[start:]):
+            part.field_path = f"{item_path}.content[{pos}]"
+            part.msg_index = idx
+        return
+    if not include_all_roles and item_type == "function_call":
+        for pos, segment in enumerate(argument_segments(item, eff_role, eff_analyze)):
+            segment.field_path = f"{item_path}.arguments[{pos}]"
+            out.append(segment)
+        return
+    field: Final = (
+        "input"
+        if item_type == "custom_tool_call"
+        else "output"
+        if item_type in ("function_call_output", "custom_tool_call_output")
+        else "content"
+    )
+    whole: Final = include_all_roles or item_type == "reasoning"
     _walk_json_segments(
-        item,
-        setter=None,
-        field_path=item_path,
+        item if whole else item.get(field),
+        setter=None if whole else _make_dict_field_setter(item, field),
+        field_path=item_path if whole else f"{item_path}.{field}",
         role=eff_role,
         analyze=eff_analyze,
         out=out,
+        skip_structural_keys=field != "input",
         slice_openclaw_user=(not include_all_roles and eff_role == "user"),
         force_openclaw=openclaw_request,
     )
@@ -504,7 +540,7 @@ def _extract_responses_payload(
             setter=r_setter,
             field_path="reasoning",
             role="assistant",
-            analyze=include_all_roles or ("assistant" in config.analyze_roles),
+            analyze=include_all_roles,
             out=out,
         )
 
@@ -527,6 +563,7 @@ def _extract_responses_payload(
     items: Final = as_object_list(raw_input)
     if items is None:
         return
+    explicit: Final = message_input_ranges(items, None if include_all_roles else as_str_mapping(data.get("metadata")))
     for idx, item in enumerate(items):
         _extract_responses_input_item(
             raw_input,
@@ -536,6 +573,7 @@ def _extract_responses_payload(
             include_all_roles=include_all_roles,
             openclaw_request=openclaw_request,
             user_analyze=user_analyze,
+            explicit=explicit.get(idx),
             out=out,
         )
 
@@ -713,7 +751,7 @@ def _extract_anthropic_content_block(
             out=out,
         )
     elif btype == "thinking":
-        analyze_thinking: Final = include_all_roles or (role in config.analyze_roles)
+        analyze_thinking: Final = include_all_roles
         if analyze_thinking or (not openclaw_request and config.apply_map_to_other_roles):
             _walk_json_segments(
                 block,
@@ -761,8 +799,6 @@ def _extract_anthropic_extensions(
             continue
         role = str(msg.get("role") or "user").lower()
         if not include_all_roles and role in FIXED_INSTRUCTION_ROLES:
-            continue
-        if not include_all_roles and role == "user" and is_synthetic_user_message(msg):
             continue
         blocks = as_object_list(msg.get("content"))
         if blocks is None:
@@ -982,6 +1018,7 @@ def _collect_for_mapping(
                 config,
                 include_all_roles=include_all_roles,
                 openclaw_request=openclaw_req,
+                metadata=None if include_all_roles else as_str_mapping(data.get("metadata")),
             )
             for idx, seg in enumerate(chat_segs):
                 if not seg.field_path:
@@ -1023,7 +1060,7 @@ def _collect_for_mapping(
             setter=e_setter,
             field_path="extra_body",
             role="user",
-            analyze=True,
+            analyze=include_all_roles,
             out=segments,
         )
     return tuple(segments)

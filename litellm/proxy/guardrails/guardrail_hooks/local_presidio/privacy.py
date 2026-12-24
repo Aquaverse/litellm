@@ -24,7 +24,7 @@ from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .attachment_vision import Page, prepare_pages, restrict_external
-from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
+from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
 from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
@@ -598,7 +598,7 @@ def _local_history(size: int) -> DualCache:
 
 
 def _remote_history(
-    detector: PiiDetector, session: ManagedSession | None, tier: EffectiveRequestPolicy, *, tools: bool = False
+    detector: PiiDetector, session: ManagedSession | None, tier: EffectiveRequestPolicy
 ) -> AnalysisCache | None:
     config: Final = detector.config
     if not config.remote_analyzer_url:
@@ -608,13 +608,12 @@ def _remote_history(
     )
     if not session or tier.no_retention or config.session_map_ttl_seconds <= 0:
         return None
-    digest: Final = session.tool_digest if tools else session.digest
+    digest: Final = session.digest
     if not digest:
         return None
-    namespace: Final = "managed-tools" if tools else "managed-chunks"
     shared: Final = None if config.local_only or tier.local_only else session.cache
     cache: Final = shared or _local_history(config.analysis_cache_size)
-    return AnalysisCache(cache, config, f"{namespace}:v1:{digest}:{tier.policy_version}")
+    return AnalysisCache(cache, config, f"managed-chunks:v1:{digest}:{tier.policy_version}")
 
 
 def _detect_fields(
@@ -658,30 +657,6 @@ def _analyze_fields(
     }
     history: Final = _remote_history(detector, context.session, tier)
     pack: Final = detector.config.remote_analyzer_url and optional
-    standalone: Final = frozenset(texts(context.definitions, exclude=True))
-
-    def exclusive(indexes: frozenset[int]) -> frozenset[str]:
-        if not indexes:
-            return frozenset()
-        return frozenset(texts(indexes)) - frozenset(texts(indexes, exclude=True))
-
-    definitions: Final = {text: sample for text, sample in needed.items() if pack and text not in standalone}
-    # Only definition-exclusive inputs can reuse detector offsets across conversations on this device.
-    tool_history: Final = (
-        _remote_history(detector, context.session, tier, tools=True)
-        if definitions and context.session and context.session.tool_digest
-        else history
-    )
-    # Keep schema symbols in their original positions when a tool call repeats them. Only definition-exclusive
-    # fields can consume the packed results. Every shared name still gets an independent check below.
-    shared_symbols: Final = (
-        exclusive(context.symbols) & standalone if definitions and tool_history else frozenset[str]()
-    )
-    catalog: Final = (
-        {text: needed[text] for text in texts(context.definitions) if text in definitions or text in shared_symbols}
-        if shared_symbols
-        else definitions
-    )
     separate: Final = frozenset(texts(context.dialogue, exclude=True))
     dialogue: Final = (
         {text: sample for text, sample in needed.items() if text not in separate}
@@ -689,28 +664,17 @@ def _analyze_fields(
         else {}
     )
     try:
-        tool_rows: Final[Mapping[str, OnnxAnalysis]] = tool_analyses(catalog, detector, tool_history) if catalog else {}
-        prepared: Final = {
-            **{text: row for text, row in tool_rows.items() if text in definitions},
-            **(
-                dialogue_analyses(
-                    dialogue,
-                    detector,
-                    history,
-                    exclusive(context.acknowledgements),
-                )
-                if dialogue
-                else {}
-            ),
-        }
+        acknowledgements: Final = frozenset(texts(context.acknowledgements)) - frozenset(
+            texts(context.acknowledgements, exclude=True)
+        )
+        prepared: Final[Mapping[str, OnnxAnalysis]] = (
+            dialogue_analyses(dialogue, detector, history, acknowledgements) if dialogue else {}
+        )
         # A standalone field may still be split around metadata. Recheck its exact chunk key in the analyzer.
         keys: Final = {
             text: history.cache_key(sample)
             for text, sample in needed.items()
-            if history
-            and text not in prepared
-            and text not in definitions
-            and len(sample) <= detector.config.remote_analyzer_chunk_chars
+            if history and text not in prepared and len(sample) <= detector.config.remote_analyzer_chunk_chars
         }
         hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
             history.load_chunks(tuple(keys.values())) if history and len(keys) > 1 else {}
@@ -721,7 +685,7 @@ def _analyze_fields(
                 return prepared[text]
             key: Final = keys.get(text)
             return OnnxAnalysis(
-                chunks=tool_history if text in definitions else history,
+                chunks=history,
                 prefetched=(key, hits[key]) if key and key in hits else None,
             )
 
@@ -805,6 +769,7 @@ def _scan(
     context: ScanContext,
     tier: EffectiveRequestPolicy,
     ranges: Mapping[int, InputRanges],
+    model_ranges: Mapping[int, InputRanges],
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -831,26 +796,40 @@ def _scan(
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
 
-    def segments(index: int, text: str, enabled: bool, windows: InputRanges) -> tuple[tuple[int, str], ...]:
+    def segments(index: int, text: str, enabled: bool) -> tuple[tuple[int, str], ...]:
         if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
-        if blocking or index not in ranges:
+        if index not in model_ranges:
             return ((0, text),)
+        windows: Final = model_ranges[index]
         if not windows:
             return ()
         # Isolate credentials before slicing so removing a field label cannot expose its value.
         sample: Final = _sample(text, secrets[text])
         return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
 
-    fields: Final = tuple(segments(i, *key) for i, key in enumerate(keys))
-    if not any(fields):
+    fields: Final = tuple(segments(i, text, enabled) for i, (text, enabled, _) in enumerate(keys))
+    # Keep local recognizers on whole mandatory fields, including text excluded from inference.
+    local_samples: Final = {
+        i: text
+        for i, (text, enabled, windows) in enumerate(keys)
+        if i in model_ranges and (blocking or (enabled and windows != model_ranges[i])) and text.strip()
+    }
+    if not any(fields) and not local_samples:
         return local
+    local_hits: Final = {
+        text: _detected(text, _sample(text, secrets.get(text, ())), detector, OnnxAnalysis(cached=()))
+        for text in dict.fromkeys(local_samples.values())
+    }
     optional: Final = policy.scope != "all" and not blocking
     cache: Final = _analyze_fields(
         fields, secrets, detector, context, tier, optional=optional, body_enabled=prefs.body_opt_in
     )
 
     def detected(index: int) -> Iterator[Match]:
+        if index in local_samples:
+            for hit in local_hits[local_samples[index]]:
+                yield Match(hit.start, hit.end, hit.category, hit.rule, policy.mode(hit.category))
         for offset, text in fields[index]:
             for item in cache[text]:
                 yield Match(
@@ -938,19 +917,18 @@ def _scan_with_files(
     split_sources: bool,
 ) -> tuple[tuple[Match, ...], ...]:
     # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
+    users: Final = {
+        **{
+            i: direct_user_notice_ranges(parts[i][1])
+            for i in context.users
+            if i not in context.input_ranges and has_openclaw_user_wrapper(parts[i][1])
+        },
+        **context.input_ranges,
+    }
     ranges: Final[Mapping[int, InputRanges]] = (
-        {}
-        if policy.scope == "all"
-        else {
-            **dict.fromkeys(context.trusted | context.instructions, ()),
-            **{
-                i: direct_user_notice_ranges(parts[i][1])
-                for i in context.users
-                if i not in context.input_ranges and has_openclaw_user_wrapper(parts[i][1])
-            },
-            **context.input_ranges,
-        }
+        {} if policy.scope == "all" else {**dict.fromkeys(context.trusted | context.instructions, ()), **users}
     )
+    model_ranges: Final = {**dict.fromkeys(context.local_fields, ()), **users}
 
     # An example file in an instruction must not re-enter the detector via attachment extraction.
     def files() -> Iterator[tuple[int, re.Match[str]]]:
@@ -969,7 +947,7 @@ def _scan_with_files(
     body_only: Final = split_sources and prefs.body_opt_in
     scan_files: Final = bool(blocks) and policy.requires_attachment_scan(prefs)
     if not blocks or not (scan_files or body_only):
-        return _scan(parts, policy, prefs, detector, context, tier, ranges)
+        return _scan(parts, policy, prefs, detector, context, tier, ranges, model_ranges)
     if len(blocks) > _MAX_FILE_BLOCKS:
         raise HTTPException(422, "too_many_parts")
 
@@ -1003,7 +981,21 @@ def _scan_with_files(
         **ranges,
         **{i: tuple(_without_ranges(ranges.get(i, ((0, len(parts[i][1])),)), files)) for i, files in excluded.items()},
     }
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows)
+    model_windows: Final = {
+        **model_ranges,
+        **{i: windows[i] for i in excluded if i not in context.local_fields},
+        **{
+            len(parts) + j: ()
+            for j, (i, offset, value) in enumerate(fields)
+            if i in context.local_fields
+            or (
+                i in users
+                and i not in context.input_ranges
+                and not range_is_within_any(offset, offset + len(value), users[i])
+            )
+        },
+    }
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows)
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(

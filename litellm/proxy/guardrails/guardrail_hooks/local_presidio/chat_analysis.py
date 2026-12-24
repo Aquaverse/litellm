@@ -1,4 +1,4 @@
-"""Packing of opted-in desktop messages and tool definitions for the remote analyzer."""
+"""Packing of opted-in desktop messages for the remote analyzer."""
 
 from __future__ import annotations
 
@@ -22,31 +22,11 @@ from .recognizers import (
     catalog_metadata_ranges,
 )
 
-_SCHEMA_WORDS: Final = frozenset(
-    (
-        "type",
-        "properties",
-        "items",
-        "required",
-        "description",
-        "additionalProperties",
-        "object",
-        "string",
-        "number",
-        "integer",
-        "array",
-        "boolean",
-        "enum",
-        "null",
-    )
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ManagedSession:
     digest: str | None
     cache: DualCache | None = None
-    tool_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +35,7 @@ class ScanContext:
     session: ManagedSession | None = None
     symbols: frozenset[int] = frozenset()
     numeric_call_ids: frozenset[int] = frozenset()
-    definitions: range = range(0)
+    local_fields: frozenset[int] = frozenset()
     trusted: frozenset[int] = frozenset()
     instructions: frozenset[int] = frozenset()
     dialogue: frozenset[int] = frozenset()
@@ -89,30 +69,6 @@ def trusted_tool(name: str, description: str | None, parameters: object) -> bool
         return False
     payload: Final = json.dumps((description, parameters), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return _digest(payload) in expected
-
-
-def tool_analyses(
-    fields: Mapping[str, str], detector: PiiDetector, history: AnalysisCache | None
-) -> Mapping[str, OnnxAnalysis]:
-    known: Final = {text: OnnxAnalysis(cached=()) for text in fields if text in _SCHEMA_WORDS}
-    pieces: Final = tuple(
-        _Piece(text, sample)
-        for text, sample in fields.items()
-        if text not in known
-        and len(sample) <= detector.config.remote_analyzer_chunk_chars
-        and sample.strip()
-        and not catalog_metadata_ranges(sample)
-    )
-    if len(pieces) < 2:
-        return known
-    joined: Final = "\n\n".join(p.content for p in pieces)
-    if catalog_metadata_ranges(joined):
-        return known
-    # Send distinct fields through the analyzer's bounded chunk scheduler. It can then pack whole fields,
-    # rescan ambiguous spans at separators and run independent chunks concurrently under one deadline.
-    separators: Final = tuple((end, end + 2) for _, end in _offsets(pieces[:-1]))
-    spans: Final = detector.analyze_packed_fields(joined, history, excluded=separators)
-    return {**known, **_unpack(pieces, spans)} if spans is not None else known
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,10 +111,21 @@ def dialogue_analyses(
     keys: Final = {
         text: history.cache_key(_digest(sample)) + ":dialogue:v2" for text, sample in fields.items() if history
     }
-    hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = history.load_chunks(tuple(keys.values())) if history else {}
+    # A long conversation may previously have been scanned one message at a time.
+    standalone: Final = {
+        text: history.cache_key(sample)
+        for text, sample in fields.items()
+        if history and len(sample) <= detector.config.remote_analyzer_chunk_chars
+    }
+    hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
+        history.load_chunks((*keys.values(), *standalone.values())) if history else {}
+    )
     results: Final[dict[str, OnnxAnalysis]] = {  # mutable-ok: add successful cold scans to prior message hits
         text: OnnxAnalysis(cached=hits[key]) for text, key in keys.items() if key in hits
     }
+    for text, key in standalone.items():
+        if text not in results and key in hits:
+            results[text] = OnnxAnalysis(chunks=history, prefetched=(key, hits[key]))
     if results:
         for text in acknowledgements.intersection(fields):
             results.setdefault(text, OnnxAnalysis(cached=()))

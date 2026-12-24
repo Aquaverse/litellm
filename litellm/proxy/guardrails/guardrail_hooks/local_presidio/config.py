@@ -37,7 +37,7 @@ DEFAULT_PII_ENTITIES: Final[tuple[str, ...]] = (
     "OTP",
 )
 
-DEFAULT_ANALYZE_ROLES: Final[frozenset[str]] = frozenset({"user", "tool", "function"})
+DEFAULT_ANALYZE_ROLES: Final[frozenset[str]] = frozenset({"user", "assistant", "tool", "function"})
 VALID_POLICIES: Final[frozenset[str]] = frozenset({"redact", "pass", "drop", "block"})
 DEFAULT_OCR_LANGS: Final = "chi_sim+eng"
 DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS: Final = 1800
@@ -334,7 +334,7 @@ class LocalPresidioConfig:
         analyze_roles: Final = (
             frozenset(str(item).strip().lower() for item in object_items(raw_roles) if str(item).strip())
             if raw_roles is not None and not isinstance(raw_roles, (str, bytes, Mapping))
-            else _parse_csv_words(os.getenv("PII_ANALYZE_ROLES", "user,tool,function"), lower=True)
+            else _parse_csv_words(os.getenv("PII_ANALYZE_ROLES", ",".join(DEFAULT_ANALYZE_ROLES)), lower=True)
         )
 
         doc_policy_arg: Final = params.get("doc_image_policy")

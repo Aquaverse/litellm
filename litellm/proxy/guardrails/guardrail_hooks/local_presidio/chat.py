@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from functools import partial
-from itertools import groupby
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Protocol, Self, TypeAlias
 
@@ -19,7 +19,7 @@ from . import privacy as policies
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
-from .notices import clean_request_history, latest_direct_user_index
+from .notices import clean_request_history, has_tool_result_envelope, latest_direct_user_index, reads_skill_instructions
 from .privacy import Contract, Preferences, Privacy, Protection, Source, protect
 from .recognizers import CREDENTIAL_FIELD_RE
 
@@ -106,7 +106,7 @@ def phone_tail_requested(latest: Message) -> bool:
     return bool(_PHONE_CONTEXT.search(question) and _TAIL_QUESTION.search(question))
 
 
-_Field: TypeAlias = Literal["data", "description", "symbol", "numeric_call_id"]
+_Field: TypeAlias = Literal["data", "description", "symbol", "numeric_call_id", "metadata"]
 
 
 class _Visit(Protocol):
@@ -132,7 +132,7 @@ def _rewrite(
         return value
     if CREDENTIAL_FIELD_RE.fullmatch(key):
         assignment: Final = f"{key}={json.dumps(value, ensure_ascii=False)}"
-        if visit(assignment) != assignment:
+        if visit(assignment, field="metadata") != assignment:
             return "[REDACTED]"
         return value
     text: Final = visit(str(value))
@@ -150,7 +150,7 @@ def _fixed(text: str, visit: _Visit, *, symbol: bool = False, call_id: bool = Fa
         if call_id and _NUMERIC_CALL_ID.fullmatch(text)
         else "symbol"
         if identifier or (call_id and _CALL_SYMBOL.fullmatch(text))
-        else "data"
+        else "metadata"
     )
     if visit(text, field=field) != text:
         raise _ProtectedIdentifier
@@ -198,7 +198,9 @@ def _call(call: ToolCall, visit: _Visit, schemas: _Schemas) -> ToolCall:
     )
 
 
-def _message(msg: Message, content: str, visit: _Visit, schemas: _Schemas) -> Message:
+def _message(
+    msg: Message, content: str, visit: _Visit, schemas: _Schemas, skill_calls: frozenset[str] = frozenset()
+) -> Message:
     if msg.name:
         _fixed(msg.name, visit, symbol=msg.role == "tool")
     if msg.tool_call_id:
@@ -206,8 +208,15 @@ def _message(msg: Message, content: str, visit: _Visit, schemas: _Schemas) -> Me
     return msg.model_copy(
         update={
             "content": content,
-            "reasoning_content": visit(msg.reasoning_content) if msg.reasoning_content else msg.reasoning_content,
-            "tool_calls": tuple(_call(call, visit, schemas) for call in msg.tool_calls) if msg.tool_calls else None,
+            "reasoning_content": visit(msg.reasoning_content, field="metadata")
+            if msg.reasoning_content
+            else msg.reasoning_content,
+            "tool_calls": tuple(
+                _call(call, partial(visit, field="metadata") if call.id in skill_calls else visit, schemas)
+                for call in msg.tool_calls
+            )
+            if msg.tool_calls
+            else None,
         }
     )
 
@@ -255,7 +264,7 @@ def _user_inputs(
         if metadata and "openclaw_input" in metadata
         else {}
     )
-    # Validate the whole envelope against the wire. Removing a pasted notice only invalidates that turn's offsets.
+    # Offsets refer to wire text before stripping notices.
     explicit: Final = {
         position: ranges
         for position, ranges in openclaw_input_ranges(metadata, user_texts).items()
@@ -297,10 +306,13 @@ def protect_chat(
     parts: Final[list[tuple[Source, str]]] = []  # mutable-ok: ordered traversal of nested tool arguments
     symbols: Final[dict[int, _Field]] = {}  # mutable-ok: track structural positions alongside the ordered input fields
     trusted: Final[set[int]] = set()  # mutable-ok: verified definitions and tool descriptions
+    metadata_fields: Final[set[int]] = set()  # mutable-ok: record structural fields during traversal
 
     def collect(source: Source, text: str, *, field: _Field = "data") -> str:
         if len(parts) >= 20000:
             raise HTTPException(422, "too_many_tool_fields")
+        if field != "data":
+            metadata_fields.add(len(messages) + len(parts))
         if field == "description":
             trusted.add(len(messages) + len(parts))
         if field in ("symbol", "numeric_call_id"):
@@ -308,9 +320,14 @@ def protect_chat(
         parts.append((source, text))
         return text
 
+    skill_calls: Final = frozenset(
+        call.id
+        for call in chain.from_iterable(m.tool_calls or () for m in messages)
+        if reads_skill_instructions({"name": call.function.name, "arguments": call.function.arguments})
+    )
     try:
         for msg, src in zip(messages, sources, strict=True):
-            _message(msg, msg.content, partial(collect, src), schemas)
+            _message(msg, msg.content, partial(collect, src), schemas, skill_calls)
         first: Final = len(messages) + len(parts)
         for tool in tools or ():
             start = len(messages) + len(parts)
@@ -331,13 +348,14 @@ def protect_chat(
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg["content"]) for source, msg in zip(sources, history, strict=True)
     )
-    instructions: Final = frozenset(
-        i for i, message in enumerate(messages) if message.role in ("system", "developer") and sources[i] == "body"
-    )
-    dialogue: Final = frozenset(
+    instructions: Final = frozenset(i for i, message in enumerate(messages) if message.role in ("system", "developer"))
+    skill_instructions: Final = frozenset(
         i
         for i, msg in enumerate(messages)
-        if msg.role in ("system", "developer", "user", "assistant") and sources[i] == "body"
+        if msg.tool_call_id in skill_calls and not has_tool_result_envelope(msg.content)
+    )
+    dialogue: Final = frozenset(
+        i for i, msg in enumerate(messages) if msg.role in ("user", "assistant") and sources[i] == "body"
     )
     users: Final = frozenset(i for i in dialogue if messages[i].role == "user")
     acknowledgements: Final = frozenset(
@@ -356,7 +374,7 @@ def protect_chat(
         session=session,
         symbols=frozenset(symbols),
         numeric_call_ids=frozenset(i for i, field in symbols.items() if field == "numeric_call_id"),
-        definitions=definitions,
+        local_fields=instructions.union(metadata_fields, definitions, skill_instructions),
         trusted=frozenset(trusted),
         instructions=instructions,
         dialogue=dialogue,

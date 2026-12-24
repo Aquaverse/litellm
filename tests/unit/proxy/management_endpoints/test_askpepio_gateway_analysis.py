@@ -162,9 +162,7 @@ def test_onnx_policy_keeps_company_and_street_separate() -> None:
         ("供职于{}。", "杭州中山路医院", ("杭州中山路医院",)),
     ),
 )
-def test_onnx_policy_recovers_explicit_employers(
-    template: str, employer: str, streets: tuple[str, ...]
-) -> None:
+def test_onnx_policy_recovers_explicit_employers(template: str, employer: str, streets: tuple[str, ...]) -> None:
     source: Final = template.format(employer)
     result: Final = _analyze_entities("STREET_ADDRESS", source, streets, Privacy(scope="all"))
     assert tuple(result.restore.values()) == (employer,)
@@ -470,14 +468,14 @@ def test_cached_remote_address_keeps_its_boundary_and_alias(sent: list[str]) -> 
 
 def test_only_new_fields_reach_remote_and_cached_person_is_still_hidden(sent: list[str]) -> None:
     defaults: Final = ("Look for " + _LABEL, "List notes", "Search by date")
-    first: Final = _run("first question", defaults=defaults)
-    assert first.tools and _LABEL not in str(first.tools[0].function.parameters)
+    first: Final = _run("first question " + _LABEL, defaults=defaults)
+    assert first.tools and _LABEL not in first.messages[-1].content
     assert _LABEL in first.protected.restore.values()
-    assert len(sent) == 2 and not {"type", "object", "string"}.intersection(sent)
+    assert sent == ["first question " + _LABEL]
     sent.clear()
-    second: Final = _run("next question", defaults=defaults)
+    second: Final = _run("next question", history=(("user", "first question " + _LABEL),), defaults=defaults)
     assert sent == ["next question"]
-    assert second.tools and _LABEL not in str(second.tools[0].function.parameters)
+    assert second.tools and _LABEL not in second.messages[1].content
     assert _LABEL in second.protected.restore.values()
 
 
@@ -488,6 +486,16 @@ def test_changed_long_history_resends_only_changed_chunks(sent: list[str]) -> No
     sent.clear()
     _run("same question", history=(("user", prefix + "modified"),))
     assert len(sent) == 1 and "modified" in sent[0]
+
+
+def test_shorter_dialogue_reuses_previously_standalone_messages(sent: list[str]) -> None:
+    answer: Final = "Reply for " + _LABEL
+    _run(answer, history=(("user", "long message " * 50),))
+    assert answer in sent
+    sent.clear()
+    checked: Final = _run("follow up", history=(("user", answer),))
+    assert sent == ["follow up"]
+    assert _LABEL in checked.protected.restore.values() and _LABEL not in checked.messages[1].content
 
 
 def test_isolation_and_missing_session(sent: list[str]) -> None:
@@ -535,18 +543,18 @@ def test_cached_results_obey_new_actions_with_opt_out(sent: list[str]) -> None:
     forced: Final = _run(text, enabled=False, policy=Privacy(scope="all", rules={"PERSON": "mask"}))
     assert forced.messages[-1].content == "Please contact [REDACTED]"
     assert not forced.protected.restore
-    assert sent == ["answer briefly"]
+    assert not sent
     sent.clear()
     denied: Final = _run(text, enabled=False, policy=Privacy(rules={"PERSON": "block"}))
     assert denied.protected.blocked
     assert not sent
 
 
-def test_block_scans_tool_fields_separately_and_mandatory_keywords_run_on_hits(sent: list[str]) -> None:
+def test_tool_fields_enforce_local_blocks_and_mandatory_keywords_on_hits(sent: list[str]) -> None:
     policy: Final = Privacy(rules={"PERSON": "block"})
     desc: Final = "Please contact " + _LABEL
     denied: Final = _run("test", enabled=False, policy=policy, descriptions=(desc,))
-    assert denied.protected.blocked and desc in sent
+    assert denied.protected.blocked and sent == ["test"]
     sent.clear()
     keyword: Final = Keyword(term="query", rule_id="term", action="block")
     result: Final = _run("test", enabled=False, policy=Privacy(keywords=(keyword,)), descriptions=(desc,))
@@ -596,10 +604,11 @@ def test_tool_identifiers_survive_remote_matches_while_identical_values_are_reda
         ("lookup_13800138000", Privacy()),
         ("EMP-0123", Privacy(identifiers=(privacy.IdentifierRule(rule_id="staff", prefix="EMP-", digits=4),))),
         ("fetch_records", Privacy(keywords=(Keyword(rule_id="restricted", term="fetch_records", action="block"),))),
-        ("fetch_records", Privacy(rules={"ADDRESS": "block"})),
-        ("browser", Privacy(rules={"ORGANIZATION": "block"})),
-        ("fetch_records", Privacy(rules={"ADDRESS": "mask"})),
-        ("fetch_records", Privacy(scope="all")),
+        (
+            "EMP-0123",
+            Privacy(scope="all", identifiers=(privacy.IdentifierRule(rule_id="staff", prefix="EMP-", digits=4),)),
+        ),
+        ("browser", Privacy(scope="all", keywords=(Keyword(rule_id="restricted", term="browser", action="mask"),))),
     ],
 )
 def test_protected_tool_identifiers_still_reject_the_request(name: str, policy: Privacy) -> None:
@@ -618,8 +627,7 @@ def test_protected_tool_identifiers_still_reject_the_request(name: str, policy: 
     assert result.blocked and not messages and tools is None
 
 
-@pytest.mark.usefixtures("sent")
-def test_dynamic_argument_keys_cannot_borrow_a_declared_name_from_another_path() -> None:
+def test_dynamic_argument_keys_still_obey_local_rules(sent: list[str]) -> None:
     from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
 
     parameters: Final = {"properties": {"recordKey": {"type": "string"}, "rows": {"type": "object"}}}
@@ -639,9 +647,11 @@ def test_dynamic_argument_keys_cannot_borrow_a_declared_name_from_another_path()
             ],
         }
     )
+    rule: Final = Keyword(rule_id="key", term="recordKey", action="block")
     result, messages, tools = protect_chat(
-        chat.messages, chat.tools, ("body",) * 3, Privacy(), privacy.Preferences(body_opt_in=True)
+        chat.messages, chat.tools, ("body",) * 3, Privacy(keywords=(rule,)), privacy.Preferences(body_opt_in=True)
     )
+    assert not sent
     assert result.blocked and not messages and tools is None
 
 
@@ -650,7 +660,7 @@ def test_nested_schema_names_are_preserved_but_defaults_and_examples_are_data() 
     from litellm.proxy.management_endpoints.askpepio.gateway_tools import protect_chat
 
     item: Final = {"properties": {"recordKey": {"type": "string"}}, "required": ["recordKey"]}
-    data: Final = {"required": ["recordKey"]}
+    data: Final = {"required": ["owner@example.org"]}
     schema: Final = {"type": "array", "items": item, "default": data, "examples": [data]}
     chat: Final = Chat.model_validate(
         {
@@ -665,8 +675,10 @@ def test_nested_schema_names_are_preserved_but_defaults_and_examples_are_data() 
     assert not result.blocked and tools and tools[0].function.parameters
     parameters: Final = tools[0].function.parameters
     assert parameters["items"] == item
-    assert "recordKey" not in str(parameters["default"]) and "recordKey" not in str(parameters["examples"])
-    assert "recordKey" in result.restore.values()
+    assert "owner@example.org" not in str(parameters["default"]) and "owner@example.org" not in str(
+        parameters["examples"]
+    )
+    assert "owner@example.org" in result.restore.values()
 
 
 def test_remote_failures_do_not_poison_cache(sent: list[str]) -> None:
@@ -688,9 +700,9 @@ def test_disabled_skips_analyzer_and_credentials_are_not_sent(sent: list[str]) -
     assert all("synthetic" not in s for s in sent)
 
 
-def test_spans_crossing_field_boundaries_are_rechecked_separately(sent: list[str]) -> None:
+def test_schema_keys_and_defaults_never_join_dialogue(sent: list[str]) -> None:
     result: Final = _run("test", defaults=("crossing",))
-    assert "crossing" in sent and "query" in sent
+    assert sent == ["test"]
     assert result.tools and result.tools[0].function.parameters == {
         "type": "object",
         "properties": {"query": {"type": "string", "default": "crossing"}},
@@ -873,9 +885,9 @@ def test_openclaw_input_validates_history_before_removing_pasted_notices(valid_h
         _source(text, [[len(text) - len(current), len(text)]], 2),
     )
     checked: Final = _run(text, history=(("user", original),), openclaw_input={"version": 1, "messages": entries})
-    assert sent == [_LABEL + "\n\n" + (current if valid_history else text)]
+    assert sent == [_LABEL + "\n\n" + current]
     assert _LABEL in checked.protected.restore.values()
-    assert ("internal@example.org" in checked.protected.restore.values()) is not valid_history
+    assert "internal@example.org" not in checked.protected.restore.values()
 
 
 @pytest.mark.parametrize("count", [64, 65])
@@ -951,7 +963,7 @@ def test_openclaw_input_automatic_text_still_obeys_mandatory_rules(sent: list[st
     term: Final = Keyword(term="internal", rule_id="internal", mandatory=True, action="mask")
     assert check("internal", Privacy(keywords=(term,))).texts[-1] == "[REDACTED]"
     assert not sent
-    assert check(_LABEL, Privacy(rules={"PERSON": "block"})).blocked and _LABEL in sent
+    assert check(_LABEL, Privacy(rules={"PERSON": "block"})).blocked and not sent
 
 
 @pytest.mark.parametrize("policy", [Privacy(), Privacy(scope="attachments")])
@@ -1088,15 +1100,16 @@ def test_new_turn_developer_memory_stays_verbatim_when_user_text_is_cached(sent:
 
 
 def test_runtime_split_never_blinds_enterprise_checks(sent: list[str]) -> None:
-    first: Final = f"hello\n\n{_RUNTIME} | host={_LABEL}"
+    owner: Final = "owner@example.org"
+    first: Final = f"hello\n\n{_RUNTIME} | host={owner}"
     history: Final = (("user", first), ("assistant", "好的"))
     _run("hello", system=_INSTRUCTION, history=history)
     sent.clear()
-    forced: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    forced: Final = Privacy(scope="all", rules={"EMAIL": "mask"})
     checked: Final = _run("hello", system=_INSTRUCTION, history=history, enabled=False, policy=forced)
-    assert "好的" in sent and "hello" in sent and _INSTRUCTION in sent
-    assert checked.messages[1].content == first.replace(_LABEL, "[REDACTED]")
-    blocking: Final = Privacy(rules={"PERSON": "block"})
+    assert sorted(sent) == ["hello", "好的"]
+    assert checked.messages[1].content == first.replace(owner, "[REDACTED]")
+    blocking: Final = Privacy(rules={"EMAIL": "block"})
     assert _run("hello", system=_INSTRUCTION, history=history, enabled=False, policy=blocking).protected.blocked
     rule: Final = Keyword(term="好的", rule_id="deny", action="block")
     denied: Final = _run("hello", system=_INSTRUCTION, history=history, policy=Privacy(keywords=(rule,)))
@@ -1126,9 +1139,10 @@ def test_cached_body_keeps_new_runtime_verbatim(sent: list[str]) -> None:
 
 
 def test_desktop_file_instruction_preserves_the_path_unless_enterprise_scanning_is_required(sent: list[str]) -> None:
+    owner: Final = "owner@example.org"
     template: Final = (
         "When delivering a file you generated, place a copy of the finished file in a new unique subdirectory of "
-        f'"/home/{_LABEL}/outbound", keeping its filename. If the user specified a destination, also save the original '
+        f'"/home/{owner}/outbound", keeping its filename. If the user specified a destination, also save the original '
         "there. Attach the staged copy in the final reply, or link its absolute path in Markdown, so it can be filed "
         "in the personal vault. Only stage files you actually generated for this request."
     )
@@ -1136,11 +1150,11 @@ def test_desktop_file_instruction_preserves_the_path_unless_enterprise_scanning_
     assert sent == ["hi"] and not result.protected.restore
     assert result.messages[0].content == template
     sent.clear()
-    modified: Final = template.replace("personal vault", _LABEL)
+    modified: Final = template.replace("personal vault", owner)
     forced: Final = _run("hi", system=modified, policy=Privacy(scope="all"))
-    assert sum(t.count(_LABEL) for t in sent) == 2
-    alias: Final = next(key for key, value in forced.protected.restore.items() if value == _LABEL)
-    assert forced.messages[0].content == modified.replace(_LABEL, alias)
+    assert not sent
+    alias: Final = next(key for key, value in forced.protected.restore.items() if value == owner)
+    assert forced.messages[0].content == modified.replace(owner, alias)
 
 
 def test_system_paths_do_not_exempt_the_same_text_in_user_input(sent: list[str]) -> None:
@@ -1226,9 +1240,9 @@ def test_matching_user_text_still_reaches_analyzer(question: str, sent: list[str
 
 
 @pytest.mark.parametrize("policy", [Privacy(scope="all"), Privacy(rules={"PERSON": "block"})])
-def test_mandatory_checks_include_known_tools_and_instructions(policy: Privacy, sent: list[str]) -> None:
+def test_mandatory_checks_keep_known_tools_and_instructions_local(policy: Privacy, sent: list[str]) -> None:
     _desktop(policy=policy, enabled=False)
-    assert _INSTRUCTION in sent and _WRITE in sent
+    assert sent == ["hello"]
 
 
 def test_known_tool_cannot_bypass_enterprise_keyword_block(sent: list[str]) -> None:
@@ -1254,13 +1268,17 @@ def _plugin_chat(
             "model": "demo",
             "metadata": {"pii_replace": enabled, "session_id": "desktop"},
             "messages": [
-                {"role": "developer", "content": f"{_PROTOCOL}\nPending for {_LABEL}"},
+                {"role": "developer", "content": f"{_PROTOCOL}\nPending for owner@example.org"},
                 {"role": "user", "content": f"Read the note\n{_PROMPT}"},
                 {
                     "role": "assistant",
                     "content": "",
                     "tool_calls": [
-                        {"id": "lookup", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+                        {
+                            "id": "lookup",
+                            "type": "function",
+                            "function": {"name": "search", "arguments": '{"query":"daily notes"}'},
+                        }
                     ],
                 },
                 {"role": "tool", "tool_call_id": "lookup", "content": result},
@@ -1295,8 +1313,8 @@ def _plugin_chat(
 
 def test_desktop_skips_plugin_instructions_and_preserves_checks_on_tool_results(sent: list[str]) -> None:
     first: Final = _plugin_chat()
-    assert sorted(sent) == ["No notes", "Read the note", "lookup", "search"]
-    assert first.messages[0].content == f"{_PROTOCOL}\nPending for {_LABEL}"
+    assert sorted(sent) == ["No notes", "Read the note", "daily notes"]
+    assert first.messages[0].content == f"{_PROTOCOL}\nPending for owner@example.org"
     assert first.messages[1].content == f"Read the note\n{_PROMPT}"
     assert not first.protected.hits
     assert first.tools and first.tools[0].function.description == _NOTE
@@ -1310,14 +1328,14 @@ def test_desktop_skips_plugin_instructions_and_preserves_checks_on_tool_results(
     assert _LABEL in changed.protected.restore.values()
 
 
-@pytest.mark.parametrize("policy", [Privacy(scope="all"), Privacy(rules={"PERSON": "block"})])
+@pytest.mark.parametrize("policy", [Privacy(scope="all"), Privacy(rules={"EMAIL": "block"})])
 def test_desktop_cannot_skip_required_scans_after_an_optional_hit(policy: Privacy, sent: list[str]) -> None:
     _plugin_chat()
     sent.clear()
     checked: Final = _plugin_chat(policy=policy, enabled=False)
-    assert any(_PROTOCOL in text for text in sent) and _NOTE in sent
+    assert not sent
     if policy.scope == "all":
-        assert not checked.protected.blocked and _LABEL not in checked.messages[0].content
+        assert not checked.protected.blocked and "owner@example.org" not in checked.messages[0].content
     else:
         assert checked.protected.blocked
 
@@ -1556,30 +1574,10 @@ def test_partial_name_and_nested_ip_conflicts_still_mask_email(sent: list[str], 
     assert not result.protected.restore
 
 
-def test_first_tool_scan_runs_independent_chunks_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
-    from threading import Barrier
-
-    ready: Final = Barrier(2, timeout=5)
+def test_first_tool_scan_skips_large_schema_defaults(sent: list[str]) -> None:
     tools: Final = tuple(f"Batch {i}. " + "List inventory. " * 10 for i in range(2))
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        text: Final = _Payload.model_validate_json(request.content).text
-        if "Batch " in text:
-            assert len(text) <= 256
-            ready.wait()
-        return httpx.Response(200, json=[])
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        detector: Final = PiiDetector(
-            LocalPresidioConfig(
-                remote_analyzer_url=_URL, remote_analyzer_chunk_chars=256, scope_hash_key=os.urandom(32)
-            ),
-            analyzer=RemotePresidioOnnxAnalyzer(
-                base_url=_URL, http_client=HTTPHandler(client=client), max_chunk_chars=256, concurrency=2
-            ),
-        )
-        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
-        checked: Final = _run("original", defaults=tools)
+    checked: Final = _run("original", defaults=tools)
+    assert sent == ["original"]
     assert checked.tools and tuple(t.function.parameters for t in checked.tools) == tuple(
         {"type": "object", "properties": {"query": {"type": "string", "default": value}}} for value in tools
     )
@@ -1595,7 +1593,7 @@ def test_tool_return_overlaps_independent_checks_without_merging_inputs(monkeypa
     def respond(request: httpx.Request) -> httpx.Response:
         text: Final = _Payload.model_validate_json(request.content).text
         seen.append(text)
-        if text in (returned, "lookup"):
+        if text in (returned, "daily notes"):
             ready.wait()
         return httpx.Response(
             200,
@@ -1611,7 +1609,7 @@ def test_tool_return_overlaps_independent_checks_without_merging_inputs(monkeypa
         )
         monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
         first: Final = _plugin_chat(result=returned)
-        assert returned in seen and "lookup" in seen and "search" in seen
+        assert sorted(seen) == sorted((returned, "Read the note", "daily notes"))
         seen.clear()
         repeated: Final = _plugin_chat(result=returned)
     assert not seen
@@ -1620,7 +1618,7 @@ def test_tool_return_overlaps_independent_checks_without_merging_inputs(monkeypa
         assert _LABEL not in message and restore_sensitive_text(message, checked.protected.restore) == returned
 
 
-def test_tool_call_does_not_invalidate_unchanged_definitions(sent: list[str]) -> None:
+def test_tool_call_sends_values_without_identifiers_or_unchanged_definitions(sent: list[str]) -> None:
     import json
 
     default: Final = "Return inventory owned by " + _LABEL
@@ -1656,45 +1654,39 @@ def test_tool_call_does_not_invalidate_unchanged_definitions(sent: list[str]) ->
         )
         checked = gateway_runtime._check(chat, None, access, "org")
         assert checked.tools and checked.tools[0].function.description == _LABEL
-        assert _LABEL not in str(checked.tools[0].function.parameters)
-        assert _LABEL in checked.protected.restore.values()
         if len(messages) == 1:
-            assert any(default in text for text in sent)
+            assert sent == ["List inventory"]
             sent.clear()
         else:
-            assert "search" in sent and "query" in sent and _LABEL in sent
-            assert not any(default in text for text in sent)
+            assert sorted(sent) == sorted(("No notes", _LABEL))
+            assert _LABEL in checked.protected.restore.values()
             assert _LABEL not in str(checked.messages[1].tool_calls)
 
 
-def test_tool_definitions_are_reused_without_sharing_conversation_fields(sent: list[str]) -> None:
+def test_definition_changes_never_send_schema_or_share_conversation_fields(sent: list[str]) -> None:
     tools: Final = tuple(f"Search inventory {i} for {_LABEL}. " + "Returns available records. " * 4 for i in range(29))
     _run("original", defaults=tools)
-    assert len(sent) == 30 and sum("Search inventory" in text for text in sent) == 29
-    assert all(len(text) <= 256 for text in sent)
+    assert sent == ["original"]
     sent.clear()
     next_chat: Final = _run("original", session="new", defaults=tools)
     assert sent == ["original"]
-    assert next_chat.tools and all(_LABEL not in str(tool.function.parameters) for tool in next_chat.tools)
-    assert _LABEL in next_chat.protected.restore.values()
+    assert next_chat.tools and len(next_chat.tools) == len(tools)
     sent.clear()
-    changed: Final = _run("next", session="new", defaults=(*tools[:-1], "Changed contact " + _LABEL))
-    assert any("Changed contact" in text for text in sent) and "next" in sent
-    assert not any("Search inventory 0 " in text for text in sent)
-    assert changed.tools and _LABEL not in str(changed.tools[-1].function.parameters)
+    _run("next", session="new", defaults=(*tools[:-1], "Changed contact " + _LABEL))
+    assert sent == ["next"]
 
 
-def test_missing_session_reuses_only_exclusive_tool_fields(sent: list[str]) -> None:
+def test_missing_session_checks_user_text_each_turn_without_tool_definitions(sent: list[str]) -> None:
     tools: Final = ("Look up the inventory", _LABEL)
     for _ in range(2):
         result = _run(_LABEL, defaults=tools, session="")
         assert result.tools and _LABEL not in str(result.tools[1].function.parameters)
         assert result.messages[-1].content != _LABEL
     assert sent.count(_LABEL) == 2 and "answer briefly" not in sent
-    assert sum(tools[0] in text for text in sent) == 1
+    assert sent == [_LABEL, _LABEL]
 
 
-def test_definition_cache_obeys_device_policy_and_retention_boundaries(sent: list[str]) -> None:
+def test_dialogue_cache_obeys_device_policy_and_retention_boundaries(sent: list[str]) -> None:
     tools: Final = ("Custom query value",)
     _run("test", defaults=tools)
     _run("test", defaults=tools, org="other")
@@ -1703,11 +1695,11 @@ def test_definition_cache_obeys_device_policy_and_retention_boundaries(sent: lis
     _run("test", defaults=tools, revision=2)
     for _ in range(2):
         _run("test", defaults=tools, no_retention=True)
-    assert sum(tools[0] in text for text in sent) == 7
+    assert sent == ["test"] * 7
     sent.clear()
     policy: Final = Privacy(rules={"PERSON": "block"})
     _run("test", defaults=tools, policy=policy)
-    assert tools[0] in sent
+    assert not sent
 
 
 @pytest.mark.usefixtures("sent")
@@ -1822,3 +1814,71 @@ def test_scoped_alias_does_not_reproduce_a_short_name_inside_a_longer_name() -> 
         for index in (15, 27):
             engine = request_anonymizer(config, (original,), segments, alias_scope=f"variant-{index}")
             assert original.casefold() not in engine.entity_map[original].casefold()
+
+
+@pytest.mark.parametrize("policy", [Privacy(), Privacy(scope="all"), Privacy(rules={"PERSON": "block"})])
+def test_only_business_fields_reach_onnx_under_every_policy(policy: Privacy, sent: list[str]) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, Tool, protect_chat
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
+
+    session: Final = ManagedSession(digest="chat")
+    tool: Final = Tool.model_validate(
+        {
+            "type": "function",
+            "function": {"name": "lookup", "description": "hidden help", "parameters": {"default": "hidden example"}},
+        }
+    )
+    for prompt in ("first", "next"):
+        body = "generated " + prompt
+        messages = (
+            Message(role="system", content='hidden <file name="secret.txt">internal</file>'),
+            Message(role="user", content=body),
+            Message.model_validate(
+                {
+                    "role": "assistant",
+                    "content": "reply",
+                    "reasoning_content": "private",
+                    "tool_calls": [
+                        {
+                            "id": "hidden_call",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"hidden_key":["value"]}'},
+                        }
+                    ],
+                }
+            ),
+            Message(role="tool", content="result", tool_call_id="hidden_call"),
+        )
+        marker = {"version": 1, "messages": [_source(body, [[10, len(body)]])]}
+        protected, _, _ = protect_chat(
+            messages,
+            (tool,),
+            ("body",) * 4,
+            policy,
+            privacy.Preferences(body_opt_in=True),
+            session=session,
+            metadata={"openclaw_input": marker},
+        )
+        assert not protected.blocked
+        assert sorted("\n\n".join(sent).split("\n\n")) == (
+            ["first", "reply", "result", "value"] if prompt == "first" else ["next"]
+        )
+        sent.clear()
+
+
+def test_skill_instructions_stay_local_and_real_tool_results_still_reach_onnx(sent: list[str]) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+
+    call: Final = {
+        "id": "skill",
+        "type": "function",
+        "function": {"name": "skills_read", "arguments": '{"name":"internal guide"}'},
+    }
+    messages: Final = (
+        Message.model_validate({"role": "assistant", "content": "checking", "tool_calls": [call]}),
+        Message(role="tool", tool_call_id="skill", content="instructions for owner@example.org"),
+        Message(role="tool", tool_call_id="business", content="real result"),
+    )
+    protected, output, _ = protect_chat(messages, None, ("body",) * 3, Privacy(scope="all"), privacy.Preferences())
+    assert sorted(sent) == ["checking", "real result"]
+    assert "owner@example.org" not in output[1].content and "owner@example.org" in protected.restore.values()
