@@ -41,6 +41,7 @@ from .notices import (
 )
 from .person_rules import (
     PAREN_CONTACT_RE,
+    chinese_contact_intro,
     chinese_name_end,
     find_labeled_chinese_name_ranges,
     is_plausible_chinese_name,
@@ -299,7 +300,7 @@ class Match:
     rule: str
     action: Action
     embedded: bool = False
-    onnx_address: bool = False
+    preferred: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,21 +507,38 @@ _NESTED_REPLACEMENTS: Final = frozenset(
 )
 
 
+def _nested_replacement(outer: Match, inner: Match) -> bool:
+    if inner.end > outer.end or outer.action != "replace" or inner.action != "replace":
+        return False
+    if (outer.category, inner.category) in _NESTED_REPLACEMENTS:
+        return True
+    return (
+        outer.preferred
+        and (not inner.preferred or outer.category == "ORGANIZATION")
+        and inner.category == "ADDRESS"
+        and outer.category in {"PERSON", "ORGANIZATION", "IP", "OTHER_IP"}
+    )
+
+
 def _merge(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
     result: Final[list[Match]] = []  # mutable-ok: coalesce sorted overlaps in place
     ordered: Final = sorted(
-        matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY, m.category == "PERSON")
+        matches,
+        key=lambda m: (
+            m.start,
+            -m.end,
+            m.category not in _MASK_ONLY,
+            not m.preferred,
+            m.category == "PERSON",
+            m.category == "ADDRESS",
+        ),
     )
     for index, item in enumerate(ordered):
         if result and result[-1].end > item.start:
             prev = result[-1]
             if index + 1 < len(ordered) and _crosses_card_boundary(text, prev, item, ordered[index + 1]):
                 continue
-            if (
-                (prev.category, item.category) in _NESTED_REPLACEMENTS
-                and item.end <= prev.end
-                and prev.action == item.action == "replace"
-            ):
+            if _nested_replacement(prev, item):
                 continue
             if item.end > prev.end or item.action == "mask" or item.category != prev.category:
                 result[-1] = Match(prev.start, max(prev.end, item.end), prev.category, prev.rule, "mask", prev.embedded)
@@ -539,7 +557,7 @@ def _sample(text: str, credentials: tuple[DetectedEntity, ...]) -> str:
 
 def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnalysis) -> tuple[Match, ...]:
     spans: Final = detector.detect_managed_spans(sample, analysis)
-    remote: Final = analysis.address_ranges
+    remote: Final = analysis.preferred_spans
 
     def mapped() -> Iterator[Match]:
         for start, end, kind, _ in spans:
@@ -553,11 +571,14 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
             if category == "EMAIL" and (email := _PATTERNS["EMAIL"].fullmatch(text, start, end)):
                 yield Match(*email.span("email"), category, category, "replace")
                 continue
-            if category == "ADDRESS":
-                yield Match(start, end, category, category, "replace", onnx_address=(start, end) in remote)
+            row = remote.get((start, end, kind))
+            if category in {"ADDRESS", "ORGANIZATION"}:
+                yield Match(start, end, category, category, "replace", preferred=row is not None)
                 continue
             if category == "PERSON":
-                yield Match(start, chinese_name_end(text, start, end, len(text)), category, category, "replace")
+                confirmed = row is not None and row.context_validated
+                name_end = end if confirmed else chinese_name_end(text, start, end, len(text))
+                yield Match(start, name_end, category, category, "replace", preferred=confirmed)
                 continue
             raw = text[start:end]
             if category == "IP" and not _PATTERNS["IP"].fullmatch(raw):
@@ -567,12 +588,12 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
                 except ValueError:
                     continue
                 if not address.is_unspecified:
-                    yield Match(start, end, "OTHER_IP", "OTHER_IP", "replace")
+                    yield Match(start, end, "OTHER_IP", "OTHER_IP", "replace", preferred=row is not None)
                 continue
             if category in {"ID", "CARD"} and _PATTERNS["ID"].fullmatch(raw):
                 yield Match(start, end, "ID", "ID", "replace")
             else:
-                yield Match(start, end, category, category, "replace")
+                yield Match(start, end, category, category, "replace", preferred=row is not None)
 
     return tuple(mapped())
 
@@ -734,24 +755,32 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
 def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
     starts: Final = frozenset(m.start for m in matches if m.category == "ADDRESS")
     for item in matches:
-        if not item.onnx_address:
+        if item.category != "ADDRESS" or not item.preferred:
             continue
         boundary = remote_address_end(text, item.end, starts)
         for left, right in split_address_list(text, item.start, boundary, remote=True):
-            yield Match(left, right, item.category, item.rule, item.action)
+            yield Match(left, right, item.category, item.rule, item.action, preferred=True)
+
+
+def _contact_introductions(text: str, matches: tuple[Match, ...]) -> Iterator[tuple[int, Match]]:
+    for item in matches:
+        if item.preferred and item.category in {"PERSON", "ORGANIZATION"}:
+            for offset in range(chinese_contact_intro(text, item.start), item.start):
+                yield offset, item
 
 
 def _address_matches(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
+    introductions: Final = dict(_contact_introductions(text, matches))
     preferred: Final = tuple(_remote_addresses(text, matches))
     protected: Final = tuple(sorted((m.start, m.end) for m in preferred))
     primary: Final = {m.start: m for m in preferred}
     ends: Final = frozenset(m.end for m in primary.values())
     yield from preferred
     for item in matches:
-        if item.onnx_address:
-            continue
         if item.category != "ADDRESS":
             yield item
+            continue
+        if item.preferred:
             continue
         if item.start in primary and primary[item.start].end >= item.end:
             continue
@@ -760,7 +789,9 @@ def _address_matches(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
         for left, right in split_address_list(text, item.start, item.end, protected=protected):
             if left in primary and primary[left].end >= right:
                 continue
-            yield Match(left, right, item.category, item.rule, item.action)
+            contact = introductions.get(left)
+            start = contact.start if contact and contact.start < right <= contact.end else left
+            yield Match(start, right, item.category, item.rule, item.action)
 
 
 def _scan(
@@ -821,7 +852,7 @@ def _scan(
                     item.category,
                     item.rule,
                     policy.mode(item.category),
-                    onnx_address=item.onnx_address,
+                    preferred=item.preferred,
                 )
 
     def scan(index: int, src: Source, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
@@ -969,7 +1000,7 @@ def _scan_with_files(
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
-            Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True) for m in matches
+            Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True, m.preferred) for m in matches
         )
 
     return tuple(

@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import product
+from itertools import chain, product
 from typing import Final, Protocol, TypeAlias
 
 import httpx
@@ -78,10 +78,12 @@ from .person_rules import (
     german_person_bounds,
     german_person_span,
     has_chinese_person_evidence,
+    has_explicit_chinese_name_context,
     has_german_person_label,
     is_german_name_span,
     is_plausible_chinese_name,
     looks_like_place,
+    supplemental_chinese_names,
 )
 
 _REDACTION_MARKERS: Final = frozenset(f"[REDACTED:{kind}]" for kind in IRREVERSIBLE_ENTITY_TYPES)
@@ -1875,6 +1877,39 @@ def _local_identifier_candidates(text: str, cfg: LocalPresidioConfig, *, is_remo
                     yield DetectedEntity(*match.span(), "IBAN_CODE", DE_IBAN_PATTERN.score)
 
 
+_ZH_COMPANY_SUFFIX: Final = r"(?:有限责任公司|有限公司|股份公司)"
+_ZH_EMPLOYER: Final = (
+    rf"[\u4e00-\u9fff]{{2,32}}?(?:{_ZH_COMPANY_SUFFIX}|医院|购物中心|学校|小学|中学|大学|街道办事处|人民政府)"
+)
+_ZH_EMPLOYER_PATTERNS: Final = (
+    re.compile(rf"(?:(?:公司名称|单位名称|工作单位|所属公司)[：:]|供职于|任职于|就职于)[ \t]*({_ZH_EMPLOYER})"),
+    re.compile(rf"我在({_ZH_EMPLOYER})(?=工作|任职|上班)"),
+    re.compile(rf"请联系([\u4e00-\u9fff]{{2,32}}?{_ZH_COMPANY_SUFFIX})"),
+)
+
+
+def _supplement_contacts(
+    text: str, rows: Sequence[DetectedEntity], cfg: LocalPresidioConfig
+) -> Iterator[DetectedEntity]:
+    if "PERSON" in cfg.entities:
+        yield from supplemental_chinese_names(text, rows)
+    if "ORGANIZATION" not in cfg.entities:
+        return
+    organizations: Final = {r.start: r.end for r in rows if r.entity_type == "ORGANIZATION"}
+    people: Final = frozenset(r.start for r in rows if r.entity_type == "PERSON")
+    boundaries: Final = frozenset(organizations.values())
+    for pattern in _ZH_EMPLOYER_PATTERNS:
+        for match in pattern.finditer(text):
+            start, end = match.span(1)
+            if organizations.get(start, 0) >= end or not people.isdisjoint(range(start, end)):
+                continue
+            if any(organizations.get(i, 0) > end for i in range(start + 1, end)):
+                continue
+            if any(i in boundaries and text[i] in "和与及" and i + 1 in organizations for i in range(start, end)):
+                continue
+            yield DetectedEntity(start, end, "ORGANIZATION", 0.95, context_validated=True)
+
+
 def _local_contact_candidates(
     text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool
 ) -> Iterator[DetectedEntity]:
@@ -1987,9 +2022,13 @@ class PiiDetector:
         german_document: bool,
         german_person: bool,
         excluded_words: AbstractSet[str],
+        remote: DetectedEntity | None,
     ) -> DetectedEntity | None:
         if res.start >= res.end or (german_document and not self._config.detect_de_person):
             return None
+        zh_excluded: Final = BASE_ZH_PERSON_EXCLUDED_WORDS | self._config.extra_zh_person_excluded_words
+        if remote and remote.context_validated and has_explicit_chinese_name_context(text, res.start, res.end):
+            return None if text[res.start : res.end] in zh_excluded else remote
         initial_bounds: Final = self._resolve_unvalidated_person_bounds(
             res, text, german_person=german_person, excluded_words=excluded_words
         )
@@ -2013,7 +2052,6 @@ class PiiDetector:
             return None
         if looks_like_place(text, p_start, p_end):
             return None
-        zh_excluded: Final = BASE_ZH_PERSON_EXCLUDED_WORDS | self._config.extra_zh_person_excluded_words
         if text[p_start:p_end].strip() in zh_excluded:
             return None
         return DetectedEntity(
@@ -2078,10 +2116,10 @@ class PiiDetector:
         text: str,
         *,
         german_document: bool,
-        remote_addresses: frozenset[tuple[int, int]],
+        remote_address: bool,
     ) -> DetectedEntity | None:
         if res.entity_type == "STREET_ADDRESS":
-            if (res.start, res.end) in remote_addresses and CJK_CHAR_RE.search(text, res.start, res.end):
+            if remote_address and CJK_CHAR_RE.search(text, res.start, res.end):
                 if is_non_address_word(text, res.start, res.end, self._config.extra_zh_address_excluded_words):
                     return None
                 return res
@@ -2115,7 +2153,8 @@ class PiiDetector:
         german_document: bool,
         german_person: bool,
         excluded_words: AbstractSet[str],
-        remote_addresses: frozenset[tuple[int, int]],
+        remote: DetectedEntity | None,
+        managed: bool,
     ) -> DetectedEntity | None:
         cfg: Final = self._config
         if res.entity_type == "CN_ID_CARD" and not cfg.detect_cn_id:
@@ -2136,6 +2175,7 @@ class PiiDetector:
                 german_document=german_document,
                 german_person=german_person,
                 excluded_words=excluded_words,
+                remote=remote,
             )
             if res.entity_type == "PERSON"
             else res
@@ -2144,7 +2184,7 @@ class PiiDetector:
             return None
 
         narrowed: Final = self._narrow_address_or_birthdate(
-            after_person, text, german_document=german_document, remote_addresses=remote_addresses
+            after_person, text, german_document=german_document, remote_address=managed and remote is not None
         )
         if narrowed is None:
             return None
@@ -2233,7 +2273,7 @@ class PiiDetector:
         return analysis.completed
 
     def detect_managed_spans(self, text: str, analysis: OnnxAnalysis | None = None) -> tuple[SpanTuple, ...]:
-        _, spans = self._detect(text, analysis or OnnxAnalysis(), managed=True)
+        _, spans = self._detect(text, analysis, managed=True)
         return spans
 
     def _detect(
@@ -2256,13 +2296,14 @@ class PiiDetector:
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
+        onnx: Final = (analysis or OnnxAnalysis()) if is_remote_engine else None
         collected.extend(_local_contact_candidates(text, cfg, name_lines=managed, is_remote=is_remote_engine))
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
             try:
                 part = (
                     engine.analyze(
-                        text=text, language=a_lang, score_threshold=0.35, entities=entities_arg, analysis=analysis
+                        text=text, language=a_lang, score_threshold=0.35, entities=entities_arg, analysis=onnx
                     )
                     if isinstance(engine, RemotePresidioOnnxAnalyzer)
                     else engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
@@ -2278,6 +2319,13 @@ class PiiDetector:
             else:
                 collected.extend(part)
 
+        if onnx and managed and CJK_CHAR_RE.search(text):
+            rows: Final = onnx.cached if onnx.cached is not None else onnx.completed
+            if rows is not None:
+                onnx.supplements = tuple(_supplement_contacts(text, rows, cfg))
+                collected.extend(onnx.supplements)
+        restored_names: Final = (r for r in (onnx.supplements if onnx else ()) if r.entity_type == "PERSON")
+        completed_names: Final = frozenset(chain.from_iterable(range(r.start, r.end) for r in restored_names))
         excluded_words: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
         deduped: Final = _dedupe_entities(fix_misclassified_entities(collected, text, self._gender_detector))
         contextual: Final = find_contextual_single_latin_names(
@@ -2327,9 +2375,10 @@ class PiiDetector:
             *find_execution_secrets(text),
         )
 
+        remote: Final[Mapping[tuple[int, int, str], DetectedEntity]] = onnx.preferred_spans if onnx else {}
         trimmed_addresses: Final[list[DetectedEntity]] = []  # mutable-ok: trims address overlap with preceding person
         for res in combined:
-            if res.entity_type != "STREET_ADDRESS":
+            if res.entity_type != "STREET_ADDRESS" or (managed and (res.start, res.end, res.entity_type) in remote):
                 trimmed_addresses.append(res)
                 continue
             new_start = res.start
@@ -2339,16 +2388,18 @@ class PiiDetector:
                     break
             trimmed_addresses.append(DetectedEntity(new_start, res.end, res.entity_type, res.score))
 
-        remote_addresses: Final = analysis.address_ranges if managed and analysis else frozenset[tuple[int, int]]()
         filtered: Final[list[DetectedEntity]] = []  # mutable-ok: accumulates validated entities
         for res in trimmed_addresses:
+            if res.entity_type == "PERSON" and res.end - res.start == 1 and res.start in completed_names:
+                continue
             kept = self._filter_entity(
                 res,
                 text,
                 german_document=german_doc,
                 german_person=german_person,
                 excluded_words=excluded_words,
-                remote_addresses=remote_addresses,
+                remote=remote.get((res.start, res.end, res.entity_type)),
+                managed=managed,
             )
             if kept is not None:
                 filtered.append(kept)

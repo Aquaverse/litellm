@@ -39,11 +39,19 @@ def _analyze_entity(kind: str, value: str, policy: Privacy, prefix: str = "") ->
     return _analyze_entities(kind, prefix + value, (value,), policy)
 
 
-def _analyze_entities(kind: str, source: str, values: tuple[str, ...], policy: Privacy) -> privacy.Protection:
+def _analyze_entities(
+    kind: str,
+    source: str,
+    values: tuple[str, ...],
+    policy: Privacy,
+    *,
+    part: privacy.Source = "attachment",
+    score: float = 0.96,
+) -> privacy.Protection:
     def respond(request: httpx.Request) -> httpx.Response:
         text: Final = _Payload.model_validate_json(request.content).text
         hits: Final = [
-            dict(start=text.index(value), end=text.index(value) + len(value), entity_type=kind, score=0.96)
+            dict(start=text.index(value), end=text.index(value) + len(value), entity_type=kind, score=score)
             for value in values
         ]
         return httpx.Response(200, json=hits)
@@ -53,7 +61,138 @@ def _analyze_entities(kind: str, source: str, values: tuple[str, ...], policy: P
             LocalPresidioConfig(remote_analyzer_url=_URL, scope_hash_key=os.urandom(32)),
             analyzer=RemotePresidioOnnxAnalyzer(base_url=_URL, http_client=HTTPHandler(client=client)),
         )
-        return privacy.protect((("attachment", source),), policy, privacy.Preferences(), detector=detector)
+        return privacy.protect(((part, source),), policy, privacy.Preferences(), detector=detector)
+
+
+@pytest.mark.parametrize("part", ("body", "attachment"))
+@pytest.mark.parametrize(
+    ("kind", "template", "values"),
+    (
+        ("PERSON", "{}先生今天来访。", ("王小路",)),
+        ("PERSON", "{}", ("王小路",)),
+        ("PERSON", "请通知{}明天来开会。", ("李小路",)),
+        ("PERSON", "我叫{}，很高兴认识你。", ("王小区",)),
+        ("PERSON", "请给{}写信。", ("王晓路",)),
+        ("PERSON", "联系人：{}和{}。", ("张三", "李小路")),
+        ("PERSON", "联系人：{}和{}。", ("张天和", "王明")),
+        ("PERSON", "联系人：{}与{}。", ("陈天与", "张三")),
+        ("PERSON", "联系人：{}及{}。", ("陈天及", "李四")),
+        ("PERSON", "联系人：{}及{}。", ("张三", "阿依古丽")),
+        ("PERSON", "联系人：{}与{}。", ("张三", "欧阳小路")),
+        ("PERSON", "{}女士今天来访。", ("阿依古丽",)),
+        ("PERSON", "{}先生今天来访。", ("王李明轩",)),
+        ("PERSON", "联系人：{} {}。", ("张天和", "王明")),
+        ("PERSON", "联系人：{} {}。", ("赵天与", "王明")),
+        ("PERSON", "联系人：{} {}。", ("陈天及", "王明")),
+        ("PERSON", "联系人：{} {}。", ("司马文和", "王明")),
+        ("ORGANIZATION", "公司名称：{}。", ("上海和平路科技有限公司",)),
+        ("ORGANIZATION", "请联系{}安排送货。", ("长安路贸易有限公司",)),
+        ("ORGANIZATION", "我在{}和{}工作。", ("云帆科技有限公司", "澄海贸易有限公司")),
+        ("ORGANIZATION", "我在{}工作。", ("北京星河大厦物业管理有限公司",)),
+        ("ORGANIZATION", "我在{}工作。", ("上海明月社区服务中心",)),
+        ("IP_ADDRESS", "地址：{}。", ("10.0.1.2",)),
+    ),
+)
+def test_onnx_policy_preserves_whole_entities(
+    part: privacy.Source, kind: str, template: str, values: tuple[str, ...]
+) -> None:
+    source: Final = template.format(*values)
+    category: Final = "IP" if kind == "IP_ADDRESS" else kind
+
+    def check(action: str) -> privacy.Protection:
+        policy: Final = Privacy.model_validate(
+            {"scope": "user" if action == "block" else "all", "rules": {category: action}}
+        )
+        return _analyze_entities(kind, source, values, policy, part=part)
+
+    replaced: Final = check("replace")
+    assert tuple(replaced.restore.values()) == values
+    assert replaced.texts == (template.format(*replaced.restore),)
+    assert restore_sensitive_text(replaced.texts[0], replaced.restore) == source
+    if len(values) == 2:
+        left, right = replaced.restore
+        assert restore_sensitive_text(right + "、" + left, replaced.restore) == values[1] + "、" + values[0]
+    assert [(h.category, h.action, h.count) for h in replaced.hits] == [(category, "replace", len(values))]
+    masked: Final = check("mask")
+    assert masked.texts == (template.format(*("[REDACTED]" for _ in values)),)
+    assert not masked.restore
+    assert [(h.category, h.action, h.count) for h in masked.hits] == [(category, "mask", len(values))]
+    blocked: Final = check("block")
+    assert blocked.blocked and not blocked.texts and not blocked.restore
+    assert {h.category for h in blocked.hits} == {category}
+
+
+@pytest.mark.parametrize(
+    ("template", "value", "fragments"),
+    (
+        ("我叫{}，很高兴认识你。", "王李明轩", ("李明轩",)),
+        ("我叫{}。", "阿依古丽", ("依",)),
+        ("请通知{}明天来开会。", "张天和", ("张", "和")),
+        ("请通知{}明天来开会。", "艾力·买买提", ()),
+        ("{}女士今天来访。", "欧阳小路", ("欧", "小")),
+        ("我叫{}。", "张三", ()),
+    ),
+)
+def test_onnx_policy_fills_missing_name_characters(template: str, value: str, fragments: tuple[str, ...]) -> None:
+    source: Final = template.format(value)
+    replaced: Final = _analyze_entities("PERSON", source, fragments, Privacy(scope="all"))
+    assert tuple(replaced.restore.values()) == (value,)
+    assert replaced.texts == (template.format(*replaced.restore),)
+    mask: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    assert _analyze_entities("PERSON", source, fragments, mask).texts == (template.format("[REDACTED]"),)
+    assert _analyze_entities("PERSON", source, fragments, Privacy(rules={"PERSON": "block"})).blocked
+
+
+def test_onnx_policy_keeps_company_and_street_separate() -> None:
+    company: Final = "上海和平路科技有限公司"
+    street: Final = "北京市中山路8号"
+    source: Final = f"请联系{company}安排送货，地址：{street}。"
+    result: Final = _analyze_entities("ORGANIZATION", source, ("上海", "和平路科技有限公司"), Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (company, street)
+    left, right = result.restore
+    assert result.texts == (f"请联系{left}安排送货，地址：{right}。",)
+    assert restore_sensitive_text(right + "、" + left, result.restore) == street + "、" + company
+
+
+@pytest.mark.parametrize(
+    ("template", "employer", "streets"),
+    (
+        ("公司名称：{}。", "杭州中山路贸易有限公司", ("杭州中山路",)),
+        ("我在{}工作。", "上海市第一人民医院", ()),
+        ("供职于{}。", "杭州中山路医院", ("杭州中山路医院",)),
+    ),
+)
+def test_onnx_policy_recovers_explicit_employers(
+    template: str, employer: str, streets: tuple[str, ...]
+) -> None:
+    source: Final = template.format(employer)
+    result: Final = _analyze_entities("STREET_ADDRESS", source, streets, Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (employer,)
+    assert [h.category for h in result.hits] == ["ORGANIZATION"]
+    mask: Final = Privacy(scope="all", rules={"ORGANIZATION": "mask"})
+    assert _analyze_entities("STREET_ADDRESS", source, streets, mask).texts == (template.format("[REDACTED]"),)
+    block: Final = Privacy(rules={"ORGANIZATION": "block"})
+    assert _analyze_entities("STREET_ADDRESS", source, streets, block).blocked
+    if streets:
+        assert _analyze_entities("STREET_ADDRESS", source, streets, Privacy(rules={"ADDRESS": "block"})).blocked
+
+
+def test_onnx_policy_does_not_treat_a_road_as_a_person() -> None:
+    policy: Final = Privacy(scope="all", rules={"PERSON": "block"})
+    result: Final = _analyze_entities("PERSON", "地址：中山路18号。", ("中山路",), policy)
+    assert not result.blocked
+    assert tuple(result.restore.values()) == ("中山路18号",)
+    weak: Final = _analyze_entities("PERSON", "请联系中山路附近的店。", ("中山路",), policy, score=0.45)
+    assert not weak.blocked
+
+
+def test_onnx_conflict_keeps_stricter_address_policy() -> None:
+    company: Final = "上海和平路科技有限公司"
+    mask: Final = Privacy(scope="all", rules={"ADDRESS": "mask"})
+    protected: Final = _analyze_entity("ORGANIZATION", company, mask)
+    assert protected.texts == ("[REDACTED]",) and not protected.restore
+    block: Final = Privacy(rules={"ADDRESS": "block"})
+    assert _analyze_entity("ORGANIZATION", company, block).blocked
 
 
 @pytest.mark.parametrize(
@@ -144,6 +283,13 @@ def test_remote_address_list_preserves_independent_mappings(
     left, right = result.restore
     assert result.texts == (prefix + left + separator + right,)
     assert restore_sensitive_text(right + "、" + left, result.restore) == second + "、" + first
+    assert _stream_restored(result, right + separator + left) == second + separator + first
+    masked: Final = _analyze_entities("STREET_ADDRESS", source, remote, Privacy(scope="all", rules={"ADDRESS": "mask"}))
+    assert masked.texts == (prefix + "[REDACTED]" + separator + "[REDACTED]",)
+    assert not masked.restore
+
+
+def _stream_restored(result: privacy.Protection, text: str) -> str:
     state: Final = StreamRestoreState(restore_map=RestoreMap(result.restore))
 
     def stream(content: str) -> str:
@@ -151,10 +297,7 @@ def test_remote_address_list_preserves_independent_mappings(
         state.process_chunk({"choices": [{"delta": delta, "finish_reason": None if content else "stop"}]})
         return delta["content"]
 
-    assert "".join(stream(char) for char in right + separator + left) + stream("") == second + separator + first
-    masked: Final = _analyze_entities("STREET_ADDRESS", source, remote, Privacy(scope="all", rules={"ADDRESS": "mask"}))
-    assert masked.texts == (prefix + "[REDACTED]" + separator + "[REDACTED]",)
-    assert not masked.restore
+    return "".join(stream(char) for char in text) + stream("")
 
 
 def test_remote_email_may_include_the_conjunction_but_not_the_preceding_phone() -> None:
@@ -201,7 +344,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
             dict(start=m.start(), end=m.end(), entity_type=m.lastgroup or "PERSON", score=1.0)
             for m in re.finditer(
                 rf"{_LABEL}|Li\.Ming|call_Grace42|(?P<STREET_ADDRESS>fetch_records|recordKey|{_ADDRESS})"
-                r"|(?P<ORGANIZATION>browser)",
+                r"|王小路|(?P<ORGANIZATION>browser|上海和平路科技有限公司)",
                 text,
             )
         ]
@@ -282,6 +425,36 @@ def _run(
         Settings(),
     )
     return gateway_runtime._check(chat, None, access, org)
+
+
+@pytest.mark.parametrize(
+    ("category", "value", "suffix"),
+    (("PERSON", "王小路", "先生今天来访。"), ("ORGANIZATION", "上海和平路科技有限公司", "今天开业。")),
+)
+def test_cached_onnx_policy(sent: list[str], category: str, value: str, suffix: str) -> None:
+    question: Final = value + suffix
+    first: Final = _run(question).protected
+    assert tuple(first.restore.values()) == (value,)
+    assert question in sent
+    sent.clear()
+    assert _run(question).protected.restore == first.restore
+    assert not sent
+    masked: Final = _run(question, policy=Privacy.model_validate({"rules": {category: "mask"}})).protected
+    assert "[REDACTED]" + suffix in masked.texts and not masked.restore
+    block: Final = Privacy.model_validate({"rules": {category: "block"}})
+    assert _run(question, enabled=False, policy=block).protected.blocked
+
+
+def test_onnx_policy_keeps_contact_and_company_separate(sent: list[str]) -> None:
+    name: Final = "王小路"
+    company: Final = "上海和平路科技有限公司"
+    question: Final = f"请联系{name}和{company}。"
+    result: Final = _run(question, policy=Privacy(scope="all")).protected
+    assert question in sent
+    assert tuple(result.restore.values()) == (name, company)
+    left, right = result.restore
+    assert f"请联系{left}和{right}。" in result.texts
+    assert _stream_restored(result, right + "、" + left) == company + "、" + name
 
 
 def test_cached_remote_address_keeps_its_boundary_and_alias(sent: list[str]) -> None:

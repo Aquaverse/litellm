@@ -300,8 +300,71 @@ def _chinese_surname_length(name: str) -> int:
     return 1 if name and name[0] in CHINESE_SINGLE_SURNAMES else 0
 
 
+_ZH_NON_NAMES: Final = frozenset(("公司", "管理员", "经理", "程序员", "全员", "全部", "家里", "家人", "家中", "家属"))
+_ZH_NAME_SHAPE: Final = re.compile(r"[\u4e00-\u9fff]{2,4}?|[\u4e00-\u9fff]{1,8}(?:·[\u4e00-\u9fff]{1,8}?){1,3}")
+_ZH_INTRODUCED_NAME: Final = re.compile(rf"(?:我叫|本人叫)[ \t]*({_ZH_NAME_SHAPE.pattern})(?=$|[，。,；;！!？?])")
+_ZH_SCHEDULED_CONTACT: Final = re.compile(rf"(?:请通知|请联系)[ \t]*({_ZH_NAME_SHAPE.pattern})(?=今天|明天|后天)")
+_ZH_LIST_LAST_NAME: Final = re.compile(rf"(?<=[和与及])({_ZH_NAME_SHAPE.pattern})(?=$|[，。,；;！!？?])")
+_ZH_LIST_GAP: Final = re.compile(rf"(?:{_ZH_NAME_LIST_JOIN}|[ \t\u3000])[ \t\u3000]*$")
+
+
+def chinese_contact_intro(text: str, start: int) -> int:
+    before: Final = text[max(0, start - 20) : start]
+    intro: Final = _ZH_PERSON_INTRO_RE.search(before) or _ZH_PERSON_PREFIX_RE.search(before)
+    if not intro:
+        return start
+    left: Final = start - len(intro.group())
+    return left - 1 if left and text[left - 1] == "请" else left
+
+
+def supplemental_chinese_names(text: str, rows: Sequence[DetectedEntity]) -> Iterator[DetectedEntity]:
+    people: Final = {r.start: r.end for r in rows if r.entity_type == "PERSON"}
+    ends: Final = frozenset(people.values())
+    for pattern in (_ZH_INTRODUCED_NAME, _ZH_SCHEDULED_CONTACT, _ZH_TITLED_NAME_RE, _ZH_LIST_LAST_NAME):
+        for match in pattern.finditer(text):
+            left, right = match.span(1)
+            if pattern is _ZH_LIST_LAST_NAME and left - 1 not in ends:
+                continue
+            name = match[1]
+            if name in _ZH_NON_NAMES or name.endswith(("先生", "女士", "老师", "经理", "公司", "部门", "开会")):
+                continue
+            parts = tuple((i, people[i]) for i in range(left, right) if i in people)
+            if (left, right) in parts or any(b > right for _, b in parts):
+                continue
+            if sum(b - a >= 2 for a, b in parts) > 1:
+                continue
+            if pattern is _ZH_LIST_LAST_NAME and (
+                not parts or not _ZH_NAME_LIST_LABEL.search(text[max(0, left - 20) : left])
+            ):
+                continue
+            if not parts and "·" not in name and not is_plausible_chinese_name(name):
+                continue
+            yield DetectedEntity(left, right, "PERSON", 0.95, context_validated=True)
+
+
+def has_explicit_chinese_name_context(text: str, start: int, end: int) -> bool:
+    name: Final = text[start:end]
+    if name in _ZH_NON_NAMES or not _ZH_NAME_SHAPE.fullmatch(name):
+        return False
+    if start == 0 and end == len(text):
+        return True
+    before: Final = text[max(0, start - 20) : start]
+    after: Final = text[end : end + 10]
+    return bool(
+        _ZH_PERSON_SUFFIX_RE.match(after)
+        or _OCR_LABEL_END_RE.search(before)
+        or (
+            not re.match(r"\s*\d", after)
+            and (
+                chinese_contact_intro(text, start) < start
+                or (_ZH_NAME_LIST_LABEL.search(before) and _ZH_LIST_GAP.search(before))
+            )
+        )
+    )
+
+
 def is_plausible_chinese_name(name: str) -> bool:
-    if not name or name in {"公司", "管理员", "经理", "程序员", "全员", "全部", "家里", "家人", "家中", "家属"}:
+    if not name or name in _ZH_NON_NAMES:
         return False
     if not all("\u4e00" <= ch <= "\u9fff" for ch in name):
         return False
