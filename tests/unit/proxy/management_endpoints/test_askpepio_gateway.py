@@ -2083,7 +2083,7 @@ def test_openclaw_input_tracks_the_wire_message_across_attachments_and_automatic
     assert re.findall(r"^- `([^`]+)`", result.notice, re.M) == ["first@example.org", "second@example.org"]
     assert "隐私保护记录" in result.notice
     managed: Final = gateway_runtime.Managed(
-        "call", "demo", checked.messages, result.restore, _restoration_store(), "active", None, notice=result.notice
+        "call", "demo", checked.messages, result.restore, _restoration_store(), "active", None
     )
     outbound: Final = json.dumps(managed.sanitized())
     assert "openclaw_input" not in outbound and "sha256" not in outbound
@@ -2119,7 +2119,7 @@ def test_openclaw_input_authored_update_is_analyzed_and_shown(monkeypatch: pytes
 
 
 def _managed_reply(
-    email: str, *, key: str, ui: bool, restore_tools: bool = True
+    email: str, *, key: str, ui: bool, restore_tools: bool = True, show: bool = False
 ) -> tuple[gateway_runtime.Managed, str]:
     import litellm
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
@@ -2131,7 +2131,7 @@ def _managed_reply(
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
     from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
 
-    config: Final = LocalPresidioConfig(show_replacements=True, allow_ui_restore=ui)
+    config: Final = LocalPresidioConfig(show_replacements=not show, allow_ui_restore=ui)
     guardrail: Final = LocalPresidioGuardrail(
         guardrail_name="local-pii",
         default_on=False,
@@ -2143,7 +2143,11 @@ def _managed_reply(
     chat: Final = Chat.model_validate(
         {
             "model": "demo",
-            "metadata": {"pii_replace": True, **({} if restore_tools else {"pii_restore_tools": False})},
+            "metadata": {
+                "pii_replace": True,
+                **({"pii_show_replacements": True} if show else {}),
+                **({} if restore_tools else {"pii_restore_tools": False}),
+            },
             "tools": [{"type": "function", "function": {"name": "lookup", "description": "schema@example.org"}}],
             "messages": [
                 {"role": "system", "content": "system@example.org"},
@@ -2178,7 +2182,7 @@ def _managed_reply(
         None,
         checked.tools,
         tool_restore=checked.protected.tool_restore,
-        notice=checked.protected.notice,
+        privacy_notice=checked.protected.privacy_notice,
     )
     protected: Final = managed.messages[-1].content
     assert isinstance(protected, str)
@@ -2210,8 +2214,58 @@ async def _managed_deltas(
     return tuple(ChoiceDelta.model_validate(choice["delta"]) for choice in choices)
 
 
+@pytest.mark.asyncio
+async def test_count_only_reply_has_no_replacement_log() -> None:
+    from litellm.types.utils import ModelResponse
+
+    question: Final = "维修站北区有 16 件，已关闭 9 件。回访邮箱 desk01@example.invalid。只报未关闭件数。"
+    managed, sent = _managed_reply(question, key="active", ui=True)
+    assert "desk01@example.invalid" not in sent
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": "7 件"}}])
+    assert (await managed.restored(response)).choices[0].message.content == "7 件"
+    deltas: Final = await _managed_deltas(managed, ({"content": "7"}, {"content": " 件"}), "stop")
+    assert "".join(delta.content or "" for delta in deltas) == "7 件"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("show", "ui", "key"),
+    [(True, True, "active"), (False, True, "active"), (True, False, "active"), (True, True, "revoked")],
+)
+async def test_private_replacements_require_opt_in_and_authorization(show: bool, ui: bool, key: str) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+    from litellm.types.utils import ModelResponse
+
+    email: Final = "reader@example.org"
+    managed, alias = _managed_reply(email, key=key, ui=ui, show=show)
+    expected: Final = (
+        {"replacements": [{"type": "EMAIL", "original": email, "surrogate": alias}]}
+        if show and ui and key == "active"
+        else None
+    )
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": "7"}}])
+    result: Final = (await managed.restored(response)).model_dump()
+    assert result.get("privacy_notice") == expected
+    assert result["choices"][0]["message"]["content"] == "7"
+    assert "privacy_notice" not in response.model_dump()
+    assert "privacy_notice" not in str(managed.sanitized())
+
+    async def chunks(tool: bool) -> AsyncGenerator[str | bytes, None]:
+        delta = {"tool_calls": [{"index": 0}]} if tool else {"content": "7"}
+        yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n"
+        yield 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    for tool in (False, True):
+        events = [json.loads(line[5:]) async for line in managed.stream(chunks(tool)) if "[DONE]" not in line]
+        assert [e["privacy_notice"] for e in events if "privacy_notice" in e] == (
+            [expected] if expected and not tool else []
+        )
+        assert email not in str([e["choices"] for e in events])
+
+
 async def _assert_recipient_round_trip(template: str, recipients: tuple[str, ...]) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
     from litellm.types.utils import ModelResponse
 
     original: Final = template.format(*recipients)
@@ -2221,11 +2275,10 @@ async def _assert_recipient_round_trip(template: str, recipients: tuple[str, ...
     aliases: Final = {raw: alias for alias, raw in managed.restore.items() if raw in recipients}
     assert set(aliases) == set(recipients)
     assert sent == template.format(*(aliases[address] for address in recipients))
-    expected: Final = original + build_replacement_notice(aliases, "zh")
     response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": sent}}])
-    assert (await managed.restored(response)).choices[0].message.content == expected
+    assert (await managed.restored(response)).choices[0].message.content == original
     deltas: Final = await _managed_deltas(managed, tuple({"content": char} for char in sent), "stop")
-    assert "".join(delta.content or "" for delta in deltas) == expected
+    assert "".join(delta.content or "" for delta in deltas) == original
 
 
 _CHINESE_JOINS: Final = ("和", "与", "及", "或", "以及", "或者", "还有")
@@ -2246,7 +2299,7 @@ _CONTACT_SEPARATORS: Final = (
     ("second85@example.org", "sec.ond+tag@example.net", "qa819@example.org"),
     ids=("plain", "dotted-plus-tag", "repeated"),
 )
-async def test_recipient_separators_survive_replies_and_stay_out_of_the_notice(separator: str, second: str) -> None:
+async def test_recipient_separators_survive_replies_without_extra_text(separator: str, second: str) -> None:
     await _assert_recipient_round_trip("发给{}" + separator + "{}。", ("qa819@example.org", second))
 
 
@@ -2425,14 +2478,12 @@ async def test_mixed_recipient_separators_preserve_order_and_punctuation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("key", "ui"), (("active", True), ("revoked", True), ("active", False)))
-async def test_managed_reply_shows_only_current_user_replacements_while_authorized(key: str, ui: bool) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+async def test_managed_reply_restores_requested_values_only_while_authorized(key: str, ui: bool) -> None:
     from litellm.types.utils import ModelResponse
 
     email: Final = "alice.qa39@example.org"
     managed, alias = _managed_reply(email, key=key, ui=ui)
-    notice: Final = build_replacement_notice({email: alias}, "zh")
-    expected: Final = email + notice if key == "active" and ui else alias
+    expected: Final = email if key == "active" and ui else alias
     response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": alias}}])
     restored: Final = await managed.restored(response)
     assert restored.choices[0].message.content == expected
@@ -2554,11 +2605,9 @@ def test_tool_access_cannot_export_enterprise_terms_or_override_deployment_polic
 
 
 @pytest.mark.asyncio
-async def test_gmail_address_round_trips_across_tool_fragments_then_appears_in_final_notice() -> None:
+async def test_gmail_address_round_trips_across_tool_fragments_without_leaking_into_final_text() -> None:
     import json
     from itertools import chain
-
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
 
     email: Final = "alice.qa39+tag@GMAIL.com"
     managed, alias = _managed_reply(email, key="active", ui=True)
@@ -2577,7 +2626,7 @@ async def test_gmail_address_round_trips_across_tool_fragments_then_appears_in_f
     calls: Final = tuple(chain.from_iterable(d.tool_calls or () for d in deltas))
     assert json.loads("".join(c.function.arguments or "" for c in calls if c.function)) == {"to": email}
     final: Final = await _managed_deltas(managed, ({"content": "Done"},), "stop")
-    assert "".join(d.content or "" for d in final) == "Done" + build_replacement_notice({email: alias}, "zh")
+    assert "".join(d.content or "" for d in final) == "Done"
 
 
 @pytest.mark.parametrize(
@@ -2634,7 +2683,6 @@ async def test_managed_reply_restores_only_visible_text_blocks(authorized: bool)
         {"choices": [{"message": {"content": blocks}}]},
         restore={alias: original},
         tool_restore={},
-        notice="",
         phone_tail_requested=False,
         allowed=allowed,
     )

@@ -970,7 +970,7 @@ async def test_pre_call_post_call_logging_and_tool_restore_authorization() -> No
 
 
 @pytest.mark.asyncio
-async def test_streaming_iterator_restores_split_tokens_respects_word_boundaries_and_appends_notice() -> None:
+async def test_streaming_iterator_restores_split_tokens_respects_word_boundaries_without_openclaw_notice() -> None:
     guardrail: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(
             pii_replace_enable="true",
@@ -1019,10 +1019,99 @@ async def test_streaming_iterator_restores_split_tokens_respects_word_boundaries
         assembled_parts.append(delta_content)
 
     full_output: Final = "".join(assembled_parts)
-    assert f"Hi John Doe, compound {fake_first}ine stays untouched, phone 13800138000." in full_output
-    assert "Privacy protection log" in full_output
-    assert "`John Doe`" in full_output
+    assert full_output == f"Hi John Doe, compound {fake_first}ine stays untouched, phone 13800138000."
     assert guardrail.stream_restore_map_for_request(req) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contact", ("", "回访邮箱 desk01@example.invalid。"), ids=("R01A", "R01B"))
+async def test_session_privacy_returns_only_the_requested_count(contact: str) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata", show_replacements=True),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(user_id="reader")
+    question: Final = f"维修站北区有 16 件，已关闭 9 件。{contact}只报未关闭件数。"
+    message: Final = {"role": "user", "content": question}
+    request: Final[dict[str, object]] = {"metadata": {"pii_replace": True}, "messages": [message]}
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    assert "desk01@example.invalid" not in message["content"]
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": "7 件"}}])
+    reply: Final = await guard.async_post_call_success_hook(request, auth, response)
+    assert isinstance(reply, ModelResponse)
+    choice: Final = reply.choices[0]
+    assert isinstance(choice, Choices) and choice.message.content == "7 件"
+
+
+def test_legacy_notice_cleanup_only_removes_complete_assistant_footers() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import clean_request_history
+
+    prefix: Final = "Answer\r\n\r\n---\r\n🔒 **隐私保护记录**\r\n"
+    text: Final = prefix + "- \x60reader@example.org\x60 → \x60alias@example.org\x60\r\n- … +1"
+    blocks: Final = [{"type": "text", "text": text[:14]}, {"type": "text", "text": text[14:]}]
+    assistant: Final = {"role": "assistant", "content": blocks, "privacy_notice": {"replacements": []}}
+    prose: Final = {"role": "assistant", "content": prefix + "Explanation"}
+    clean_request_history([assistant, prose])
+    assert "privacy_notice" not in assistant
+    assert [part["text"] for part in blocks] == ["Answer", ""]
+    assert prose["content"] == prefix + "Explanation"
+
+
+@pytest.mark.parametrize("encoding", ["object", "sse", "bytes", "json"])
+def test_private_stream_notice_only_on_first_non_tool_stop(encoding: str) -> None:
+    import json
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    notice: Final = {
+        "replacements": [{"type": "EMAIL", "original": "reader@example.org", "surrogate": "alias@example.org"}]
+    }
+
+    def chunk(state: StreamRestoreState, tool: bool = False) -> str:
+        choice = {"delta": {"tool_calls": [{"index": 0}]} if tool else {}, "finish_reason": None if tool else "stop"}
+        event = {"choices": [choice]}
+        data = ("data: " if encoding in ("sse", "bytes") else "") + json.dumps(event) + "\n\n"
+        result, _ = state.process_chunk(
+            event if encoding == "object" else data.encode() if encoding == "bytes" else data
+        )
+        return str(result)
+
+    mapping: Final = RestoreMap(
+        {"alias@example.org": "reader@example.org"}, privacy_notice=notice, allow_tool_restore=False
+    )
+    regular: Final = StreamRestoreState(mapping)
+    assert "privacy_notice" in chunk(regular)
+    assert "privacy_notice" not in chunk(regular)
+    tools: Final = StreamRestoreState(mapping)
+    assert "privacy_notice" not in chunk(tools, tool=True)
+    assert "privacy_notice" not in chunk(tools)
+
+
+@pytest.mark.asyncio
+async def test_standalone_replacements_are_separate_and_masked() -> None:
+    from litellm.types.utils import ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata", show_replacements_original="masked"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(user_id="reader")
+    message: Final = {"role": "user", "content": "reader@example.org"}
+    request: Final[dict[str, object]] = {
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [message],
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": "Done"}}])
+    reply: Final = await guard.async_post_call_success_hook(request, auth, response)
+    assert isinstance(reply, ModelResponse)
+    result: Final = reply.model_dump()
+    assert result["choices"][0]["message"]["content"] == "Done"
+    assert result["privacy_notice"]["replacements"][0]["surrogate"] == message["content"]
+    assert "reader@example.org" not in str(result)
 
 
 @pytest.mark.asyncio
@@ -2785,10 +2874,7 @@ async def test_openclaw_skips_system_prompts_and_runtime_wrappers_across_protoco
     final_chat_text: Final = str(
         restored_chat.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # Choices union
     )
-    assert "`张三`" in final_chat_text
-    assert "`+86 1380013 8000`" in final_chat_text
-    assert "`alice@example.org`" not in final_chat_text
-    assert "Nexus" not in final_chat_text
+    assert final_chat_text == "短信通道不可用。"
 
     analyzed_inputs.clear()
     anth_req: dict[str, object] = {  # mutable-ok: OpenClaw Anthropic Messages request

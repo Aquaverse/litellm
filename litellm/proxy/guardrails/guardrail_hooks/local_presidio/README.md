@@ -21,6 +21,18 @@ guardrails:
       remote_analyzer_version: cluener-v2
 ```
 
+## Opt-in Chat Completions privacy log
+
+OpenClaw and managed AskPepio requests keep assistant text free of privacy logs. Set `metadata.pii_show_replacements` to the boolean `true` for a client-only log. This preference is separate from the redaction switches and the legacy standalone `show_replacements` Markdown option. It grants no restoration rights.
+
+When UI restoration is authorized and the current user input has reversible replacements, the response includes a top-level `privacy_notice`. For streaming, read it from the final `stop` chunk. Tool calls do not include the field.
+
+```json
+{"privacy_notice":{"replacements":[{"type":"EMAIL","original":"reader@example.org","surrogate":"alias@example.org"}]}}
+```
+
+The log respects `show_replacements_original` and `notice_max_items` (up to 20 entries). A positive `omitted` count indicates additional entries. Display the values as plain text. Discard the field before logging, persisting or resending the response. Older Chinese and English Markdown footers are removed from assistant history before detection.
+
 The concurrency limit applies to each analyzer instance. Two proxy workers with one instance each can send four requests at once. The total time budget covers queueing, chunks and retries during remote detection. A timed out HTTP call keeps its slot until the transport finishes. Increase `remote_analyzer_version` when models or recognition rules change so cached results, including empty results, stay separate.
 
 Authentication failures, redirects, invalid results and explicit `analysis_busy`, `analysis_incomplete` or `analysis_failed` responses stop the request even with local fallback enabled. Test this with synthetic data and verify the upstream model receives no request.

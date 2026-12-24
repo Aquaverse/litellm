@@ -9,6 +9,7 @@ MAX_CHAT_CHARS: Final = 1_200_000
 MAX_ARGUMENT_CHARS: Final = 200_000
 MAX_TOOL_CALLS: Final = 128
 
+PrivacyNotice: TypeAlias = Mapping[str, object]
 SpanTuple: TypeAlias = tuple[int, int, str, float]
 BoundingBox: TypeAlias = tuple[float, float, float, float]
 OcrWordBox: TypeAlias = tuple[int, int, BoundingBox]
@@ -136,12 +137,14 @@ class RestoreMap(dict[str, str]):
         mapping: Mapping[str, str] | None = None,
         *,
         notice: str = "",
+        privacy_notice: PrivacyNotice | None = None,
         allow_tool_restore: bool = True,
         allow_ui_restore: bool = True,
         receipt: PrivacyPolicyReceipt | None = None,
     ) -> None:
         super().__init__(mapping or {})
         self.notice = notice
+        self.privacy_notice = privacy_notice
         self.allow_tool_restore = allow_tool_restore
         self.allow_ui_restore = allow_ui_restore
         self.receipt = receipt

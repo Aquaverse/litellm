@@ -14,7 +14,7 @@ from .config import LocalPresidioConfig
 from .image_redactor import enforce_non_text_policy, is_text_part
 from .input_sources import InputRanges
 from .lexicons import FIXED_INSTRUCTION_ROLES
-from .models import ReplacementEdit, TextSegment
+from .models import PrivacyNotice, ReplacementEdit, TextSegment
 from .recognizers import SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
 from .surrogates import ConversationAnonymizer
 
@@ -28,11 +28,15 @@ NOTICE_TEXTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
 _NOTICE_TITLE_PATTERN: Final = (
     r"(?:" + "|".join(re.escape(t[0]) for t in NOTICE_TEXTS.values()) + r"|🔒 \*\*Presidio 脱敏记录\*\*)"
 )
-_NOTICE_RE: Final = re.compile(rf"\n*---\n{_NOTICE_TITLE_PATTERN}.*\Z", re.DOTALL)
 _NOTICE_SUBTITLE_PATTERN: Final = "|".join(re.escape(t[1].strip()) for t in NOTICE_TEXTS.values())
 _NOTICE_PAIR_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*\x60"
 _NOTICE_ITEM_PATTERN: Final = rf"(?:{_NOTICE_PAIR_PATTERN}|…[ \t]+\+\d+)"
 _CLIPPED_NOTICE_ITEM_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*"
+
+_NOTICE_RE: Final = re.compile(
+    rf"(?:\A|(?:\r?\n){{1,2}})---\r?\n{_NOTICE_TITLE_PATTERN}(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?"
+    rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?\s*\Z"
+)
 
 _EMBEDDED_NOTICE_RE: Final = re.compile(
     rf"[ \t]*(?:\r?\n[ \t]*)*(?:---(?:[ \t]+|\r?\n[ \t]*))?"
@@ -748,6 +752,7 @@ def strip_notices_from_history(messages: Sequence[object]) -> int:
     for message in messages:
         if not is_str_keyed_dict(message) or message.get("role") != "assistant":
             continue
+        message.pop("privacy_notice", None)
         content = message.get("content")
         if isinstance(content, str):
             cleaned = strip_replacement_notice(content)
@@ -757,12 +762,15 @@ def strip_notices_from_history(messages: Sequence[object]) -> int:
         else:
             parts = as_object_list(content)
             if parts is not None:
-                for part in parts:
-                    if is_text_part(part) and is_str_keyed_dict(part):
-                        cleaned_part = strip_replacement_notice(str(part["text"]))
-                        if cleaned_part != part["text"]:
-                            part["text"] = cleaned_part
-                            removed += 1
+                blocks = tuple(p for p in parts if is_text_part(p) and is_str_keyed_dict(p))
+                combined = "".join(str(p["text"]) for p in blocks)
+                remaining = len(strip_replacement_notice(combined))
+                if remaining < len(combined):
+                    removed += 1
+                    for block in blocks:
+                        visible = str(block["text"])[:remaining]
+                        remaining -= len(visible)
+                        block["text"] = visible
     return removed
 
 
@@ -844,6 +852,25 @@ def user_replacements(
             ):
                 shown.setdefault(anonymizer.replacement_key(text[start:end]), alias)
     return "\n".join(pieces), shown
+
+
+def structured_notice(
+    config: LocalPresidioConfig, shown: Mapping[str, str], categories: Mapping[str, str]
+) -> PrivacyNotice | None:
+    if not shown:
+        return None
+    limit: Final = min(max(config.notice_max_items, 1), 20)
+    return {
+        "replacements": [
+            {
+                "type": categories.get(original, "PII"),
+                "original": mask_for_log(original) if config.show_replacements_original == "masked" else original,
+                "surrogate": alias,
+            }
+            for original, alias in tuple(shown.items())[:limit]
+        ],
+        **({"omitted": len(shown) - limit} if len(shown) > limit else {}),
+    }
 
 
 def turn_notice(config: LocalPresidioConfig, text: str, shown: Mapping[str, str]) -> str:

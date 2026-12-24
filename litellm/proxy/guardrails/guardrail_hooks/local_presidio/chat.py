@@ -74,6 +74,7 @@ class ToolCall(Contract):
 
 
 class MessageFields(Contract):
+    privacy_notice: object = Field(default=None, exclude=True, repr=False)
     role: Literal["user", "assistant", "system", "developer", "tool"]
     name: _Name | None = None
     tool_call_id: _CallId | None = None

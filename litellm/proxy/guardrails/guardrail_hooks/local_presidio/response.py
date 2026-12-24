@@ -8,11 +8,8 @@ from typing import Final
 from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 
-from .models import RestoreMap
 from .restorer import (
     ChatToolBuffer,
-    append_notice_to_response,
-    append_notice_to_stream_chunk,
     chat_argument_edits,
     choice_has_tool_calls,
     get_container_field,
@@ -44,10 +41,10 @@ async def restore_response(
     *,
     restore: Mapping[str, str],
     tool_restore: Mapping[str, str],
-    notice: str,
     phone_tail_requested: bool,
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None = None,
+    privacy_notice: Mapping[str, object] | None = None,
 ) -> None:
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
@@ -68,12 +65,12 @@ async def restore_response(
                     if visible != text:
                         edits.append((block, "text", visible))
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))
-    show: Final = bool(notice and choices) and not any(choice_has_tool_calls(c) for c in choices)
+    show: Final = privacy_notice and len(choices) == 1 and not choice_has_tool_calls(choices[0])
     if (edits or show) and await allowed():
+        if show:
+            set_container_field(response, "privacy_notice", privacy_notice)
         for target, key, replacement in edits:
             set_container_field(target, key, replacement)
-        if show:
-            append_notice_to_response(response, RestoreMap(notice=notice))
 
 
 def _event(event: Mapping[str, object], choice: Mapping[str, object]) -> str:
@@ -96,7 +93,6 @@ async def _finish(
     *,
     restore: Mapping[str, str],
     tool_restore: Mapping[str, str],
-    notice: str,
     phone_tail_requested: bool,
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None,
@@ -105,7 +101,7 @@ async def _finish(
         pending, restore, left_context=context, allow_bare_tail=phone_tail_requested
     )
     original, converted = tools.finish(tool_restore, tool_names)
-    disclose: Final = bool(visible != pending or original != converted or notice)
+    disclose: Final = visible != pending or original != converted
     authorized: Final = disclose and await allowed()
     delta: Final[dict[str, object]] = {}  # mutable-ok: final delta carries only outstanding fields
     if pending:
@@ -114,13 +110,10 @@ async def _finish(
         delta["tool_calls"] = [
             {"index": i, "function": {"arguments": args}} for i, args in (converted if authorized else original).items()
         ]
-    choice: Final = {"index": 0, "delta": delta, "finish_reason": "stop"}
-    if notice and authorized:
-        append_notice_to_stream_chunk({"choices": [choice]}, RestoreMap(notice=notice))
     if not delta:
         return ""
     header: Final = {k: v for k, v in event.items() if k not in ("choices", "usage")}
-    return _event(header, {**choice, "finish_reason": None})
+    return _event(header, {"index": 0, "delta": delta, "finish_reason": None})
 
 
 async def restore_stream(
@@ -128,16 +121,17 @@ async def restore_stream(
     *,
     restore: Mapping[str, str],
     tool_restore: Mapping[str, str],
-    notice: str,
     phone_tail_requested: bool,
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None = None,
+    privacy_notice: Mapping[str, object] | None = None,
 ) -> AsyncGenerator[str, None]:
     pending = ""  # rebind-ok: text awaiting a token boundary
     context = ""  # rebind-ok: preceding context for numeric tails
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
     tools: Final = ChatToolBuffer()
-    has_tools = False  # rebind-ok: never append a notice to a tool turn
+    has_tools = False  # rebind-ok: remember tools across fragmented deltas
+    notice_sent = False  # rebind-ok: at most one terminal notice per request
 
     async def flush() -> str:
         nonlocal last
@@ -152,7 +146,6 @@ async def restore_stream(
             tools,
             restore=restore,
             tool_restore=tool_restore,
-            notice="" if has_tools else notice,
             phone_tail_requested=phone_tail_requested,
             allowed=allowed,
             tool_names=tool_names,
@@ -187,7 +180,16 @@ async def restore_stream(
                     yield _event({k: v for k, v in event.items() if k != "usage"}, {**choice, "finish_reason": None})
                 if tail := await flush():
                     yield tail
-                yield _event(event, {**choice, "delta": {}})
+                show = (
+                    bool(privacy_notice)
+                    and not notice_sent
+                    and not has_tools
+                    and choice["finish_reason"] == "stop"
+                    and await allowed()
+                )
+                notice_sent = notice_sent or show
+                header = {**event, "privacy_notice": privacy_notice} if show else event
+                yield _event(header, {**choice, "delta": {}})
             else:
                 yield _event(event, choice)
         if remaining := await flush():
