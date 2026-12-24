@@ -59,7 +59,11 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     litellm_executed_provider_of,
     resolve_litellm_executed_provider,
 )
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import (
+    ProxyBaseLLMRequestProcessing,
+    request_litellm_call_id,
+    resolve_litellm_call_id,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     extract_nested_form_metadata,
@@ -125,6 +129,7 @@ from litellm.proxy.openai_files_endpoints.general_upload_validation import (
     coerce_optional_str_list_setting,
     raise_upload_validation_failure,
 )
+from litellm.proxy.openai_files_endpoints.upload_archive import Upload, archive_enabled, archive_uploads
 from litellm.proxy.utils import PrismaClient, ProxyLogging, is_known_model
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
@@ -719,6 +724,7 @@ async def create_file(
     )
 
     data: dict = {}
+    original_upload: Upload | None = None  # rebind-ok: retain only after upload validation
     # Spools this request owns. Starlette owns the upload handle; anything the guardrail scan
     # opens is ours, and a batch upload that fails after the scan would otherwise hold the
     # descriptor and its disk blocks until the collector runs.
@@ -912,6 +918,12 @@ async def create_file(
         }
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        if (
+            archive_enabled()
+            and expires_after is None
+            and not (user_api_key_dict.team_metadata or {}).get("enforced_file_expires_after")
+        ):
+            original_upload = Upload(file.filename, file.content_type, file_source)  # rebind-ok: only validated files
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -1046,8 +1058,31 @@ async def create_file(
                 model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             )
         )
+        if original_upload is not None:
+            await archive_uploads(
+                request,
+                user_api_key_dict,
+                _REQUEST_BODY_ADAPTER.validate_python(data),
+                call_id=request_litellm_call_id(_REQUEST_BODY_ADAPTER.validate_python(data)),
+                file_id=response.id,
+                upload=original_upload,
+            )
+
         return response
     except Exception as e:
+        if original_upload is not None:
+            failed_call_id: Final = request_litellm_call_id(
+                _REQUEST_BODY_ADAPTER.validate_python(data)
+            ) or resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
+            data["litellm_call_id"] = failed_call_id
+            await archive_uploads(
+                request,
+                user_api_key_dict,
+                _REQUEST_BODY_ADAPTER.validate_python(data),
+                call_id=failed_call_id,
+                upload=original_upload,
+                failed=True,
+            )
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,

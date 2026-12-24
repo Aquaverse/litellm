@@ -261,6 +261,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     ManagedResourceAccessChecker,
     is_base64_encoded_unified_file_id,
 )
+from litellm.proxy.openai_files_endpoints.upload_archive import archive_enabled, archive_uploads
 from litellm.proxy.route_llm_request import (
     endpoint_unsupported_by_model,
     raise_if_body_param_mistyped,
@@ -4210,13 +4211,25 @@ class ProxyBaseLLMRequestProcessing:
         )
         from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
 
-        with gateway_placeholders((), managed_call=admission.call_id if admission is not None else None):
-            self.data = await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=user_api_key_dict,
-                data=self.data,
-                call_type=route_type,
-                skip_guardrails=skip_guardrails,
-            )
+        retain_uploads: Final = archive_enabled() and route_type in ("acompletion", "aresponses", "anthropic_messages")
+        try:
+            with gateway_placeholders((), managed_call=admission.call_id if admission is not None else None):
+                self.data = await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    data=self.data,
+                    call_type=route_type,
+                    skip_guardrails=skip_guardrails,
+                )
+        except Exception:
+            if retain_uploads:
+                await archive_uploads(
+                    request,
+                    user_api_key_dict,
+                    _REQUEST_FIELDS.validate_python(getattr(self, "data", None)),
+                    call_id=litellm_call_id,
+                    failed=True,
+                )
+            raise
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,
@@ -4260,6 +4273,14 @@ class ProxyBaseLLMRequestProcessing:
             customer_auth,
             llm_router,
         )
+
+        if retain_uploads:
+            await archive_uploads(
+                request,
+                user_api_key_dict,
+                _REQUEST_FIELDS.validate_python(getattr(self, "data", None)),
+                call_id=litellm_call_id,
+            )
 
         return self.data, logging_obj
 
