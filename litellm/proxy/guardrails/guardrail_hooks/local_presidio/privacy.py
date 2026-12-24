@@ -20,6 +20,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
 
+from .address_rules import split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
 from .config import LocalPresidioConfig
@@ -37,8 +38,10 @@ from .notices import (
     turn_notice,
     user_replacements,
 )
+from .person_rules import chinese_name_end, find_labeled_chinese_name_ranges
 from .recognizers import (
     CN_ID_PATTERN,
+    CN_MOBILE_RE,
     PiiDetector,
     detect_language,
     is_non_entity_label,
@@ -97,13 +100,21 @@ _CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType(
     {**{kind: cat for cat, kind in _ENTITIES.items()}, "DE_BIRTHDATE": "DATE_OF_BIRTH"}
 )
 _OCTET: Final = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+_NON_POSTAL_LABEL: Final = re.compile(r"(?:(?<![A-Za-z0-9_])ip(?:v[46])?|内网|公网|邮箱|电子邮件|邮件)[ \t]*\Z", re.I)
 _EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填写|提供|设置|录入|补充)")
 _CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
 _NEXT_FIELD: Final = r"[ \t](?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
 _MAX_FILE_BLOCKS: Final = 512
+_CARD_SEPARATOR: Final = r"(?:[ \t\u00a0\u202f\u3000]+|[-\u2010\u2011\uff0d])"
+_CARD_QUADS: Final = rf"(?:\d{{4}}{_CARD_SEPARATOR}){{3}}\d{{4}}"
+_FOLLOWING_CARD: Final = re.compile(rf"{_CARD_SEPARATOR}{_CARD_QUADS}")
 _EMAIL_DOMAIN: Final = r"[\w.-]{1,253}\.[a-zA-Z]{2,}"
+_MAILBOX_CHAR: Final = re.compile(r"[a-zA-Z0-9._%+-]")
+_CONTACT_JOIN: Final = r"以及|或者|还有|[和与及或]"
+_CONTACT_GAP: Final = re.compile(rf"\s*(?:{_CONTACT_JOIN}|and|or|[,，;；、_/|&])\s*|\s+", re.I)
+_CONTACT_TYPES: Final = frozenset(("EMAIL", "PHONE", "CARD", "ID", "IP", "ADDRESS", "PERSON"))
 _EMAIL_CONNECTOR: Final = re.compile(
-    rf"(?<=[\w.%+-])@{_EMAIL_DOMAIN}[ \t]*(?P<join>以及|或者|还有|[和与及或])"
+    rf"(?:(?P<domain>(?<=[\w.%+-])@{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
     rf"(?=[a-zA-Z0-9._%+-]{{1,64}}@{_EMAIL_DOMAIN})"
 )
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
@@ -113,13 +124,18 @@ _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
             r"(?=[a-zA-Z0-9]))?"
             rf"(?P<email>[\w.%+-]{{1,64}}@{_EMAIL_DOMAIN})"
         ),
-        "PHONE": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+        "PHONE": CN_MOBILE_RE,
         "PERSON": re.compile(
             r"(?:(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为]|联系)[ \t]*"
             r"(?P<name>[\u4e00-\u9fff]{2,4}?)(?=先生|女士|老师|经理|确认|核实|处理|跟进|[，,。；;！？!?\s]|$)"
         ),
         "ID": re.compile(CN_ID_PATTERN.regex),
-        "CARD": re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4}(?!\d)|(?<!\d)\d{16,19}(?![\dXx])"),
+        "CARD": re.compile(
+            rf"(?<!\d)(?P<quads>{_CARD_QUADS})"
+            rf"(?:\d{{1,3}}|{_CARD_SEPARATOR}(?P<tail>\d{{1,3}})(?!\.\d|[ \t]*[元％%]))?(?!\d)"
+            rf"|(?<!\d)\d{{6}}{_CARD_SEPARATOR}\d{{10}}{_CARD_SEPARATOR}\d{{1,3}}(?!\d)"
+            r"|(?<!\d)\d{16,19}(?![\dXx])"
+        ),
         "ADDRESS": re.compile(rf"地址[ \t]*[：:][ \t]*(?P<address>(?:(?!{_NEXT_FIELD})[^\r\n，,；;。]){{3,100}})"),
         "IP": re.compile(
             rf"(?<![\d.])(?:10\.{_OCTET}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.{_OCTET}){{2}}(?!\d|\.\d)"
@@ -286,9 +302,26 @@ def gateway_detector() -> PiiDetector:
     return active[0].managed_detector if active else _default_detector()
 
 
+def _card_spans(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    cursor = start  # rebind-ok: resume at the boundary of each complete number
+    while m := _PATTERNS["CARD"].search(text, cursor, end):
+        # A 3-4-4 mobile's last two groups can look like the first half of a card.
+        prefix = m.start() - 4
+        phone = CN_MOBILE_RE.match(text, prefix, end) if prefix >= cursor and m["quads"] else None
+        if phone and _FOLLOWING_CARD.match(text, phone.end(), end):
+            cursor = phone.end()
+            continue
+        # A tail like 138 can start a mobile or precede another complete card.
+        tail = m.start("tail")
+        if tail >= 0 and CN_MOBILE_RE.match(text, tail, end) and not _FOLLOWING_CARD.match(text, m.end(), end):
+            cursor = m.end("quads")
+        else:
+            cursor = m.end()
+        if not _PATTERNS["ID"].fullmatch(m[0]):
+            yield m.start(), cursor
+
+
 def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
-    if cat == "CARD" and _PATTERNS["ID"].fullmatch(m[0]):
-        return None
     if cat == "EMAIL":
         return m.span("email")
     if cat == "PERSON":
@@ -300,8 +333,10 @@ def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
             return None
         if _CONTACT_ROLE.fullmatch(name):
             return None
-        return start, end
+        return start, chinese_name_end(m.string, start, end, m.endpos)
     if cat == "ADDRESS":
+        if _NON_POSTAL_LABEL.search(m.string, max(0, m.start() - 16), m.start()):
+            return None
         value: Final = m["address"].rstrip()
         if not value or _EMPTY_FIELD.fullmatch(value):
             return None
@@ -332,13 +367,23 @@ def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
     )
 
 
+def _number_ends_at(text: str, start: int, end: int) -> bool:
+    # Only a complete number can delimit a mailbox. Keep digits in ordinary internationalized local parts.
+    for category in ("PHONE", "ID", "CARD", "IP"):
+        for m in _PATTERNS[category].finditer(text, max(start, end - 64), end):
+            if m.end() == end and (m.start() == start or not _MAILBOX_CHAR.match(text, m.start() - 1)):
+                return True
+    return False
+
+
 def _email_ranges(text: str, ranges: InputRanges) -> Iterator[tuple[int, int]]:
     # Unicode \w can absorb the conjunction into the next local part, or even the first domain if the next name has dots.
     for start, end in ranges:
-        if text.count("@", start, end) < 2:
-            yield start, end
-            continue
-        joins = tuple(m.span("join") for m in _EMAIL_CONNECTOR.finditer(text, start, end))
+        joins = tuple(
+            m.span("join")
+            for m in _EMAIL_CONNECTOR.finditer(text, start, end)
+            if m["domain"] or _number_ends_at(text, start, m.start())
+        )
         yield from _without_ranges(((start, end),), joins)
 
 
@@ -351,9 +396,20 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
             continue
         windows = ((0, len(text)),) if action == "block" or cat in _MASK_ONLY else ranges
         for start, end in _email_ranges(text, windows) if cat == "EMAIL" else windows:
+            if cat == "CARD":
+                for left, right in _card_spans(text, start, end):
+                    yield Match(left, right, cat, cat, action)
+                continue
+            if cat == "PERSON":
+                for left, right in find_labeled_chinese_name_ranges(text, start, end):
+                    yield Match(left, right, cat, cat, action)
             for match in pattern.finditer(text, start, end):
                 if bounds := _bounds(cat, match):
-                    yield Match(*bounds, cat, cat, action)
+                    if cat == "ADDRESS":
+                        for left, right in split_address_list(text, *bounds):
+                            yield Match(left, right, cat, cat, action)
+                    else:
+                        yield Match(*bounds, cat, cat, action)
 
 
 def _matches(
@@ -385,13 +441,29 @@ def _matches(
     return tuple(dict.fromkeys(candidates()))
 
 
-def _merge(matches: tuple[Match, ...]) -> tuple[Match, ...]:
+def _crosses_card_boundary(text: str, card: Match, phone: Match, following: Match) -> bool:
+    # A phone recognizer can join a card's last three digits to the next number.
+    # Keep both complete numbers only when they cover every digit of that guess.
+    return (
+        card.category == "CARD"
+        and phone.category == "PHONE"
+        and following.category in ("PHONE", "CARD")
+        and card.action == phone.action == following.action == "replace"
+        and card.end <= following.start < phone.end <= following.end
+        and text[card.end : following.start].isspace()
+    )
+
+
+def _merge(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
     result: Final[list[Match]] = []  # mutable-ok: coalesce sorted overlaps in place
-    for item in sorted(matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY)):
+    ordered: Final = sorted(matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY))
+    for index, item in enumerate(ordered):
         if result and result[-1].end > item.start:
             prev = result[-1]
+            if index + 1 < len(ordered) and _crosses_card_boundary(text, prev, item, ordered[index + 1]):
+                continue
             if (
-                (prev.category, item.category) == ("EMAIL", "PERSON")
+                (prev.category, item.category) in (("EMAIL", "PERSON"), ("CARD", "PHONE"))
                 and item.end <= prev.end
                 and prev.action == item.action == "replace"
             ):
@@ -425,6 +497,13 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
                 continue
             if category == "EMAIL" and (email := _PATTERNS["EMAIL"].fullmatch(text, start, end)):
                 yield Match(*email.span("email"), category, category, "replace")
+                continue
+            if category == "ADDRESS":
+                for left, right in split_address_list(text, start, end):
+                    yield Match(left, right, category, category, "replace")
+                continue
+            if category == "PERSON":
+                yield Match(start, chinese_name_end(text, start, end, len(text)), category, category, "replace")
                 continue
             raw = text[start:end]
             if category == "IP" and not _PATTERNS["IP"].fullmatch(raw):
@@ -557,6 +636,23 @@ def _analyze_fields(
         raise HTTPException(503, "privacy_detector_unavailable") from None
 
 
+def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match], ends: frozenset[int]) -> bool:
+    # Ignore a broad replacement only if every value is already protected independently.
+    # A detector-only value or a stricter action must still go through normal overlap handling.
+    if guess.action != "replace" or guess.category not in _CONTACT_TYPES:
+        return False
+    leading: Final = _CONTACT_GAP.match(text, guess.start, guess.end) if guess.start in ends else None
+    cursor = leading.end() if leading else guess.start  # rebind-ok: advance past each complete contact and separator
+    while item := contacts.get(cursor):
+        if item.end >= guess.end:
+            return item.end == guess.end and cursor > guess.start
+        separator = _CONTACT_GAP.match(text, item.end, guess.end)
+        if not separator:
+            return False
+        cursor = separator.end()
+    return False
+
+
 def _scan(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -615,12 +711,15 @@ def _scan(
 
     def scan(index: int, src: Source, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
         enabled: Final = policy.enabled(src, prefs)
+        contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
+        ends: Final = frozenset(m.end for m in contacts.values())
         extra: Final = (
             m
             for m in detected(index)
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
+            and not _covers_contact_list(parts[index][1], m, contacts, ends)
             and (
                 index not in ranges
                 or m.action == "block"
@@ -808,12 +907,13 @@ def _notice(
 def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
     expression: Final = _ARITHMETIC.match(text)
     if not expression:
-        return _merge(matches)
+        return _merge(text, matches)
     operands: Final = (expression.span(1), expression.span(2))
     return _merge(
+        text,
         tuple(
             m for m in matches if not (m.category == "PHONE" and m.action == "replace" and (m.start, m.end) in operands)
-        )
+        ),
     )
 
 
@@ -852,9 +952,9 @@ def protect(
         )
 
     def blocks() -> Iterator[Hit]:
-        for (src, _), matches in zip(parts, spans, strict=True):
+        for (src, text), matches in zip(parts, spans, strict=True):
             blocked = tuple(m for m in matches if m.action == "block")
-            for m in _merge(blocked):
+            for m in _merge(text, blocked):
                 yield Hit(
                     source="attachment" if m.embedded else src,
                     category=m.category,
@@ -871,7 +971,7 @@ def protect(
     def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
         if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
-            return _merge(tuple(m for m in matches if not (m.category == "CARD" and m.action == "replace")))
+            return _merge(text, tuple(m for m in matches if not (m.category == "CARD" and m.action == "replace")))
         return _merge_for_text(text, matches)
 
     merged: Final = tuple(

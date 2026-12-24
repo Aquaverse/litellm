@@ -70,6 +70,43 @@ def test_remote_birthdates_and_organizations_follow_attachment_policy(
     assert disabled.texts == (prefix + value,) and not disabled.restore
 
 
+@pytest.mark.parametrize(
+    ("kind", "prefix", "first", "separator", "second"),
+    (
+        ("EMAIL_ADDRESS", "信息：", "13800001111", "和", "qa@example.org"),
+        ("EMAIL_ADDRESS", "邮箱：", "first@example.org", "和", "qa@example.org"),
+        ("PHONE_NUMBER", "手机号：", "13800001111", "，", "13900002222"),
+        ("CN_ID_CARD", "身份证号：", "11010119900101123X", "_", "110101199001011234"),
+        ("CREDIT_CARD", "银行卡号：", "6222 0200 0000 0000 001", "和", "6222 0200 0000 0000 002"),
+        ("STREET_ADDRESS", "IP地址：", "10.0.1.1", "和", "192.168.0.1"),
+        ("STREET_ADDRESS", "地址：", "北京市海淀区测试路1号", "和", "上海市浦东新区测试路2号"),
+    ),
+)
+def test_remote_span_cannot_merge_two_independently_recognized_contacts(
+    kind: str, prefix: str, first: str, separator: str, second: str
+) -> None:
+    value: Final = first + separator + second
+    result: Final = _analyze_entity(kind, value, Privacy(scope="attachments"), prefix)
+    assert tuple(result.restore.values()) == (first, second)
+    assert result.texts == (prefix + separator.join(result.restore),)
+    assert restore_sensitive_text(result.texts[0], result.restore) == prefix + value
+
+
+def test_remote_email_may_include_the_conjunction_but_not_the_preceding_phone() -> None:
+    prefix: Final = "手机号：13800001111"
+    result: Final = _analyze_entity("EMAIL_ADDRESS", "和qa@example.org", Privacy(scope="all"), prefix)
+    assert tuple(result.restore.values()) == ("13800001111", "qa@example.org")
+    assert result.texts == ("手机号：" + "和".join(result.restore),)
+
+
+def test_remote_stricter_action_still_applies_over_a_recognized_contact_list() -> None:
+    value: Final = "13800001111和qa@example.org"
+    masked: Final = _analyze_entity("EMAIL_ADDRESS", value, Privacy(scope="all", rules={"EMAIL": "mask"}))
+    assert masked.texts == ("[REDACTED]",) and not masked.restore
+    blocked: Final = _analyze_entity("STREET_ADDRESS", value, Privacy(rules={"ADDRESS": "block"}))
+    assert blocked.blocked and not blocked.texts
+
+
 @pytest.mark.parametrize("kind", ("API_KEY", "SECRET", "OTP"))
 def test_remote_only_credentials_are_never_reversible(kind: str) -> None:
     value: Final = "opaque" + os.urandom(6).hex()

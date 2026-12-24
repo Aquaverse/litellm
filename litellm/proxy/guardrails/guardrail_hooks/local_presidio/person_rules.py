@@ -116,6 +116,16 @@ _ZH_EXPLICIT_NAME_RE: Final = re.compile(
     r"(?:我叫|我是|本人叫|寄给|(?:姓名|联系人|收件人|负责人|客户|患者|员工)[ \t]*[：:是为])[ \t]*"
     r"([\u4e00-\u9fff]{2,4}?)(?=(?:先生|女士|老师|博士|教授|主任|经理|同学)?(?:$|[\s，。！？；：、,.;!?:）)\"”’<]))"
 )
+_ZH_NAME_LIST_LABEL: Final = re.compile(r"(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为][ \t]*")
+_ZH_NAME_LIST_JOIN: Final = (
+    r"(?:[，、,；;][ \t]*)?(?:以及|或者|还有|and|or)"
+    r"|[，、,；;](?:[ \t]*\r?\n)?|和(?!和)|[与及或/|&]"
+)
+_ZH_NAME_LIST_ITEM: Final = re.compile(
+    r"(?P<name>[\u4e00-\u9fff]{2,4}?)(?:先生|女士|老师|博士|教授|主任|经理|同学)?"
+    rf"(?:(?P<join>[ \t\u3000]*(?:{_ZH_NAME_LIST_JOIN})[ \t\u3000]*|[ \t\u3000]+)"
+    r"(?=[\u4e00-\u9fff]{2})|(?=确认|核实|处理|跟进|$|[\s，、。！？；,.;!?）)\"”’]))"
+)
 _JSON_CONTACT_RE: Final = re.compile(
     r'[{,]\s*"(?:contact|contact_name|full_name|联系人|姓名|收件人|负责人)"\s*:\s*"[ \t]*'
     r'([\u4e00-\u9fff]{2,4})[ \t]*"(?=\s*[,}])',
@@ -332,6 +342,39 @@ def _csv_name_ranges(text: str) -> Iterator[tuple[int, int]]:
 def _is_ocr_name(value: str) -> bool:
     compact: Final = "".join(value.split())
     return compact not in BASE_ZH_PERSON_EXCLUDED_WORDS and is_plausible_chinese_name(compact)
+
+
+def _chinese_name_list_item(text: str, start: int, end: int) -> re.Match[str] | None:
+    item: Final = _ZH_NAME_LIST_ITEM.match(text, start, end)
+    if item is None:
+        return None
+    name: Final = item["name"]
+    if not is_plausible_chinese_name(name) or name in BASE_ZH_PERSON_EXCLUDED_WORDS:
+        return None
+    if name.startswith(("明天", "明日", "后天")) or name.endswith(("团队", "公司", "部门", "项目组")):
+        return None
+    return None if looks_like_place(text, *item.span("name")) else item
+
+
+def chinese_name_end(text: str, start: int, end: int, limit: int) -> int:
+    # Single-name detectors can consume a conjunction immediately before a space.
+    if end - start < 3 or not CJK_CHAR_RE.match(text, start, end):
+        return end
+    item: Final = _chinese_name_list_item(text, start, limit)
+    if item is None or item.start("join") < 0 or not item.start("join") < end <= item.end():
+        return end
+    return item.start("join") if _chinese_name_list_item(text, item.end(), limit) else end
+
+
+def find_labeled_chinese_name_ranges(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    for label in _ZH_NAME_LIST_LABEL.finditer(text, start, end):
+        cursor = label.end()
+        while item := _chinese_name_list_item(text, cursor, end):
+            if cursor != label.end() or item.start("join") >= 0:
+                yield item.span("name")
+            if item.start("join") < 0:
+                break
+            cursor = item.end()
 
 
 def find_contextual_chinese_names(text: str) -> Iterator[DetectedEntity]:

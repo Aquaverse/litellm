@@ -464,6 +464,48 @@ def test_resumed_session_keeps_an_existing_alias_at_the_original_domain() -> Non
     assert restore_sensitive_text(masked, session.restore_map()) == f"Alice <{address}>"
 
 
+@pytest.mark.parametrize("separator", ("和", ",", ";", "\n", "_", "and", "OR"))
+@pytest.mark.parametrize(
+    ("first", "second", "entity"),
+    (
+        ("138\u30000000\u30001111", "139\u00a00000\u00a02222", "PHONE_NUMBER"),
+        ("+86\u202f138 000 01111", "139-000-02222", "PHONE_NUMBER"),
+        ("11010519491231002X", "110101199001011234", "CN_ID_CARD"),
+        ("110101199001011234", "11010519491231002x", "CN_ID_CARD"),
+    ),
+)
+def test_adjacent_chinese_numbers_keep_separators_out_of_both_spans(
+    first: str, second: str, entity: str, separator: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, protect
+
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    text: Final = f"号码：{first}{separator}{second}。"
+    spans: Final = detector.detect_managed_spans(text)
+    assert tuple((text[start:end], kind) for start, end, kind, _ in spans) == ((first, entity), (second, entity))
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences(), detector=detector)
+    aliases: Final = {raw: alias for alias, raw in result.restore.items()}
+    assert set(aliases) == {first, second}
+    assert result.texts == (f"号码：{aliases[first]}{separator}{aliases[second]}。",)
+    assert restore_sensitive_text(result.texts[0], result.restore) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "record_11010519491231002X",
+        "brand110101199001011234",
+        "11010519491231002Xorphan",
+        "key_138 0000 1111",
+        "6222 1380 0000 1111 111",
+        "622222 1380000111 111",
+    ),
+)
+def test_chinese_number_detection_ignores_identifiers_and_grouped_card_fragments(text: str) -> None:
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    assert not detector.detect_managed_spans(text)
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_chinese_contact_labels_protect_nonstandard_phone_but_leave_order_numbers_alone(remote: bool) -> None:
     analyzer: Final = (

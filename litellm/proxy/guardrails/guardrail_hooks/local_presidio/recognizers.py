@@ -17,6 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import product
 from typing import Final, Protocol, TypeAlias
 
 import httpx
@@ -101,19 +102,48 @@ SKILL_INSTRUCTION_HEADER_RE: Final = re.compile(
     r"Resolve relative resource paths from the directory containing this SKILL\.md\."
 )
 
-_PHONE_CN_IOT: Final = r"(?:(?:\+?86|0086)[ \t.-]?)?14[0-4][ \t.-]?\d{5}[ \t.-]?\d{5}"
-_PHONE_CN: Final = r"(?:(?:\+?86|0086)[ \t.-]?)?1[3-9]\d[ \t.-]?\d{4}[ \t.-]?\d{4}"
+
+def _cn_mobile(first_gap: str, second_gap: str) -> str:
+    return rf"1[3-9]\d{first_gap}(?:\d{{4}}{second_gap}\d{{4}}|\d{{3}}{second_gap}\d{{5}})"
+
+
+_MOBILE_GAP: Final = r"[ \t\u00a0\u202f\u3000.-]"
+_MOBILE_PREFIX: Final = rf"(?:(?:\+?86|0086){_MOBILE_GAP}?)?"
+_PHONE_CN_IOT: Final = rf"{_MOBILE_PREFIX}14[0-4]{_MOBILE_GAP}?\d{{5}}{_MOBILE_GAP}?\d{{5}}"
+_CN_ID: Final = r"[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]"
+_CN_MOBILE: Final = _MOBILE_PREFIX + _cn_mobile(_MOBILE_GAP + "?", _MOBILE_GAP + "?")
+# Only treat a word character as a separator next to another number. Python lookbehinds need fixed widths.
+_PRECEDING_NUMBERS: Final = (
+    _CN_ID,
+    *(_cn_mobile(left, right) for left, right in product(("", _MOBILE_GAP), repeat=2)),
+    *(rf"(?<!\d)\d{{{width}}}" for width in range(16, 20)),
+)
+_AFTER_NUMBER: Final = "|".join(
+    rf"(?<={previous}{join})" for previous, join in product(_PRECEDING_NUMBERS, ("_", "(?i:and)", "(?i:or)"))
+)
+_BEFORE_NUMBER: Final = rf"(?=(?i:_|and|or)(?:{_CN_ID}|{_CN_MOBILE}|\d{{16,19}})(?!\d))"
+
+
+def _joined_number(number: str) -> str:
+    return rf"(?:(?<![A-Za-z0-9_])|{_AFTER_NUMBER}){number}(?:(?![A-Za-z0-9_])|{_BEFORE_NUMBER})"
+
+
+_PHONE_CN: Final = _joined_number(_CN_MOBILE)
 _PHONE_US: Final = (
     r"(?:(?:\+?1|001)[ \t.-]?)?\(?[2-9]\d{2}\)?[ \t.-]?\d{3}[ \t.-]\d{4}"
     r"|(?:(?:\+?1|001)[ \t.-]?)?[2-9]\d{2}-\d{4}"
 )
 _PHONE_INTL: Final = r"\+\d{1,3}(?:[ \t.-]?\d){7,14}"
 _PHONE_DE: Final = r"0[1-9]\d{0,3}(?:[ \t/-]\d{4,8}){1,2}"
-_CN_MOBILE_RE: Final = re.compile(rf"(?<![A-Za-z0-9_])(?:{_PHONE_CN_IOT}|{_PHONE_CN})(?![A-Za-z0-9_@])")
+_CN_CONTACT_MOBILE: Final = rf"(?:(?<![A-Za-z0-9_]){_PHONE_CN_IOT}(?![A-Za-z0-9_])|{_PHONE_CN})(?!@)"
+CN_MOBILE_RE: Final = re.compile(rf"(?<!\d)(?=[+018])(?:{_CN_CONTACT_MOBILE}|1[3-9]\d{{9}}(?!\d))")
 
 PHONE_PATTERN: Final = PatternSpec(
     name="general_phone_pattern",
-    regex=rf"(?<![A-Za-z0-9_])(?:{_PHONE_CN_IOT}|{_PHONE_CN}|{_PHONE_US}|{_PHONE_INTL}|{_PHONE_DE})(?![A-Za-z0-9_])",
+    regex=(
+        rf"(?<!\d)(?=[0-9(+])(?:{_CN_CONTACT_MOBILE}|"
+        rf"(?<![A-Za-z0-9_])(?:{_PHONE_US}|{_PHONE_INTL}|{_PHONE_DE})(?![A-Za-z0-9_]))"
+    ),
     score=1.0,
 )
 EMAIL_PATTERN: Final = PatternSpec(
@@ -126,10 +156,7 @@ _LABELED_MOBILE_RE: Final = re.compile(
 )
 CN_ID_PATTERN: Final = PatternSpec(
     name="cn_id_card_pattern",
-    regex=(
-        r"(?<![0-9A-Za-z_])[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])"
-        r"(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9A-Za-z_])"
-    ),
+    regex=r"(?<!\d)(?=[1-9])" + _joined_number(_CN_ID),
     score=1.0,
 )
 DE_TAX_ID_PATTERN: Final = PatternSpec(
@@ -1742,7 +1769,7 @@ def _local_contact_candidates(
         for match in _LABELED_MOBILE_RE.finditer(text):
             yield DetectedEntity(*match.span(1), "PHONE_NUMBER", 1.0)
         if is_remote:
-            for match in _CN_MOBILE_RE.finditer(text):
+            for match in re.finditer(rf"(?<!\d)(?=[+018]){_CN_CONTACT_MOBILE}", text):
                 yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
     if not is_remote:
         return

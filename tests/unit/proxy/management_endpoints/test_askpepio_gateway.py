@@ -1415,6 +1415,85 @@ def test_card_alias_must_change_digits_even_for_a_number_in_the_alias_pool() -> 
     assert restore_sensitive_text(result.texts[0], result.restore) == text
 
 
+@pytest.mark.parametrize("separator", [" ", "-", "\u3000", "\t"])
+@pytest.mark.parametrize(
+    "groups",
+    [
+        ("6222", "3333", "4444", "5555"),
+        ("6222", "3333", "4444", "5555", "6"),
+        ("6222", "3333", "4444", "5555", "67"),
+        ("6222", "0200", "9012", "3456", "789"),
+        ("6222", "3333", "4444", "5555666"),
+        ("622222", "1234567890", "123"),
+    ],
+)
+def test_grouped_card_protection_includes_the_entire_last_group(groups: tuple[str, ...], separator: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    card: Final = separator.join(groups)
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", f"银行卡：{card}。"), ("attachment", card))
+    prefs: Final = Preferences(body_opt_in=True, attachment_opt_in=True)
+    result: Final = protect(parts, Privacy(), prefs)
+    (alias,) = result.restore
+    assert result.restore == {alias: card}
+    assert result.texts == (f"银行卡：{alias}。", alias)
+    assert [(h.source, h.category, h.action) for h in result.hits] == [
+        ("body", "CARD", "replace"),
+        ("attachment", "CARD", "replace"),
+    ]
+    assert restore_sensitive_text(alias, result.restore) == card
+    masked: Final = protect(parts, Privacy(rules={"CARD": "mask"}), prefs)
+    assert masked.texts == ("银行卡：[REDACTED]。", "[REDACTED]") and not masked.restore
+    blocked: Final = protect(parts, Privacy(rules={"CARD": "block"}), Preferences())
+    assert blocked.blocked and not blocked.texts and not blocked.restore
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "category"),
+    [
+        ("6222 3333 4444 5555", "7777 8888 9999 1111", "CARD"),
+        ("6222 3333 4444 5555", "622222 1234567890 123", "CARD"),
+        ("6222 3333 4444 5555", "8" * 19, "CARD"),
+        ("6222 3333 4444 5555", "138 0013 8000", "PHONE"),
+        ("6222 3333 4444 5555", "138-0013-8000", "PHONE"),
+        ("6222 3333 4444 5555", "138\u30000013\u30008000", "PHONE"),
+        ("6222 3333 4444 5555", "86 138 0013 8000", "PHONE"),
+        ("138 0000 1111", "6222 0123 4567 8901", "PHONE"),
+        ("138-0000-1111", "6222-0123-4567-8901", "PHONE"),
+        ("138\u30000000\u30001111", "6222\u30000123\u30004567\u30008901", "PHONE"),
+        ("6222 3333 4444 5555", "110101199001011234", "ID"),
+        ("6222 3333 4444 5555", "192.168.0.1", "IP"),
+        ("6222 0200 9012 3456 789", "138 0013 8000", "PHONE"),
+        ("6222 3333 4444 5555 138", "7777 8888 9999 1111", "CARD"),
+        ("622222 8888888888 138", "7777 8888 9999 1111", "CARD"),
+    ],
+)
+def test_grouped_card_keeps_adjacent_numbers_separate(first: str, second: str, category: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    text: Final = f"{first} {second}"
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == (first, second)
+    assert result.texts == (" ".join(result.restore),)
+    assert restore_sensitive_text(result.texts[0], result.restore) == text
+    assert {h.category for h in result.hits} == {"CARD", category}
+
+
+@pytest.mark.parametrize("amount", ["100元", "5 元", "12.50", "10%"])
+def test_grouped_card_does_not_consume_a_following_amount(amount: str) -> None:
+    card: Final = "6222 3333 4444 5555"
+    result: Final = protect((("body", f"{card} {amount}"),), Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == (card,)
+    assert result.texts == (f"{next(iter(result.restore))} {amount}",)
+
+
+def test_grouped_card_does_not_override_a_stricter_phone_rule() -> None:
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", "6222 0200 9012 3456 789"),)
+    masked: Final = protect(parts, Privacy(scope="all", rules={"PHONE": "mask"}), Preferences())
+    assert masked.texts == ("[REDACTED]",) and not masked.restore
+    assert protect(parts, Privacy(rules={"PHONE": "block"}), Preferences()).blocked
+
+
 @pytest.mark.parametrize(
     ("category", "text"),
     (
@@ -1509,6 +1588,54 @@ def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
 )
 def test_managed_contact_boundaries(source: str, expected: str) -> None:
     policy: Final = Privacy(scope="all", rules={"PERSON": "mask", "EMAIL": "mask", "ADDRESS": "mask", "PHONE": "mask"})
+    assert protect((("body", source),), policy, Preferences()).texts == (expected,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "separator",
+    ("和", "与", "及", "或", "以及", "或者", "还有", " 和 ", "，", ",", "、", "；", "; ", "/", " | ", " & ", " and ")
+    + (", and ", "; and ", "，还有", "，\n", "; \r\n", "\t", " ", "\u3000"),
+)
+async def test_labeled_chinese_names_round_trip_separately(separator: str) -> None:
+    await _assert_recipient_round_trip("联系人：{}" + separator + "{}。", ("王小明", "李小华"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "names"),
+    (
+        ("收件人: {}、{}和{}。", ("赵和平", "欧阳明月", "孙和美")),
+        ("联系人：{}和 {}。", ("张三", "李四")),
+        ("负责人：{}以及 {}。", ("张三", "王小明")),
+        ("联系人：{}、{}。", ("张三和", "李四")),
+        ("联系人：{}和{}。", ("张志和", "李四")),
+        ("联系人：{}和{}先生。", ("王小明", "李小华")),
+        ("联系人：{}，{}。", ("张三", "和大海")),
+    ),
+)
+async def test_labeled_chinese_names_distinguish_connectors_from_name_characters(
+    template: str, names: tuple[str, ...]
+) -> None:
+    await _assert_recipient_round_trip(template, names)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    (
+        ("姓名：张三，李四；张三。", "姓名：[REDACTED]，[REDACTED]；[REDACTED]。"),
+        ("负责人是张三和李四，电话已核实。", "负责人是[REDACTED]和[REDACTED]，电话已核实。"),
+        ("联系人：张和平。", "联系人：[REDACTED]。"),
+        ("联系人：王小明，技术支持、管理员。", "联系人：[REDACTED]，技术支持、管理员。"),
+        ("联系人：张三，明白。", "联系人：[REDACTED]，明白。"),
+        ("联系人：张三，明天见。", "联系人：[REDACTED]，明天见。"),
+        ("联系人：张三。明天见。", "联系人：[REDACTED]。明天见。"),
+        ("联系人：张三，项目组。", "联系人：[REDACTED]，项目组。"),
+        ("讨论王小明和李小华。", "讨论王小明和李小华。"),
+    ),
+)
+def test_labeled_chinese_name_list_boundaries(source: str, expected: str) -> None:
+    policy: Final = Privacy(scope="all", rules={"PERSON": "mask"})
     assert protect((("body", source),), policy, Preferences()).texts == (expected,)
 
 
@@ -2091,17 +2218,19 @@ async def _assert_recipient_round_trip(template: str, recipients: tuple[str, ...
     assert "".join(delta.content or "" for delta in deltas) == expected
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "separator",
+_CHINESE_JOINS: Final = ("和", "与", "及", "或", "以及", "或者", "还有")
+_CONTACT_SEPARATORS: Final = (
     (",", ";", "，", "；", "、", "：", ":", "。", "！", "？")
     + (", ", "; ", " , ", " ; ", "， ", "； ", "、 ", "！ ", " ,\t", "; \n", "，\n")
     + (" ", "\t", "\n", "\r\n", "\u3000")
     + ("/", " / ", "|", "&", " & ")
     + (" and ", " or ", ", and ", "; and ")
-    + ("和", "与", "及", "或", "以及", "或者", "还有"),
-    ids=repr,
+    + _CHINESE_JOINS
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", _CONTACT_SEPARATORS, ids=repr)
 @pytest.mark.parametrize(
     "second",
     ("second85@example.org", "sec.ond+tag@example.net", "qa819@example.org"),
@@ -2109,6 +2238,129 @@ async def _assert_recipient_round_trip(template: str, recipients: tuple[str, ...
 )
 async def test_recipient_separators_survive_replies_and_stay_out_of_the_notice(separator: str, second: str) -> None:
     await _assert_recipient_round_trip("发给{}" + separator + "{}。", ("qa819@example.org", second))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", _CONTACT_SEPARATORS, ids=repr)
+@pytest.mark.parametrize(
+    ("label", "values"),
+    (
+        ("手机号", ("13800001111", "13900002222")),
+        ("身份证号", ("11010119900101123X", "110101199001011234")),
+        ("银行卡号", ("4111111111111111", "6222020000000000001")),
+        ("IP地址", ("192.168.0.8", "10.0.1.12")),
+    ),
+)
+async def test_adjacent_numbers_preserve_separator_and_independent_mappings(
+    label: str, values: tuple[str, str], separator: str
+) -> None:
+    await _assert_recipient_round_trip(label + "：{}" + separator + "{}。", values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", _CHINESE_JOINS + (" 和", " 和 ", "和 ", "，", ";"), ids=repr)
+@pytest.mark.parametrize("number", ("13800001111", "11010119900101123X", "6222020000000000001", "192.168.0.8"))
+async def test_number_before_email_does_not_turn_into_one_irreversible_mask(number: str, separator: str) -> None:
+    await _assert_recipient_round_trip("信息：{}" + separator + "{}。", (number, "qa.test+tag@example.org"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "values"),
+    (
+        ("身份证：{}_{}。", ("11010119900101123X", "110101199001011234")),
+        ("身份证：{}and{}。", ("110101199001011234", "11010119910202123x")),
+        ("信息：{}_{}。", ("138 000 01111", "11010519491231002X")),
+        ("信息：{}and{}。", ("11010519491231002X", "13800001111")),
+        ("信息：{}_{}。", ("11010519491231002X", "4111111111111111")),
+        ("信息：{}or{}。", ("6222020000000000001", "11010519491231002X")),
+        ("手机号：{}、{}。", ("138　0000　1111", "139 000 02222")),
+        ("银行卡：{}和{}。", ("6222 0200 0000 0000 001", "6222 0200 0000 0000002")),
+        ("邮箱地址：{}和{}。", ("alpha42@example.org", "beta85@example.org")),
+        ("内网地址：{}和{}。", ("10.0.1.1", "10.0.1.2")),
+        ("IP 地址：{}，{}。", ("10.0.1.1", "10.0.1.2")),
+        (
+            "信息：{}和{}与{}及{}或者{}。",
+            ("13800001111", "11010119900101123X", "4111111111111111", "10.0.1.2", "alpha42@example.org"),
+        ),
+        ("信息：{}和{}。", ("alpha42@example.org", "13800001111")),
+    ),
+)
+async def test_formatted_and_mixed_contacts_restore_each_original_value(template: str, values: tuple[str, ...]) -> None:
+    await _assert_recipient_round_trip(template, values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", _CHINESE_JOINS + ("、", " 和 ", "和地址：", "，", ";"), ids=repr)
+async def test_chinese_address_lists_restore_each_address_independently(separator: str) -> None:
+    await _assert_recipient_round_trip(
+        "地址：{}" + separator + "{}。", ("北京市海淀区测试路1号", "上海市浦东新区测试路2号")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "values"),
+    (
+        ("地址：{}。", ("天津市和平区和谐路123号",)),
+        ("地址：{}和{}。", ("和平路1号", "人民路2号")),
+        ("地址：{}和{}。", ("北京市海淀区中关村大街", "上海市浦东新区世纪大道")),
+        ("地址：{}和{}。", ("幸福花园", "明月小区")),
+    ),
+)
+async def test_address_conjunction_is_distinct_from_a_character_in_a_street_name(
+    template: str, values: tuple[str, ...]
+) -> None:
+    await _assert_recipient_round_trip(template, values)
+
+
+@pytest.mark.parametrize(
+    ("category", "template", "values"),
+    (
+        ("PHONE", "手机号：{}和{}。", ("138　0000　1111", "139 000 02222")),
+        ("ID", "身份证号：{}_{}。", ("11010119900101123X", "110101199001011234")),
+        ("PERSON", "联系人：{}和{}。", ("王小明", "李小华")),
+        ("CARD", "银行卡号：{}及{}。", ("6222 0200 0000 0000 001", "6222 0200 0000 0000002")),
+        ("ADDRESS", "地址：{}和{}。", ("北京市海淀区测试路1号", "上海市浦东新区测试路2号")),
+        ("ADDRESS", "地址：{}和{}。", ("北京市海淀区", "上海市浦东新区")),
+        ("IP", "内网IP地址：{}和{}。", ("10.0.1.1", "192.168.0.8")),
+    ),
+)
+def test_list_policy_applies_to_each_value_in_bodies_and_attachments(
+    category: str, template: str, values: tuple[str, str]
+) -> None:
+    text: Final = template.format(*values)
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", text), ("attachment", text))
+    mask: Final = Privacy.model_validate({"scope": "attachments", "rules": {category: "mask"}})
+    masked: Final = protect(parts, mask, Preferences())
+    assert masked.texts == (text, template.format("[REDACTED]", "[REDACTED]"))
+    assert [(hit.category, hit.count) for hit in masked.hits] == [(category, 2)]
+    block: Final = Privacy.model_validate({"rules": {category: "block"}})
+    rejected: Final = protect(parts, block, Preferences())
+    assert rejected.blocked and not rejected.texts
+    assert [(hit.source, hit.category) for hit in rejected.hits] == [
+        ("body", category),
+        ("body", category),
+        ("attachment", category),
+        ("attachment", category),
+    ]
+
+
+def test_contact_categories_remain_independent_when_a_number_precedes_an_email() -> None:
+    text: Final = "13800001111和qa@example.org"
+    policy: Final = Privacy(scope="all", rules={"PHONE": "off", "EMAIL": "mask"})
+    assert protect((("body", text),), policy, Preferences()).texts == ("13800001111和[REDACTED]",)
+    ip: Final = "IP地址：10.0.1.1和10.0.1.2"
+    off: Final = Privacy(scope="all", rules={"IP": "off", "ADDRESS": "block"})
+    assert protect((("body", ip),), off, Preferences()).texts == (ip,)
+    assert protect((("body", "客户VIP地址：松林里9幢302室"),), off, Preferences()).blocked
+
+
+@pytest.mark.parametrize("prefix", ("alex", "alex.", "alex+", "alex_"))
+def test_digits_inside_a_mailbox_do_not_expose_the_prefix_as_a_separate_number(prefix: str) -> None:
+    text: Final = f"邮箱：{prefix}13800001111和qa@example.org"
+    policy: Final = Privacy(scope="all", rules={"PHONE": "off", "EMAIL": "mask"})
+    assert protect((("body", text),), policy, Preferences()).texts == ("邮箱：[REDACTED]",)
 
 
 @pytest.mark.asyncio
