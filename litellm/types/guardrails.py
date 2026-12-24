@@ -166,6 +166,7 @@ class SupportedGuardrailIntegrations(Enum):
     COLLIEAI = "collieai"
     LOCAL_PRESIDIO = "local_presidio"
     PROMPT_INJECTION_SHIELD = "prompt_injection_shield"
+    REALMLABS = "realmlabs"
 
 
 class Role(Enum):
@@ -1026,7 +1027,7 @@ def runtime_stream_scope(
 LoggingOnlyScope = Literal["input", "output"]
 
 
-def _is_blank(value: object) -> bool:
+def is_blank(value: object) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
@@ -1034,7 +1035,7 @@ _OPAQUE_VALUE: Final = TypeAdapter(object)
 
 
 def _default_if_blank(field: FieldInfo | None, value: object) -> object:
-    if field is None or field.is_required() or not _is_blank(value):
+    if field is None or field.is_required() or not is_blank(value):
         return value
     return _OPAQUE_VALUE.validate_python(field.get_default(call_default_factory=True))
 
@@ -1302,6 +1303,13 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
     )
 
     num_retries: GuardrailNumRetries = None
+    full_request_metadata: bool | None = Field(
+        default=None,
+        description=(
+            "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy "
+            "merged it, rather than a plain-data copy. Off by default"
+        ),
+    )
 
     timeout: float | None = Field(
         default=None,
@@ -1514,7 +1522,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
 
     def __init__(self, **kwargs: object) -> None:
         default_on: Final = kwargs.pop("default_on", None)
-        if default_on is not None and not _is_blank(default_on):
+        if default_on is not None and not is_blank(default_on):
             kwargs["default_on"] = default_on
         else:
             kwargs["default_on"] = False
