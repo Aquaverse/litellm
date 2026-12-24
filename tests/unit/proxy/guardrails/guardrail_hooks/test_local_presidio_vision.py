@@ -273,7 +273,6 @@ async def test_streaming_json_restores_values_only_after_authorization() -> None
             events(),
             restore={"alias": '原"值'},
             tool_restore={},
-            notice="",
             phone_tail_requested=False,
             allowed=allowed,
         )

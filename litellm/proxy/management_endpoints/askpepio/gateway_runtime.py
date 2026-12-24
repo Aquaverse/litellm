@@ -167,11 +167,12 @@ class Managed:
     legacy_binding: bool = False
     phone_tail_requested: bool = False
     tool_restore: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
-    notice: str = field(default="", repr=False)
+
+    privacy_notice: Mapping[str, object] | None = field(default=None, repr=False)
 
     @property
     def needs_restoration(self) -> bool:
-        return bool(self.restore or self.tool_restore or self.notice)
+        return bool(self.restore or self.tool_restore)
 
     @property
     def _tool_names(self) -> frozenset[str]:
@@ -209,10 +210,10 @@ class Managed:
             copy,
             restore=self.restore,
             tool_restore=self.tool_restore,
-            notice=self.notice,
             phone_tail_requested=self.phone_tail_requested,
             allowed=self._allowed,
             tool_names=self._tool_names,
+            privacy_notice=self.privacy_notice,
         )
         return copy
 
@@ -221,10 +222,10 @@ class Managed:
             source,
             restore=self.restore,
             tool_restore=self.tool_restore,
-            notice=self.notice,
             phone_tail_requested=self.phone_tail_requested,
             allowed=self._allowed,
             tool_names=self._tool_names,
+            privacy_notice=self.privacy_notice,
         )
 
 
@@ -717,7 +718,7 @@ async def admit(
         key,
         pref_key,
         tools,
-        notice=protected.notice,
+        privacy_notice=protected.privacy_notice,
         tool_restore=protected.tool_restore if chat.tools and chat.tool_choice != "none" else {},
         legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
         phone_tail_requested=chat.phone_tail_requested() and protected.can_restore_phone_tail(),

@@ -750,9 +750,13 @@ def _append_notice_non_chat(response: object, notice: str) -> bool:
 
 
 def append_notice_to_response(response: object, restore_map: RestoreMap) -> None:
-    if not restore_map.notice:
+    if not (restore_map.notice or restore_map.privacy_notice):
         return
     choices: Final = object_items(get_container_field(response, "choices"))
+    if restore_map.privacy_notice:
+        if len(choices) == 1 and not choice_has_tool_calls(choices[0]):
+            set_container_field(response, "privacy_notice", restore_map.privacy_notice)
+        return
     if not choices:
         _append_notice_non_chat(response, restore_map.notice)
         return
@@ -981,6 +985,7 @@ class StreamRestoreState:
     buffers: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field cross-chunk holdback buffer
     tail_contexts: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field emitted tail context window
     has_tool_calls: bool = False
+    notice_sent: bool = False
     chunks: int = 0
     hits: int = 0
     changed_chunks: int = 0
@@ -988,6 +993,17 @@ class StreamRestoreState:
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
     last_chunk_kind: str = ""
     tool_buffers: dict[int, ChatToolBuffer] = field(default_factory=dict)  # mutable-ok: isolate streaming choices
+
+    def attach_notice(self, chunk: object) -> bool:
+        if not self.restore_map.privacy_notice or not self.restore_map.allow_ui_restore or self.notice_sent:
+            return False
+        choices: Final = object_items(get_container_field(chunk, "choices"))
+        if any(choice_has_tool_calls(choice) for choice in choices):
+            self.has_tool_calls = True
+        if self.has_tool_calls or len(choices) != 1 or get_container_field(choices[0], "finish_reason") != "stop":
+            return False
+        self.notice_sent = set_container_field(chunk, "privacy_notice", self.restore_map.privacy_notice)
+        return self.notice_sent
 
     def _chat_tools(self, choices: Sequence[object]) -> None:
         if not self.restore_map or not self.restore_map.allow_tool_restore:
@@ -1033,6 +1049,7 @@ class StreamRestoreState:
                 buffers=self.buffers,
                 tail_contexts=self.tail_contexts,
                 flush=False,
+                state=self,
             )
             self.chunks += 1
             self.hits += b_hits
@@ -1047,6 +1064,7 @@ class StreamRestoreState:
                 buffers=self.buffers,
                 tail_contexts=self.tail_contexts,
                 flush=False,
+                state=self,
             )
             self.chunks += 1
             self.hits += s_hits
@@ -1086,6 +1104,7 @@ class StreamRestoreState:
         if changed:
             self.changed_chunks += 1
         if finished and not self.has_tool_calls:
+            self.attach_notice(chunk)
             append_notice_to_stream_chunk(chunk, self.restore_map)
         return chunk, finished
 
@@ -1584,6 +1603,7 @@ def _restore_sse_lines(
     *,
     tail_contexts: dict[str, str] | None = None,  # mutable-ok: per-field emitted tail context window
     flush: bool,
+    state: StreamRestoreState | None = None,
 ) -> tuple[str, int, bool, bool]:
     active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: ensures shared tail context map across SSE lines
         tail_contexts if tail_contexts is not None else {}
@@ -1642,7 +1662,8 @@ def _restore_sse_lines(
         )
         hits, changed = _restore_buffered_fields(parsed, walk_ctx, path=_sse_stream_path(parsed))
         total_hits += hits
-        any_changed = any_changed or changed
+        attached = state is not None and state.attach_notice(parsed)
+        any_changed = any_changed or changed or attached
         serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
         out_lines.append(f"data: {serialized}{line_ending}")
     return "".join(out_lines), total_hits, any_changed, any_finished
@@ -1655,13 +1676,16 @@ def _restore_raw_sse_or_json_str(
     buffers: dict[str, str] | None = None,  # mutable-ok: optional per-stream holdback buffers
     tail_contexts: dict[str, str] | None = None,  # mutable-ok: optional per-stream tail context window
     flush: bool = False,
+    state: StreamRestoreState | None = None,
 ) -> tuple[str, int, bool, bool]:
     active_buffers: Final[dict[str, str]] = buffers if buffers is not None else {}  # mutable-ok: holdback buffer map
     active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: tail context window map
         tail_contexts if tail_contexts is not None else {}
     )
     if "data:" in raw and ("\n" in raw or raw.lstrip().startswith("data:")):
-        return _restore_sse_lines(raw, restore_map, active_buffers, tail_contexts=active_tail_ctx, flush=flush)
+        return _restore_sse_lines(
+            raw, restore_map, active_buffers, tail_contexts=active_tail_ctx, flush=flush, state=state
+        )
     try:
         parsed: Final = json_loaded(raw)
     except ValueError:
@@ -1677,7 +1701,8 @@ def _restore_raw_sse_or_json_str(
             flush=flush or fin,
         )
         hits_buf, changed_buf = _restore_buffered_fields(parsed, walk_ctx, path=_sse_stream_path(parsed))
-        if not changed_buf and not hits_buf:
+        attached: Final = state is not None and state.attach_notice(parsed)
+        if not changed_buf and not hits_buf and not attached:
             return raw, 0, False, fin
         return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), hits_buf, changed_buf, fin
     restored_json, j_hits, changed, finished = _restore_json_value(parsed, restore_map)

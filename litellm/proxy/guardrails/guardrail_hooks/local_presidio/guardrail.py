@@ -75,6 +75,7 @@ from .models import (
     OcrBackendProtocol,
     OcrLine,
     PdfRendererProtocol,
+    PrivacyNotice,
     PrivacyPolicyReceipt,
     ReplacementEdit,
     RestoreMap,
@@ -85,7 +86,9 @@ from .models import (
 from .notices import (
     apply_mandatory_request_protection,
     clean_request_history,
+    is_openclaw_request,
     latest_direct_user_index,
+    structured_notice,
     turn_notice,
     user_replacements,
 )
@@ -599,10 +602,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
         return changed_segments, tuple(dict.fromkeys(seg_actions)), tuple(dict.fromkeys(seg_paths)), tuple(written)
 
     def _replacement_notice(
-        self, anonymizer: ConversationAnonymizer, segments: Sequence[TextSegment], user_index: int
-    ) -> str:
+        self,
+        anonymizer: ConversationAnonymizer,
+        segments: Sequence[TextSegment],
+        user_index: int,
+        requested: bool,
+        restore: Mapping[str, str],
+    ) -> tuple[str, PrivacyNotice | None]:
         if user_index < 0:
-            return ""
+            return "", None
         turn_text, shown = user_replacements(
             (
                 (seg.text, anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()))
@@ -614,7 +622,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
             ),
             anonymizer,
         )
-        return turn_notice(self._config, turn_text, shown)
+        if not requested:
+            return turn_notice(self._config, turn_text, shown), None
+        categories: Final[dict[str, str]] = {}  # mutable-ok: index current message spans
+        for segment in segments:
+            if segment.msg_index == user_index:
+                for start, end, category, _ in segment.spans:
+                    categories[anonymizer.replacement_key(segment.text[start:end])] = category
+        reversible: Final = {raw: alias for raw, alias in shown.items() if alias in restore}
+        return "", structured_notice(self._config, reversible, categories)
 
     async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
         try:
@@ -1043,9 +1059,25 @@ class LocalPresidioGuardrail(CustomGuardrail):
         post_l4_texts: Final = snapshot_payload_texts(view.segments)
         payload_version: Final = compute_payload_version(view.protocol, view.segments)
 
+        metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        requested: Final = metadata.get("pii_show_replacements") is True
+        legacy: Final = (
+            cfg.show_replacements
+            and not any(
+                k in metadata
+                for k in (
+                    "pii_replace",
+                    "pii_replace_body",
+                    "pii_replace_attachment",
+                    "pii_show_replacements",
+                    "openclaw_input",
+                )
+            )
+            and not is_openclaw_request(data)
+        )
         notice_user: Final = (
             latest_direct_user_index(messages)
-            if policy.allow_ui_restore and cfg.show_replacements and not is_context_summary
+            if policy.allow_ui_restore and not is_context_summary and (requested or legacy)
             else -1
         )
 
@@ -1138,9 +1170,14 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         if receipt is not None:
             _store_receipt_in_metadata(data, receipt)
+        restoration: Final = vision_inputs.restoration(anonymizer, emitted, written)
+        notice, privacy_notice = self._replacement_notice(
+            anonymizer, view.segments, notice_user, requested, restoration
+        )
         restore_map: Final = RestoreMap(
-            vision_inputs.restoration(anonymizer, emitted, written),
-            notice=self._replacement_notice(anonymizer, view.segments, notice_user),
+            restoration,
+            notice=notice,
+            privacy_notice=privacy_notice,
             allow_tool_restore=allow_tool_restore,
             allow_ui_restore=policy.allow_ui_restore,
             receipt=receipt,

@@ -31,12 +31,13 @@ from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
 from .input_sources import InputRanges, session_choices, without_ranges
 from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
-from .models import DetectedEntity, ReplacementEdit, SpanTuple
+from .models import DetectedEntity, PrivacyNotice, ReplacementEdit, SpanTuple
 from .notices import (
     DESKTOP_FILE_RE,
     direct_user_notice_ranges,
     has_openclaw_user_wrapper,
     range_is_within_any,
+    structured_notice,
     turn_notice,
     user_replacements,
 )
@@ -306,6 +307,7 @@ class Protection:
     edits: tuple[tuple[ReplacementEdit, ...], ...] = field(default=(), repr=False)
     tool_restore: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
     notice: str = field(default="", repr=False)
+    privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
 
     def can_restore_phone_tail(self) -> bool:
         replaced: Final = frozenset(h.category for h in self.hits if h.action == "replace")
@@ -1016,9 +1018,10 @@ def _notice(
     edits: tuple[tuple[ReplacementEdit, ...], ...],
     restore: Mapping[str, str],
     engine: ConversationAnonymizer,
-) -> str:
-    if not restore or not cfg.show_replacements or not context.notice_users:
-        return ""
+    requested: bool,
+) -> tuple[str, PrivacyNotice | None]:
+    if not restore or not (cfg.show_replacements or requested) or not context.notice_users:
+        return "", None
 
     def segments() -> Iterator[tuple[str, tuple[ReplacementEdit, ...], InputRanges | None]]:
         for i in sorted(context.notice_users):
@@ -1031,7 +1034,14 @@ def _notice(
             )
 
     text, shown = user_replacements(segments(), engine)
-    return turn_notice(cfg, text, shown)
+    if not requested:
+        return turn_notice(cfg, text, shown), None
+    categories: Final[dict[str, str]] = {}  # mutable-ok: index current message spans
+    for i in context.notice_users:
+        for match in matches[i]:
+            if not match.embedded:
+                categories[engine.replacement_key(parts[i][1][match.start : match.end])] = match.category
+    return "", structured_notice(cfg, shown, categories)
 
 
 def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
@@ -1206,6 +1216,16 @@ def protect(
     changes_by_part: Final = tuple(edits)
     mapping: Final = MappingProxyType(restore if tier.allow_ui_restore else {})
     tool_inputs: Final = scan.tool_inputs if tool_restore_authorized(metadata, cfg, tier) else frozenset[int]()
+    notice, privacy_notice = _notice(
+        cfg,
+        scan,
+        parts,
+        merged,
+        changes_by_part,
+        mapping,
+        engine,
+        requested=(metadata or {}).get("pii_show_replacements") is True,
+    )
     return Protection(
         tuple(output),
         hits,
@@ -1213,5 +1233,6 @@ def protect(
         False,
         changes_by_part,
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
-        notice=_notice(cfg, scan, parts, merged, changes_by_part, mapping, engine),
+        notice=notice,
+        privacy_notice=privacy_notice,
     )
