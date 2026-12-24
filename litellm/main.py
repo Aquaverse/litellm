@@ -6159,6 +6159,16 @@ async def aembedding(*args, **kwargs) -> EmbeddingResponse:
         )
 
 
+def _require_embedding_provider_key(
+    provider: str | None, model: str, api_key: str | None, client: object, *headers: Mapping[str, object] | None
+) -> None:
+    error: Final = missing_openai_compatible_provider_key_error(
+        provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), *headers
+    )
+    if error is not None:
+        raise error
+
+
 def _embedding_headers(param: str, configured: object, model: str, drop_params: bool) -> Mapping[str, object]:
     if not configured:
         return {}
@@ -6451,12 +6461,7 @@ def embedding(
             )
             # set API KEY
             api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
-            if (
-                no_embedding_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), headers
-                )
-            ) is not None:
-                raise no_embedding_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client, headers)
 
             if headers:
                 optional_params["extra_headers"] = (
@@ -6916,12 +6921,7 @@ def embedding(
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")
-            if (
-                no_mistral_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-                )
-            ) is not None:
-                raise no_mistral_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client)
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6936,12 +6936,7 @@ def embedding(
             )
         elif custom_llm_provider == "fireworks_ai":
             api_key = api_key or litellm.api_key or get_secret_str("FIREWORKS_AI_API_KEY")
-            if (
-                no_fireworks_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-                )
-            ) is not None:
-                raise no_fireworks_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client)
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6956,12 +6951,7 @@ def embedding(
             )
         elif custom_llm_provider == "nebius":
             api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
-            if (
-                no_nebius_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-                )
-            ) is not None:
-                raise no_nebius_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client)
             api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
 
             response = openai_chat_completions.embedding(
@@ -6978,12 +6968,7 @@ def embedding(
             )
         elif custom_llm_provider == "wandb":
             api_key = api_key or litellm.api_key or get_secret_str("WANDB_API_KEY")
-            if (
-                no_wandb_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-                )
-            ) is not None:
-                raise no_wandb_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client)
             api_base = (
                 api_base or litellm.api_base or get_secret_str("WANDB_API_BASE") or "https://api.inference.wandb.ai/v1"
             )
@@ -7109,12 +7094,7 @@ def embedding(
                 )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
             )
-            if (
-                no_azure_ai_key_error := missing_openai_compatible_provider_key_error(
-                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
-                )
-            ) is not None:
-                raise no_azure_ai_key_error
+            _require_embedding_provider_key(custom_llm_provider, model, api_key, client)
 
             ## EMBEDDING CALL
             response = azure_ai_embedding.embedding(
