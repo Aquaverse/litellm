@@ -12,6 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 InputRanges: TypeAlias = tuple[tuple[int, int], ...]
 
 
+def session_choices(metadata: Mapping[str, object] | None) -> tuple[bool, bool] | None:
+    if not metadata:
+        return None
+    body: Final = metadata.get("pii_replace_body")
+    attachment: Final = metadata.get("pii_replace_attachment")
+    return (body, attachment) if isinstance(body, bool) and isinstance(attachment, bool) else None
+
+
 class _Message(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     index: StrictInt

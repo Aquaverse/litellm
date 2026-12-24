@@ -54,6 +54,7 @@ from .image_redactor import (
     enforce_non_text_policy,
     raise_blocked,
 )
+from .input_sources import session_choices
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     HIGH_RISK_ENTITY_TYPES,
@@ -824,10 +825,14 @@ class LocalPresidioGuardrail(CustomGuardrail):
         self,
         messages: Sequence[object],
         skip_part_ids: AbstractSet[int],
+        *,
+        scan_images: bool,
     ) -> tuple[tuple[ImageJob, ...], Sequence[tuple[ImageJob, OcrLine, TextSegment]], tuple[TextSegment, ...]]:
         image_jobs: Final[list[ImageJob]] = []  # mutable-ok: populated by enforce_non_text_policy
         if messages:
-            enforce_non_text_policy(messages, self._config, image_jobs, skip_part_ids=skip_part_ids)
+            enforce_non_text_policy(
+                messages, self._config, image_jobs, skip_part_ids=skip_part_ids, scan_images=scan_images
+            )
         image_segments, ocr_only_segments = await self._prepare_image_ocr(messages, image_jobs)
         return tuple(image_jobs), image_segments, ocr_only_segments
 
@@ -933,9 +938,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
         call_str: Final = str(call_type) if call_type else None
         redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
 
-        if not policy.enabled and (
-            managed_privacy_applied(data.get("litellm_call_id")) or not self._pii_replace_enabled(data)
-        ):
+        choices: Final = (
+            session_choices(as_str_mapping(data.get("metadata")))
+            if not policy.enabled
+            and cfg.pii_replace_enable in ("", "metadata")
+            and cfg.pii_replace_metadata_key == "pii_replace"
+            else None
+        )
+        opted_out: Final = choices == (False, False) or not self._pii_replace_enabled(data)
+        if not policy.enabled and (managed_privacy_applied(data.get("litellm_call_id")) or opted_out):
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
             extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
             self._state_store.drop_pending_restore_map(data)
@@ -957,7 +968,9 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
         skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs)
-        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(messages, skip_pdf_ids)
+        image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(
+            messages, skip_pdf_ids, scan_images=choices is None or choices[1]
+        )
         if any(find_execution_secrets(seg.text) for seg in chain(ocr_only_segments, pdf_segments)):
             raise_guardrail_blocked(L4IsolationFailure("Credential detected in extracted attachment"))
 

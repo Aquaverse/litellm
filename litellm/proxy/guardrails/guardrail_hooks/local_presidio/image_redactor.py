@@ -118,6 +118,7 @@ def enforce_non_text_policy(
     redact_jobs: list[ImageJob] | None = None,  # mutable-ok: appends queued image jobs for caller
     *,
     default_non_text_policy: str = "block",
+    scan_images: bool = True,
     skip_part_ids: AbstractSet[int] = frozenset(),
 ) -> dict[str, int]:  # mutable-ok: mutable statistics dictionary
     stats: Final[dict[str, int]] = {  # mutable-ok: per-request policy counters
@@ -154,7 +155,9 @@ def enforce_non_text_policy(
             part_type = str(raw_part.get("type") or "unknown")
             is_image = part_type in IMAGE_PART_TYPES
             is_doc_image = is_image and has_doc_text
-            policy = config.doc_image_policy if is_doc_image else (config.non_text_policy or default_non_text_policy)
+            configured = config.doc_image_policy if is_doc_image else config.non_text_policy
+            passthrough = is_image and not scan_images and configured in (None, "redact")
+            policy = "pass" if passthrough else (configured or default_non_text_policy)
             note = (
                 "[The page image of this file was removed (image content cannot be masked); "
                 "rely on the extracted text above]"

@@ -36,6 +36,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
     protect_chat,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import session_choices
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, Protection, Source
 from litellm.types.utils import ModelResponse
 
@@ -109,7 +110,7 @@ class Chat(Contract):
     stream_options: Mapping[Literal["include_usage"], bool] | None = None
 
     def preferences(self, saved: Preferences) -> Preferences:
-        choices: Final = Preferences.session_choices(self.metadata)
+        choices: Final = session_choices(self.metadata)
         if choices is not None:
             return Preferences(body_opt_in=choices[0], attachment_opt_in=choices[1])
         opted: Final = (self.metadata or {}).get("pii_replace")

@@ -1168,6 +1168,49 @@ async def test_model_replacement_provider_accepts_coherent_overrides_and_rejects
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [True, False])
+@pytest.mark.parametrize("policy", ["redact", None])
+async def test_attachment_opt_out_preserves_original_picture_without_ocr(body: bool, policy: str | None) -> None:
+    def unexpected_ocr(_: object) -> tuple[OcrLine, ...]:
+        pytest.fail("An opted-out picture must not be sent to OCR")
+
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (32, 32), "blue").save(buffer, format="PNG")
+    url: Final = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    caption: Final = {"type": "text", "text": "sample@example.org"}
+    picture: Final = {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+    request: Final[dict[str, object]] = {
+        "metadata": {"pii_replace": True, "pii_replace_body": body, "pii_replace_attachment": False},
+        "messages": [{"role": "user", "content": [caption, picture]}],
+    }
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata", non_text_policy=policy),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer(), ocr_backend=unexpected_ocr),
+    )
+    await guard.async_pre_call_hook(data=request)
+    assert (caption["text"] != "sample@example.org") is body
+    assert request["messages"] == [
+        {"role": "user", "content": [caption, {"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_attachment_opt_out_does_not_override_a_server_image_block() -> None:
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata", non_text_policy="block"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    picture: Final = {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}}
+    request: Final[dict[str, object]] = {
+        "metadata": {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False},
+        "messages": [{"role": "user", "content": [picture]}],
+    }
+    with pytest.raises(HTTPException, match="image_url") as blocked:
+        await guard.async_pre_call_hook(data=request)
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_image_ocr_redacts_pixels_and_shares_surrogate_with_message_text() -> None:
     img: Final = Image.new("RGB", (240, 80), color=(255, 255, 255))
     buf: Final = io.BytesIO()
@@ -1188,6 +1231,7 @@ async def test_image_ocr_redacts_pixels_and_shares_surrogate_with_message_text()
         ),
     )
     req: dict[str, object] = {
+        "metadata": {"pii_replace": False, "pii_replace_body": False, "pii_replace_attachment": False},
         "messages": [
             {
                 "role": "user",
@@ -1196,7 +1240,7 @@ async def test_image_ocr_redacts_pixels_and_shares_surrogate_with_message_text()
                     {"type": "image_url", "image_url": {"url": b64_url}},
                 ],
             }
-        ]
+        ],
     }
     await guardrail.async_pre_call_hook(data=req)
     messages: Final = req["messages"]

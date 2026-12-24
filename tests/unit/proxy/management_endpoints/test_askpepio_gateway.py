@@ -1206,8 +1206,9 @@ def test_required_image_scan_never_exposes_original_on_failure(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_required_scan_preserves_text_free_image_without_a_second_guardrail_pass(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("forced", [True, False])
+async def test_managed_image_reaches_the_model_with_only_the_required_ocr_passes(
+    monkeypatch: pytest.MonkeyPatch, forced: bool
 ) -> None:
     from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio import (
@@ -1229,7 +1230,16 @@ async def test_required_scan_preserves_text_free_image_without_a_second_guardrai
         "type": "image_url",
         "image_url": {"url": _picture_url(text=""), "detail": "auto"},
     }
-    checked: Final = _checked_image(Privacy(scope="attachments"), [picture])
+    policy: Final = Privacy(
+        scope="attachments" if forced else "user",
+        rules={"ACCOUNT": "replace", "SECRET": "replace", "PUBLIC_KEY": "replace", "PRIVATE_KEY": "replace"},
+    )
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False},
+        "messages": [{"role": "user", "name": "owner", "content": [picture]}],
+    }
+    checked: Final = _checked_wire(policy, body, attachment_opt_in=True)
     data: Final[dict[str, object]] = {
         "litellm_call_id": "admitted",
         "messages": [m.model_dump(mode="json", exclude_none=True) for m in checked.messages],
@@ -1240,7 +1250,7 @@ async def test_required_scan_preserves_text_free_image_without_a_second_guardrai
     )
     with gateway_placeholders((), managed_call="admitted"):
         await guard.async_pre_call_hook(data=data)
-    assert scans == [1]
+    assert scans == ([1] if forced else [])
     assert data["messages"] == [{"role": "user", "name": "owner", "content": [picture]}]
 
 

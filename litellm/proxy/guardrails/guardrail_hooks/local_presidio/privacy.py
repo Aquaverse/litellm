@@ -28,7 +28,7 @@ from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
-from .input_sources import InputRanges
+from .input_sources import InputRanges, session_choices
 from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
 from .notices import (
@@ -204,14 +204,6 @@ class IdentifierRule(Contract):
 class Preferences(Contract):
     body_opt_in: bool = False
     attachment_opt_in: bool = False
-
-    @staticmethod
-    def session_choices(metadata: Mapping[str, object] | None) -> tuple[bool, bool] | None:
-        if not metadata:
-            return None
-        body: Final = metadata.get("pii_replace_body")
-        attachment: Final = metadata.get("pii_replace_attachment")
-        return (body, attachment) if isinstance(body, bool) and isinstance(attachment, bool) else None
 
 
 class PrivacyRules(Contract):
@@ -1026,7 +1018,7 @@ def protect(
             split_sources=(
                 policy.scope == "user"
                 and prefs.body_opt_in != prefs.attachment_opt_in
-                and Preferences.session_choices(metadata) is not None
+                and session_choices(metadata) is not None
             ),
         )
 
