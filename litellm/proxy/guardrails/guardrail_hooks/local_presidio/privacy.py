@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -38,7 +39,12 @@ from .notices import (
     turn_notice,
     user_replacements,
 )
-from .person_rules import chinese_name_end, find_labeled_chinese_name_ranges
+from .person_rules import (
+    PAREN_CONTACT_RE,
+    chinese_name_end,
+    find_labeled_chinese_name_ranges,
+    is_plausible_chinese_name,
+)
 from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
@@ -71,6 +77,14 @@ Category: TypeAlias = Literal[
     "TERM",
     "ORGANIZATION",
     "DATE_OF_BIRTH",
+    "WECHAT_ID",
+    "US_BANK_NUMBER",
+    "US_DRIVER_LICENSE",
+    "US_SSN",
+    "DE_TAX_ID",
+    "DE_SV_NUMBER",
+    "IBAN_CODE",
+    "OTHER_IP",
 ]
 _CREDENTIALS: Final[Mapping[str, Category]] = MappingProxyType(
     {"LOGIN_ACCOUNT": "ACCOUNT", "PUBLIC_KEY": "PUBLIC_KEY", "PRIVATE_KEY": "PRIVATE_KEY"}
@@ -92,18 +106,28 @@ _ENTITIES: Final[Mapping[Category, str]] = MappingProxyType(
         "ID": "CN_ID_CARD",
         "CARD": "CREDIT_CARD",
         "ADDRESS": "STREET_ADDRESS",
+        "WECHAT_ID": "WECHAT_ID",
+        "US_BANK_NUMBER": "US_BANK_NUMBER",
+        "US_DRIVER_LICENSE": "US_DRIVER_LICENSE",
+        "US_SSN": "US_SSN",
+        "DE_TAX_ID": "DE_TAX_ID",
+        "DE_SV_NUMBER": "DE_SV_NUMBER",
+        "IBAN_CODE": "IBAN_CODE",
+        "OTHER_IP": "IP_ADDRESS",
         "IP": "IP_ADDRESS",
         "TERM": "ENTERPRISE_TERM",
     }
 )
 _CATEGORIES: Final[Mapping[str, Category]] = MappingProxyType(
-    {**{kind: cat for cat, kind in _ENTITIES.items()}, "DE_BIRTHDATE": "DATE_OF_BIRTH"}
+    {**{kind: cat for cat, kind in _ENTITIES.items() if cat != "OTHER_IP"}, "DE_BIRTHDATE": "DATE_OF_BIRTH"}
 )
 _OCTET: Final = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
 _NON_POSTAL_LABEL: Final = re.compile(r"(?:(?<![A-Za-z0-9_])ip(?:v[46])?|内网|公网|邮箱|电子邮件|邮件)[ \t]*\Z", re.I)
 _EMPTY_FIELD: Final = re.compile(r"(?:未|待|暂未|请(?:在.{1,12})?)(?:填写|提供|设置|录入|补充)")
 _CONTACT_ROLE: Final = re.compile(r"(?:我|他|她|您|你)(?:一下|本人)|负责人|技术支持|客户服务|客服|管理员|工作人员")
-_NEXT_FIELD: Final = r"[ \t](?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
+_NEXT_FIELD: Final = (
+    r"(?:[ \t]|[(（][ \t]*)(?:手机(?:号码?)?|电话|联系电话|收件人|联系人|姓名|邮箱|邮编|地址)[ \t]*[：:]"
+)
 _MAX_FILE_BLOCKS: Final = 512
 _CARD_SEPARATOR: Final = r"(?:[ \t\u00a0\u202f\u3000]+|[-\u2010\u2011\uff0d])"
 _CARD_QUADS: Final = rf"(?:\d{{4}}{_CARD_SEPARATOR}){{3}}\d{{4}}"
@@ -242,10 +266,15 @@ class Privacy(PrivacyRules):
         enabled: Final = self.enabled("attachment", prefs)
         return any(
             self.mode(category) == "block" or (enabled and self.mode(category) != "off")
-            for category in (*_PATTERNS, *_CREDENTIALS.values(), "ORGANIZATION", "DATE_OF_BIRTH")
+            for category in (*_ENTITIES, *_MASK_ONLY)
+            if category != "TERM"
         ) or any(self.keyword_action(keyword, enabled) != "off" for keyword in self.keywords)
 
     def mode(self, category: Category) -> Action:
+        if category == "OTHER_IP" and category not in self.rules:
+            # Respect existing opt-outs and masks without widening the private-network block rule.
+            inherited: Final = self.rules.get("IP", "replace")
+            return "replace" if inherited == "block" else inherited
         if category not in _MASK_ONLY:
             return self.rules.get(category, "replace")
         action: Final = self.rules.get(category, "block")
@@ -284,7 +313,7 @@ class Protection:
 
     def can_restore_phone_tail(self) -> bool:
         replaced: Final = frozenset(h.category for h in self.hits if h.action == "replace")
-        return "PHONE" in replaced and not replaced.intersection(("CARD", "ID"))
+        return "PHONE" in replaced and not replaced.intersection(_NUMERIC_IDENTIFIERS)
 
 
 @lru_cache(maxsize=1)
@@ -337,7 +366,13 @@ def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
     if cat == "ADDRESS":
         if _NON_POSTAL_LABEL.search(m.string, max(0, m.start() - 16), m.start()):
             return None
-        value: Final = m["address"].rstrip()
+        address: Final = m["address"].rstrip()
+        contact: Final = PAREN_CONTACT_RE.search(address)
+        value: Final = (
+            address[: contact.start()].rstrip()
+            if contact and contact.end() == len(address) and is_plausible_chinese_name(contact[1])
+            else address
+        )
         if not value or _EMPTY_FIELD.fullmatch(value):
             return None
         return m.start("address"), m.start("address") + len(value)
@@ -454,16 +489,34 @@ def _crosses_card_boundary(text: str, card: Match, phone: Match, following: Matc
     )
 
 
+_NUMERIC_IDENTIFIERS: Final = frozenset(
+    ("CARD", "ID", "US_SSN", "US_DRIVER_LICENSE", "US_BANK_NUMBER", "DE_TAX_ID", "DE_SV_NUMBER", "IBAN_CODE")
+)
+_NESTED_REPLACEMENTS: Final = frozenset(
+    (
+        ("EMAIL", "PERSON"),
+        ("CARD", "PHONE"),
+        ("IBAN_CODE", "CARD"),
+        ("IBAN_CODE", "PHONE"),
+        ("WECHAT_ID", "PERSON"),
+        ("ADDRESS", "ORGANIZATION"),
+        ("ORGANIZATION", "PERSON"),
+    )
+)
+
+
 def _merge(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
     result: Final[list[Match]] = []  # mutable-ok: coalesce sorted overlaps in place
-    ordered: Final = sorted(matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY))
+    ordered: Final = sorted(
+        matches, key=lambda m: (m.start, -m.end, m.category not in _MASK_ONLY, m.category == "PERSON")
+    )
     for index, item in enumerate(ordered):
         if result and result[-1].end > item.start:
             prev = result[-1]
             if index + 1 < len(ordered) and _crosses_card_boundary(text, prev, item, ordered[index + 1]):
                 continue
             if (
-                (prev.category, item.category) in (("EMAIL", "PERSON"), ("CARD", "PHONE"))
+                (prev.category, item.category) in _NESTED_REPLACEMENTS
                 and item.end <= prev.end
                 and prev.action == item.action == "replace"
             ):
@@ -507,6 +560,13 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
                 continue
             raw = text[start:end]
             if category == "IP" and not _PATTERNS["IP"].fullmatch(raw):
+                # IP policy historically covers private IPv4 only. Other valid addresses have their own policy.
+                try:
+                    address = ipaddress.ip_address(raw)
+                except ValueError:
+                    continue
+                if not address.is_unspecified:
+                    yield Match(start, end, "OTHER_IP", "OTHER_IP", "replace")
                 continue
             if category in {"ID", "CARD"} and _PATTERNS["ID"].fullmatch(raw):
                 yield Match(start, end, "ID", "ID", "replace")
@@ -548,7 +608,7 @@ def _detect_fields(
         return {text: _detected(text, needed[text], detector, analyses[text]) for text in fields}
 
     cfg: Final = detector.config
-    pending: Final = tuple(text for text, analysis in analyses.items() if analysis.cached is None)
+    pending: Final = tuple(text for text, analysis in analyses.items() if analysis.pending)
     parallel: Final = cfg.remote_analyzer_concurrency >= 2 and not cfg.remote_analyzer_fallback_to_local
     if len(pending) < 2 or not cfg.remote_analyzer_url or not parallel:
         return detect(tuple(needed))
@@ -557,7 +617,7 @@ def _detect_fields(
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="presidio-fields") as worker:
         other: Final = worker.submit(copy_context().run, detect, pending[1::2])
         first: Final = detect(pending[::2])
-        cached: Final = detect(tuple(text for text, analysis in analyses.items() if analysis.cached is not None))
+        cached: Final = detect(tuple(text for text, analysis in analyses.items() if not analysis.pending))
         return {**first, **other.result(), **cached}
 
 
@@ -627,10 +687,29 @@ def _analyze_fields(
                 else {}
             ),
         }
-        analyses: Final = {
-            text: prepared.get(text) or OnnxAnalysis(chunks=tool_history if text in definitions else history)
-            for text in needed
+        # A standalone field may still be split around metadata. Recheck its exact chunk key in the analyzer.
+        keys: Final = {
+            text: history.cache_key(sample)
+            for text, sample in needed.items()
+            if history
+            and text not in prepared
+            and text not in definitions
+            and len(sample) <= detector.config.remote_analyzer_chunk_chars
         }
+        hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
+            history.load_chunks(tuple(keys.values())) if history and len(keys) > 1 else {}
+        )
+
+        def analysis_for(text: str) -> OnnxAnalysis:
+            if text in prepared:
+                return prepared[text]
+            key: Final = keys.get(text)
+            return OnnxAnalysis(
+                chunks=tool_history if text in definitions else history,
+                prefetched=(key, hits[key]) if key and key in hits else None,
+            )
+
+        analyses: Final = {text: analysis_for(text) for text in needed}
         return _detect_fields(detector, needed, analyses)
     except DetectorExecutionError:
         raise HTTPException(503, "privacy_detector_unavailable") from None
@@ -992,7 +1071,15 @@ def protect(
             if replace:
                 yield text, replace, detect_language(text)
 
-    engine: Final = request_anonymizer(cfg, originals(), segments())
+    session: Final = scan.session if not tier.no_retention and cfg.session_map_ttl_seconds > 0 else None
+    unscoped: Final = None if scan.session is None and not tier.no_retention else ""
+    engine: Final = request_anonymizer(
+        cfg,
+        originals(),
+        segments(),
+        alias_scope=f"{session.digest}:{tier.policy_version}" if session and session.digest else unscoped,
+        alias_cache=session.cache if session and session.digest and not (cfg.local_only or tier.local_only) else None,
+    )
     restore: Final[dict[str, str]] = {}  # mutable-ok: only aliases actually emitted may be restored
     counts: Final[dict[tuple[Source, Category, str, str, Action], int]] = {}  # mutable-ok: count hits
     edits: Final[list[tuple[ReplacementEdit, ...]]] = []  # mutable-ok: offsets for rendering image regions

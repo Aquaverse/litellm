@@ -58,6 +58,15 @@ async def restore_response(
             visible = restore_sensitive_text(content, restore, allow_bare_tail=phone_tail_requested)
             if visible != content:
                 edits.append((message, "content", visible))
+        elif restore:
+            for block in object_items(content):
+                if get_container_field(block, "type") not in ("text", "output_text"):
+                    continue
+                text = get_container_field(block, "text")
+                if isinstance(text, str):
+                    visible = restore_sensitive_text(text, restore, allow_bare_tail=phone_tail_requested)
+                    if visible != text:
+                        edits.append((block, "text", visible))
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))
     show: Final = bool(notice and choices) and not any(choice_has_tool_calls(c) for c in choices)
     if (edits or show) and await allowed():

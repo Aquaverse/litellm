@@ -315,12 +315,47 @@ _WECHAT_ID_RE: Final = re.compile(
 )
 _US_SSN_SHAPE_RE: Final = re.compile(r"(?<!\d)\d{3}([-. ])\d{2}\1\d{4}(?!\d)")
 _US_ONLY_ENTITIES: Final[frozenset[str]] = frozenset({"US_DRIVER_LICENSE", "US_SSN"})
-_US_DRIVER_LICENSE_CTX_RE: Final = re.compile(r"(?i)\b(?:u\.?s\.?\s+)?driver(?:'s)?\s+licen[cs]e\b")
+_US_LICENSE_LABEL: Final = r"\b(?:u\.?s\.?[ \t]+)?(?:driver(?:'s)?|driving)[ \t]+(?:licen[cs]e|permit)\b"
+_US_DRIVER_LICENSE_CTX_RE: Final = re.compile(_US_LICENSE_LABEL, re.IGNORECASE)
 _US_SSN_CTX_RE: Final = re.compile(r"(?i)\b(?:ssn|social(?:\s|-)+security(?:(?:\s|-)+number)?)\b")
 _US_ENTITY_CONTEXT_GAP_RE: Final = re.compile(r"^[\s:：#=()\[\]{},;,.\-—–]*$")
 _NON_SSN_CONTEXT_RE: Final = re.compile(
     r"(?i)(?:\b(?:order|invoice|tracking|reference|account)(?:\s+(?:number|no\.?))?|订单(?:号|编号)?|流水号|账号)"
     r"[ \t:：#=.-]*$"
+)
+_NUMBER_SEPARATOR: Final = r"[ \t]*(?:is\b[ \t]*)?(?:[:：=#][ \t]*)?"
+_BANK_ACCOUNT_LINE: Final = re.compile(
+    r"^[ \t]*(?:US[ \t]+)?bank[ \t]+account[ \t]*[:：=][ \t]*([0-9]{8,17})[ \t]*\r?$",
+    re.I | re.MULTILINE,
+)
+_LABELED_US_BANK: Final = re.compile(
+    rf"\bbank[ \t]+(?:account\b(?:[ \t]+(?:number\b|no\b\.?))?|number\b|no\b\.?)"
+    rf"{_NUMBER_SEPARATOR}([0-9]{{8,17}})(?![A-Za-z0-9_@-])",
+    re.I,
+)
+_LABELED_US_LICENSE: Final = re.compile(
+    rf"{_US_LICENSE_LABEL}(?:[ \t]+(?:number\b|no\b\.?))?{_NUMBER_SEPARATOR}"
+    r"((?=[A-Z0-9]{0,17}\d)[A-Z0-9]{5,18})(?![A-Z0-9_@-])",
+    re.I,
+)
+_LABELED_PHONE: Final = re.compile(
+    r"(?:\b(?:call(?:[ \t]+me)?(?:[ \t]+at)?|phone|tel(?:ephone|efon)?|mobile|cell)\b(?:[ \t]+number)?"
+    rf"|电话(?:号码)?|手机(?:号码)?|座机){_NUMBER_SEPARATOR}({_PHONE_US}|{_PHONE_INTL}|{_PHONE_DE})(?![A-Za-z0-9_])",
+    re.I,
+)
+_LABELED_DE_TAX: Final = re.compile(
+    rf"\b(?:steuer[ -]?id|steueridentifikationsnummer|steuer[ -]?nummer){_NUMBER_SEPARATOR}"
+    rf"({DE_TAX_ID_PATTERN.regex})",
+    re.I,
+)
+_LABELED_DE_SV: Final = re.compile(
+    rf"\b(?:SV[ -]?(?:Nummer|Nr\.?)|(?:Sozial|Renten)?versicherungsnummer){_NUMBER_SEPARATOR}"
+    rf"({DE_SV_NUMBER_PATTERN.regex})",
+    re.I,
+)
+_IBAN_LABEL: Final = re.compile(r"\bIBAN[ \t]*[:：=#]?[ \t]*[a-zäöüß]{0,32}$", re.I)
+_STRUCTURED_IBAN: Final = re.compile(
+    r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?(?![A-Z0-9])"
 )
 _FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
     ("US_SSN", _US_SSN_SHAPE_RE, 0),
@@ -347,11 +382,7 @@ _FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...
     ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}\b"), 0),
     ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}\b"), 0),
     ("URL", re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"'，。；、！？）]+"), 0),
-    (
-        "IBAN_CODE",
-        re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?(?![A-Z0-9])"),
-        0,
-    ),
+    ("IBAN_CODE", _STRUCTURED_IBAN, 0),
 )
 _DE_DOCUMENT_ENTITIES: Final[frozenset[str]] = frozenset({"DE_TAX_ID"})
 
@@ -374,7 +405,7 @@ _EN_LANGUAGE_HINTS: Final = re.compile(
     re.IGNORECASE,
 )
 _DE_DOCUMENT_HINTS: Final = re.compile(
-    r"\b(?:steuerklasse|steuer-?id|steuernummer|steuer-?nummer|geburtsdatum|"
+    r"\b(?:steuerklasse|steuer[ -]?id|steueridentifikationsnummer|steuer[ -]?nummer|geburtsdatum|"
     r"krankenkasse|krankenversicherung|rentenversicherung|sozialversicherung|"
     r"versicherungsnummer|arbeitgeber|arbeitnehmer|bruttolohn|nettolohn|"
     r"gehaltsabrechnung|lohnsteuer|personalnummer|mitarbeiter-?nr|pers\.-?nr|"
@@ -653,6 +684,12 @@ def iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
     for entity_type, pattern, group in EXECUTION_SECRET_PATTERNS:
         for match in pattern.finditer(text):
             raw_start, raw_end = match.span(group)
+            if (
+                entity_type == "LOGIN_ACCOUNT"
+                and (bank_field := _BANK_ACCOUNT_LINE.match(text, text.rfind("\n", 0, match.start()) + 1))
+                and bank_field.span(1) == (raw_start, raw_end)
+            ):
+                continue
             if text[raw_start] == "{" and _PASSWORD_SCHEMA_RE.match(text, raw_start):
                 continue
             quoted = text[raw_start] in {"'", '"', "“"}
@@ -775,14 +812,15 @@ def resolve_overlaps(spans: Sequence[SpanTuple]) -> tuple[SpanTuple, ...]:
 
 
 def _dedupe_entities(results: Sequence[DetectedEntity]) -> tuple[DetectedEntity, ...]:
-    seen: Final[set[tuple[int, int, str]]] = set()  # mutable-ok: deduplicates exact spans across dual-lang passes
-    unique: Final[list[DetectedEntity]] = []  # mutable-ok: local accumulator
+    unique: Final[dict[tuple[int, int, str], DetectedEntity]] = {}  # mutable-ok: preserves first span order
     for res in results:
         key = (res.start, res.end, res.entity_type)
-        if key not in seen:
-            seen.add(key)
-            unique.append(res)
-    return tuple(unique)
+        current = unique.get(key)
+        if current is None or (
+            res.entity_type in {"US_BANK_NUMBER", "US_DRIVER_LICENSE", "IBAN_CODE"} and res.score > current.score
+        ):
+            unique[key] = res
+    return tuple(unique.values())
 
 
 def _find_installed_spacy_model(candidates: Sequence[str]) -> str | None:
@@ -1437,6 +1475,7 @@ class RemotePresidioOnnxAnalyzer:
         self,
         *,
         chunk_text: str,
+        window_scope: AnalysisCache | None,
         deadline: float,
         cancelled: threading.Event,
         language: str,
@@ -1444,7 +1483,11 @@ class RemotePresidioOnnxAnalyzer:
         entities: list[str],  # mutable-ok: JSON request payload list matching AnalyzerProtocol
     ) -> tuple[_RemoteAnalyzeRow, ...]:
         headers: Final = (
-            {"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"}
+            {
+                "Authorization": f"Bearer {self._api_key}",
+                "Accept": "application/json",
+                **(window_scope.window_headers if window_scope else {}),
+            }
             if self._api_key
             else {"Accept": "application/json"}
         )
@@ -1581,8 +1624,7 @@ class RemotePresidioOnnxAnalyzer:
         self,
         *,
         text: str,
-        history: AnalysisCache | None,
-        excluded: tuple[tuple[int, int], ...],
+        analysis: OnnxAnalysis | None,
         packed: bool,
         deadline: float,
         cancelled: threading.Event,
@@ -1590,6 +1632,8 @@ class RemotePresidioOnnxAnalyzer:
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
     ) -> tuple[DetectedEntity, ...]:
+        history: Final = analysis.chunks if analysis else None
+        excluded: Final = analysis.excluded if analysis else ()
         requested: Final = frozenset(entities)
         # Default runs already isolate credentials locally. Keep explicit secret scans over all metadata.
         skip_metadata: Final = requested.isdisjoint(IRREVERSIBLE_ENTITY_TYPES) or requested.issuperset(
@@ -1613,6 +1657,7 @@ class RemotePresidioOnnxAnalyzer:
                 return cached
             rows: Final = self._post_chunk(
                 chunk_text=chunk.text,
+                window_scope=analysis.window_scope if analysis and analysis.window_scope else history,
                 language=language,
                 score_threshold=score_threshold,
                 entities=entities,
@@ -1623,24 +1668,76 @@ class RemotePresidioOnnxAnalyzer:
                 history.save_chunk(key, tuple(DetectedEntity(r.start, r.end, r.entity_type, r.score) for r in rows))
             return rows
 
-        def fetch(chunk: _PackedChunk) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
-            key: Final = history.cache_key(chunk.text) if history else ""
-            rows: Final = self._shared_chunk(key, lambda: load(chunk, key), deadline) if history else load(chunk, key)
+        def validate(chunk: _PackedChunk, rows: _ChunkRows) -> None:
             # Check before mapping: dropped rows would become signed negative results for individual fields.
             if not valid(chunk, rows):
                 raise _RemoteAnalysisRejected(
                     "Invalid packed analyzer result" if packed else "Invalid analyzer result",
                     detector="remote_presidio_onnx",
                 )
-            return _rescan_slices(chunk, rows, fetch) if len(chunk.slices) > 1 else rows
 
+        keys: Final = {c.text: history.cache_key(c.text) for c in chunks if history}
+        prefetched: Final = analysis.prefetched if analysis else None
+        hits: Final = (
+            {prefetched[0]: prefetched[1]}
+            if prefetched and len(keys) == 1 and prefetched[0] in keys.values()
+            else history.load_chunks(tuple(keys.values()))
+            if history
+            else {}
+        )
+
+        def fetch(chunk: _PackedChunk) -> _ChunkRows:
+            if not history:
+                return load(chunk, "")
+            key: Final = keys.get(chunk.text) or history.cache_key(chunk.text)
+            if key in hits:
+                return hits[key]
+            return self._shared_chunk(key, lambda: load(chunk, key), deadline)
+
+        def checked(chunk: _PackedChunk) -> _ChunkRows:
+            rows: Final = fetch(chunk)
+            validate(chunk, rows)
+            return _rescan_slices(chunk, rows, checked) if len(chunk.slices) > 1 else rows
+
+        return self._dispatch_chunks(chunks, keys, hits, validate, checked, deadline, cancelled)
+
+    def _dispatch_chunks(
+        self,
+        chunks: Sequence[_PackedChunk],
+        keys: Mapping[str, str],
+        hits: Mapping[str, _ChunkRows],
+        validate: Callable[[_PackedChunk, _ChunkRows], None],
+        checked: Callable[[_PackedChunk], _ChunkRows],
+        deadline: float,
+        cancelled: threading.Event,
+    ) -> tuple[DetectedEntity, ...]:
+        # Identical single-slice requests share raw rows. Packed separators require their own ambiguity checks.
+        def identity(chunk: _PackedChunk) -> str | _PackedChunk:
+            return chunk.text if len(chunk.slices) == 1 else chunk
+
+        ready: Final[dict[str | _PackedChunk, _ChunkRows]] = {}  # mutable-ok: validated hits and completed waves
+        pending: Final[dict[str | _PackedChunk, _PackedChunk]] = {}  # mutable-ok: deduplicate misses in source order
         tagged: Final[list[tuple[DetectedEntity, bool]]] = []  # mutable-ok: collects mapped spans across chunks
         try:
-            for start in range(0, len(chunks), self._concurrency):
-                wave = chunks[start : start + self._concurrency]
-                results = self._fetch_wave(wave, fetch, deadline, cancelled)
-                for chunk, rows in zip(wave, results, strict=True):
-                    tagged.extend(_map_chunk_rows(chunk, rows))
+            for chunk in chunks:
+                cached = hits.get(keys.get(chunk.text, ""))
+                if cached is not None and (
+                    len(chunk.slices) == 1 or all(_within_slice(r, chunk.slices) for r in cached)
+                ):
+                    validate(chunk, cached)
+                    ready[identity(chunk)] = cached
+                else:
+                    pending.setdefault(identity(chunk), chunk)
+            misses: Final = tuple(pending.values())
+            for start in range(0, len(misses), self._concurrency):
+                wave = misses[start : start + self._concurrency]
+                results = self._fetch_wave(wave, checked, deadline, cancelled)
+                for part, rows in zip(wave, results, strict=True):
+                    ready[identity(part)] = rows
+            if cancelled.is_set():
+                raise _RemoteAnalysisCancelled()
+            for original in chunks:
+                tagged.extend(_map_chunk_rows(original, ready[identity(original)]))
         except BaseException as exc:
             if not self._can_fallback(exc):
                 cancelled.set()
@@ -1713,11 +1810,10 @@ class RemotePresidioOnnxAnalyzer:
             )
         try:
             remote: Final = self._analyze_remote(
-                history=analysis.chunks if analysis else None,
+                analysis=analysis,
                 deadline=deadline,
                 cancelled=cancelled,
                 packed=packed,
-                excluded=analysis.excluded if analysis else (),
                 text=text,
                 language=language,
                 score_threshold=score_threshold,
@@ -1757,9 +1853,32 @@ def _analyzer_entities(
     return list(cfg.entities)
 
 
+def _local_identifier_candidates(text: str, cfg: LocalPresidioConfig, *, is_remote: bool) -> Iterator[DetectedEntity]:
+    for kind, pattern in (("US_BANK_NUMBER", _LABELED_US_BANK), ("US_DRIVER_LICENSE", _LABELED_US_LICENSE)):
+        if kind in cfg.entities:
+            for match in pattern.finditer(text):
+                yield DetectedEntity(*match.span(1), kind, 0.9)
+    if not is_remote:
+        return
+    if cfg.detect_de_id:
+        for kind, pattern in (("DE_TAX_ID", _LABELED_DE_TAX), ("DE_SV_NUMBER", _LABELED_DE_SV)):
+            if kind in cfg.entities:
+                for match in pattern.finditer(text):
+                    yield DetectedEntity(*match.span(1), kind, 1.0)
+    if "IBAN_CODE" in cfg.entities:
+        for match in _STRUCTURED_IBAN.finditer(text):
+            if _valid_fallback_structured_value("IBAN_CODE", match[0]):
+                yield DetectedEntity(*match.span(), "IBAN_CODE", 0.85)
+        if cfg.detect_de_id:
+            for match in re.finditer(DE_IBAN_PATTERN.regex, text, re.I):
+                if _IBAN_LABEL.search(text[max(0, match.start() - 64) : match.start()]):
+                    yield DetectedEntity(*match.span(), "IBAN_CODE", DE_IBAN_PATTERN.score)
+
+
 def _local_contact_candidates(
     text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool
 ) -> Iterator[DetectedEntity]:
+    yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
     if "PERSON" in cfg.entities:
         yield from find_contextual_chinese_names(text)
         if name_lines:
@@ -1771,6 +1890,8 @@ def _local_contact_candidates(
         if is_remote:
             for match in re.finditer(rf"(?<!\d)(?=[+018]){_CN_CONTACT_MOBILE}", text):
                 yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
+            for match in _LABELED_PHONE.finditer(text):
+                yield DetectedEntity(*match.span(1), "PHONE_NUMBER", PHONE_PATTERN.score)
     if not is_remote:
         return
     if "EMAIL_ADDRESS" in cfg.entities and "@" in text and CJK_CHAR_RE.search(text):

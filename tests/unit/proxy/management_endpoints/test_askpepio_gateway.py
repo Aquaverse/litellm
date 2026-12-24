@@ -2541,3 +2541,75 @@ async def test_gmail_address_round_trips_across_tool_fragments_then_appears_in_f
     assert json.loads("".join(c.function.arguments or "" for c in calls if c.function)) == {"to": email}
     final: Final = await _managed_deltas(managed, ({"content": "Done"},), "stop")
     assert "".join(d.content or "" for d in final) == "Done" + build_replacement_notice({email: alias}, "zh")
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "original"),
+    (
+        ("WECHAT_ID", "微信号：demo_user07。", "demo_user07"),
+        ("US_SSN", "SSN: 900-12-3456", "900-12-3456"),
+        ("US_BANK_NUMBER", "Bank account: 00012345", "00012345"),
+        ("US_DRIVER_LICENSE", "Driver's license: D1234567", "D1234567"),
+        ("DE_TAX_ID", "Steuer-ID: 72123456789", "72123456789"),
+        ("DE_SV_NUMBER", "SV-Nummer: 12010199Z123", "12010199Z123"),
+        ("IBAN_CODE", "IBAN: DE89 3704 0044 0532 0130 00", "DE89 3704 0044 0532 0130 00"),
+        ("OTHER_IP", "IP: 192.0.2.123", "192.0.2.123"),
+        ("OTHER_IP", "IP: 2001:db8::1234", "2001:db8::1234"),
+        ("PHONE", "My phone: 555-0199", "555-0199"),
+    ),
+)
+def test_managed_legacy_identifiers_round_trip(kind: str, source: str, original: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    parts: Final = (("body", source),)
+    result: Final = protect(parts, Privacy(scope="all"), Preferences())
+    assert not result.blocked
+    assert tuple((hit.category, hit.action) for hit in result.hits) == ((kind, "replace"),)
+    assert tuple(result.restore.values()) == (original,)
+    assert original not in result.texts[0]
+    assert restore_sensitive_text(result.texts[0], result.restore) == source
+    deny: Final = Privacy.model_validate({"rules": {kind: "block"}})
+    assert protect(parts, deny, Preferences()).blocked
+
+
+@pytest.mark.parametrize("contact", ("联系人：张三", "收件人张三", "电话：13800000000", "邮箱：alpha@example.com"))
+def test_managed_parenthesized_contact_after_address_is_separate(contact: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    original: Final = f"地址：杭州市西湖区示例路88号（{contact}）"
+    result: Final = protect((("body", original),), Privacy(scope="all"), Preferences())
+    assert set(result.restore.values()) == {"杭州市西湖区示例路88号", contact.removeprefix("收件人").split("：")[-1]}
+    assert restore_sensitive_text(result.texts[0], result.restore) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized", (True, False))
+async def test_managed_reply_restores_only_visible_text_blocks(authorized: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_response
+
+    async def allowed() -> bool:
+        return authorized
+
+    alias: Final = "alias@example.com"
+    original: Final = "contact@example.com"
+    blocks: Final = [{"type": t, "text": alias} for t in ("text", "output_text", "reasoning", "image_url")]
+    await restore_response(
+        {"choices": [{"message": {"content": blocks}}]},
+        restore={alias: original},
+        tool_restore={},
+        notice="",
+        phone_tail_requested=False,
+        allowed=allowed,
+    )
+    visible: Final = original if authorized else alias
+    assert [block["text"] for block in blocks] == [visible, visible, alias, alias]
+
+
+def test_other_ip_respects_existing_mask_and_opt_out_unless_explicitly_overridden() -> None:
+    parts: Final = (("body", "IP: 192.0.2.123"),)
+    off: Final = Privacy(scope="all", rules={"IP": "off"})
+    masked: Final = Privacy(scope="all", rules={"IP": "mask"})
+    denied: Final = Privacy(rules={"IP": "off", "OTHER_IP": "block"})
+    assert protect(parts, off, Preferences()).texts == (parts[0][1],)
+    assert protect(parts, masked, Preferences()).texts == ("IP: [REDACTED]",)
+    assert protect(parts, denied, Preferences()).blocked

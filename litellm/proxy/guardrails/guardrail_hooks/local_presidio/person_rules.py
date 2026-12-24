@@ -116,6 +116,8 @@ _ZH_EXPLICIT_NAME_RE: Final = re.compile(
     r"(?:我叫|我是|本人叫|寄给|(?:姓名|联系人|收件人|负责人|客户|患者|员工)[ \t]*[：:是为])[ \t]*"
     r"([\u4e00-\u9fff]{2,4}?)(?=(?:先生|女士|老师|博士|教授|主任|经理|同学)?(?:$|[\s，。！？；：、,.;!?:）)\"”’<]))"
 )
+PAREN_CONTACT_RE: Final = re.compile(r"[(（][ \t]*(?:联系人|收件人|负责人)[ \t]*([\u4e00-\u9fff]{2,4})[ \t]*[)）]")
+_ZH_CONTACT_ACTION_RE: Final = re.compile(r"(?:联系|通知)[ \t]*([\u4e00-\u9fff]{2,4}?)(?=确认|核实|处理|跟进)")
 _ZH_NAME_LIST_LABEL: Final = re.compile(r"(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为][ \t]*")
 _ZH_NAME_LIST_JOIN: Final = (
     r"(?:[，、,；;][ \t]*)?(?:以及|或者|还有|and|or)"
@@ -378,7 +380,7 @@ def find_labeled_chinese_name_ranges(text: str, start: int, end: int) -> Iterato
 
 
 def find_contextual_chinese_names(text: str) -> Iterator[DetectedEntity]:
-    for pattern in (_ZH_EXPLICIT_NAME_RE, _JSON_CONTACT_RE):
+    for pattern in (_ZH_EXPLICIT_NAME_RE, _JSON_CONTACT_RE, _ZH_CONTACT_ACTION_RE, PAREN_CONTACT_RE):
         for match in pattern.finditer(text):
             if is_plausible_chinese_name(match[1]):
                 yield DetectedEntity(*match.span(1), "PERSON", 0.95, context_validated=True)

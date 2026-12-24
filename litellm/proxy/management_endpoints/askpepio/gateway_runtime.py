@@ -373,12 +373,16 @@ def _relocated_session(chat: Chat, sources: tuple[Source, ...]) -> str | None:
 
 def _analysis_session(
     org: str, chat: Chat, access: _Access, cache: DualCache | None, sources: tuple[Source, ...]
-) -> ManagedSession | None:
+) -> ManagedSession:
+    # A managed call with no reusable identity still requires fresh, request-only aliases.
     meta: Final = chat.metadata or {}
     requester: Final = as_str_mapping(meta.get("requester_metadata")) or {}
     policies: Final = (meta, as_str_mapping(meta.get("privacy_policy")), requester)
-    if not org or any(m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in policies):
-        return None
+    identified: Final = org and access.owner.member_id and access.owner.instance_id
+    if not identified or any(
+        m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in policies
+    ):
+        return ManagedSession(digest=None)
     ids: Final = (
         meta.get("session_id"),
         meta.get("conversation_id"),
@@ -398,9 +402,9 @@ def _analysis_session(
         None,
     )
     relocated: Final = None if explicit or runtime else _relocated_session(chat, sources)
-    cache_tools: Final = bool(chat.tools and access.owner.member_id and access.owner.instance_id)
+    cache_tools: Final = bool(chat.tools)
     if not (explicit or runtime or relocated or cache_tools):
-        return None
+        return ManagedSession(digest=None)
     identity: Final = (
         org,
         access.owner.member_id,

@@ -6,7 +6,7 @@ import re
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import StringIO
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
@@ -264,6 +264,16 @@ def _is_embedded_alias(match: re.Match[str], key: str, left_context: str = "") -
     )
 
 
+def _is_emphasized_email(match: re.Match[str], left_context: str) -> bool:
+    start, end = match.span()
+    before: Final = left_context[-3:] + match.string[max(0, start - 3) : start]
+    opening: Final = re.search(r"""(?:^|[\s([{"'“‘「【〈《，、：。:;,])(__?)\Z""", before)
+    if opening is None or not match.string.startswith(opening[1], end):
+        return False
+    after: Final = match.string[end + len(opening[1]) : end + len(opening[1]) + 2]
+    return bool(re.match(r"""(?:\Z|[\s)\]}"'”’」】〉》，、：。？！:;,!?]|\.(?:\s|\Z))""", after))
+
+
 def _restore_text_with_hits(
     text: str,
     restore_map: Mapping[str, str],
@@ -290,7 +300,11 @@ def _restore_text_with_hits(
         if idx is None or overlaps_ranges(m_start, m_end, protected_ranges):
             continue
         key = keys[idx - 1]
-        if "@" in key and _is_embedded_alias(match, key, left_context):
+        if (
+            "@" in key
+            and _is_embedded_alias(match, key, left_context)
+            and not _is_emphasized_email(match, left_context)
+        ):
             continue
         gap = text[cursor:m_start]
         if protected_ranges:
@@ -988,6 +1002,12 @@ class StreamRestoreState:
         return chunk, stream_has_finish_signal(chunk)
 
     def process_chunk(self, chunk: object) -> tuple[object, bool]:
+        restored, finished = self._process_chunk(chunk)
+        if finished and (self.tool_buffers or any(_CHAT_TAIL.match(path) for path in self.buffers)):
+            return restored, False
+        return restored, finished
+
+    def _process_chunk(self, chunk: object) -> tuple[object, bool]:
         choices: Final = object_items(get_container_field(chunk, "choices"))
         self._chat_tools(choices)
         if not self.restore_map.allow_ui_restore:
@@ -1075,7 +1095,10 @@ class StreamRestoreState:
             restored_tail, tail_hits = _restore_text_with_hits(tail, self.restore_map, left_context=prev_ctx)
             if restored_tail != tail:
                 self.hits += tail_hits
-            if self.last_chunk_kind == "bytes":
+            chat_tail = _chat_tail_chunk(path, restored_tail, self.last_chunk_kind)
+            if chat_tail is not None:
+                emitted.append(chat_tail)
+            elif self.last_chunk_kind == "bytes":
                 payload = json.dumps(
                     {"type": "content_block_delta", "delta": {"type": "text_delta", "text": restored_tail}},
                     ensure_ascii=False,
@@ -1088,9 +1111,25 @@ class StreamRestoreState:
                 emitted.append({"type": "content_block_delta", "delta": {"type": "text_delta", "text": restored_tail}})
             elif self.last_chunk_kind == "responses":
                 emitted.append({"type": "response.output_text.delta", "delta": restored_tail})
-            else:
-                emitted.append({"choices": [{"index": 0, "delta": {"content": restored_tail}}]})
         return tuple(emitted)
+
+
+_CHAT_TAIL: Final = re.compile(r"(?:sse(?:\[\d+\])?\.)?choices\[(\d+)\]\.(.+)")
+
+
+def _chat_tail_chunk(path: str, text: str, kind: str) -> object | None:
+    match: Final = _CHAT_TAIL.fullmatch(path)
+    if match is None:
+        return None
+    fields: Final = match[2].split(".")
+    value: object = text  # rebind-ok: rebuild the original nested field from its innermost leaf
+    for field_name in reversed(fields[1:]):
+        value = {field_name: value}
+    event: Final = {"choices": [{"index": int(match[1]), fields[0]: value}]}
+    if kind not in {"str", "bytes"}:
+        return event
+    frame: Final = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    return frame.encode() if kind == "bytes" else frame
 
 
 def _safe_path_component(value: object) -> str:
@@ -1109,7 +1148,8 @@ def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]
     if "@" not in text or not end:
         return hold
     # A pending character may extend the address, including after a period.
-    domain_end: Final = end - int(text[end - 1] == ".")
+    punctuation: Final = end - int(text[end - 1] == ".")
+    domain_end: Final = len(text[:punctuation].removesuffix("_").removesuffix("_"))
     normalized: Final = _lower_email_domain(text[:domain_end])
     longest: Final = max(
         (len(key) for key in restore_map if "@" in key and normalized.endswith(_lower_email_domain(key))), default=0
@@ -1214,10 +1254,27 @@ def _restore_buffered_list(
             l_hits += hits
             l_changed = l_changed or f_changed
         elif not isinstance(item, str):
-            c_hits, c_changed = _restore_buffered_fields(item, ctx, child_path, inherited_field)
+            child_ctx = _finish_choice(item, ctx, child_path) if ctx.flush and inherited_field == "choices" else ctx
+            c_hits, c_changed = _restore_buffered_fields(item, child_ctx, child_path, inherited_field)
             l_hits += c_hits
             l_changed = l_changed or c_changed
     return l_hits, l_changed
+
+
+def _finish_choice(choice: object, ctx: _StreamWalkContext, path: str) -> _StreamWalkContext:
+    if get_container_field(choice, "finish_reason") is None:
+        return replace(ctx, flush=False)
+    # An empty finish delta must release only this choice's outstanding fields, including non-display text.
+    prefix: Final = f"{path}.delta."
+    for pending in ctx.buffers:
+        if not pending.startswith(prefix):
+            continue
+        field_name = pending[len(prefix) :]
+        if field_name in _STREAM_TEXT_FIELD_NAMES:
+            delta = _get_or_init_delta(choice)
+            if delta is not None and get_container_field(delta, field_name) is None:
+                set_container_field(delta, field_name, "")
+    return ctx
 
 
 def _restore_buffered_attrs(
@@ -1531,6 +1588,18 @@ def _restore_sse_lines(
         if not payload_part or payload_part == "[DONE]":
             if payload_part == "[DONE]":
                 any_finished = True
+                # Some providers omit finish_reason or put [DONE] in the same chunk as the last delta.
+                for path in tuple(buffers):
+                    if not _CHAT_TAIL.fullmatch(path):
+                        continue
+                    tail, tail_hits, _ = _restore_streaming_segment(
+                        "", restore_map, path, buffers, tail_contexts=active_tail_ctx, flush=True
+                    )
+                    tail_frame = _chat_tail_chunk(path, tail, "str")
+                    if isinstance(tail_frame, str):
+                        out_lines.append(tail_frame)
+                        total_hits += tail_hits
+                        any_changed = True
             out_lines.append(line)
             continue
         try:

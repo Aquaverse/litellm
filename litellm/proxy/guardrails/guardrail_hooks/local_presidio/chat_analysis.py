@@ -154,10 +154,9 @@ def dialogue_analyses(
     keys: Final = {
         text: history.cache_key(_digest(sample)) + ":dialogue:v2" for text, sample in fields.items() if history
     }
+    hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = history.load_chunks(tuple(keys.values())) if history else {}
     results: Final[dict[str, OnnxAnalysis]] = {  # mutable-ok: add successful cold scans to prior message hits
-        text: OnnxAnalysis(cached=cached)
-        for text, key in keys.items()
-        if history and (cached := history.load_chunk(key)) is not None
+        text: OnnxAnalysis(cached=hits[key]) for text, key in keys.items() if key in hits
     }
     if results:
         for text in acknowledgements.intersection(fields):

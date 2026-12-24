@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date, timedelta
 from typing import Final
 
+from fastapi import HTTPException
+
+from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 from .address_rules import (
@@ -18,9 +22,11 @@ from .address_rules import (
     normalize_zh_address,
     zh_address_replay_regex,
 )
+from .alias_claims import alias_conflicts
 from .config import LocalPresidioConfig
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
+    CHINESE_SINGLE_SURNAMES,
     COMMON_LATIN_SURNAMES,
     DE_FAKE_LAST_NAMES,
     EMAIL_FAKE_WORDS,
@@ -674,7 +680,7 @@ def phone_profile(original: str, lang: str) -> tuple[str, str]:
     return ("CN", "unknown") if lang == "zh" else ("US", "unknown")
 
 
-def fake_phone(original: str, lang: str, n: int, hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
+def fake_phone(original: str, lang: str, n: int, hmac_key: bytes = _DEFAULT_HMAC_KEY, *, scoped: bool = False) -> str:
     compact: Final = re.sub(r"[\s()./-]", "", original)
     country, kind = phone_profile(original, lang)
 
@@ -723,6 +729,8 @@ def fake_phone(original: str, lang: str, n: int, hmac_key: bytes = _DEFAULT_HMAC
         return f"+49-{de_nat[:pref_len]}-{sub}" if intl else f"{de_nat[:pref_len]}-{sub}"
 
     cn_nat: Final = compact.removeprefix("+86").removeprefix("0086")
+    if scoped and country == "CN" and kind in {"iot", "mobile"}:
+        return format_cn(cn_nat[:3] + changed(cn_nat[3:], "cn-" + kind), 3, 5 if kind == "iot" else 4)
     if country == "CN" and kind == "iot":
         mid_iot: Final = "".join(str((int(d) + 1) % 10) for d in cn_nat[3:8])
         return format_cn(cn_nat[:3] + mid_iot + changed(cn_nat[8:], "cn-iot-tail"), 3, 5)
@@ -894,7 +902,7 @@ class FakeValueAllocator:
                 self.blocked.add(_group4(compact))
             self.blocked.update(part.lower() for part in text.split() if part)
 
-    def allocate(self, key: str, make: Callable[[int], str]) -> str:
+    def allocate(self, key: str, make: Callable[[int], str], *, reserve: bool = True, exclude_name: str = "") -> str:
         n = self.counters.get(key, 0)  # rebind-ok: advances allocation counter until non-colliding fake found
         for _ in range(max(1, self.MAX_ATTEMPTS)):
             candidate = make(n)
@@ -902,10 +910,56 @@ class FakeValueAllocator:
             low = candidate.lower()
             if low in self.used or low in self.blocked:
                 continue
+            if exclude_name and exclude_name in candidate.casefold():
+                continue
             self.counters[key] = n
-            self.used.add(low)
+            if reserve:
+                self.used.add(low)
             return candidate
         raise RuntimeError(f"unable to allocate a unique fake value for {key!r} after {self.MAX_ATTEMPTS} attempts")
+
+
+_SURNAMES: Final = tuple(sorted(CHINESE_SINGLE_SURNAMES))
+_GIVEN_CHARS: Final = (
+    "安博成辰春丹德东芳飞峰光海涵浩华辉嘉杰锦静俊凯兰乐磊林明宁平琪清秋然瑞珊思涛婷文欣星轩阳瑶一颖宇雨远悦云泽志子"
+)
+
+
+def _managed_candidate(
+    original: str, kind: str, lang: str, key: bytes, detector: GenderDetectorProtocol | None
+) -> Callable[[int], str] | None:
+    seed: Final = hmac.digest(key, f"{kind}:{original}".encode("utf-8", "surrogatepass"), "sha256")
+    slot: Final = int.from_bytes(seed[:8], "big")
+    if kind == "PERSON":
+        language: Final = person_name_lang(original, lang, detector)
+        gender: Final = infer_gender_from_context(original, 0, len(original), original, detector)
+        names: Final = GENDER_FAKE_POOL[language][gender]
+        if language == "zh":
+            return lambda n: (
+                _SURNAMES[(slot + n) % len(_SURNAMES)]
+                + _GIVEN_CHARS[(slot // len(_SURNAMES) + n) % len(_GIVEN_CHARS)]
+                + names[(slot // (len(_SURNAMES) * len(_GIVEN_CHARS)) + n) % len(names)][-1]
+            )
+        surnames: Final = DE_FAKE_LAST_NAMES if language == "de" else FAKE_LAST_NAMES
+        return lambda n: f"{names[(slot + n) % len(names)]} {surnames[(slot // len(names) + n) % len(surnames)]}"
+    if kind == "STREET_ADDRESS":
+        country: Final = detect_address_country(original)
+        if is_locality_only_address(country, original):
+            return None
+        return lambda n: fake_address(country, (slot + n * (1 + slot // 99000 % 98999)) % 99000, original)
+    if kind == "PHONE_NUMBER":
+        return lambda n: fake_phone(original, lang, n, key, scoped=True)
+    if kind == "US_SSN":
+        return lambda n: _fallback_other_entity_value(kind, (slot + n) % 980000, original, lang)
+    limit: Final = {
+        "IP_ADDRESS": 65534,
+        "DE_SV_NUMBER": 900,
+        "ORGANIZATION": 64000,
+        "ENTERPRISE_TERM": 4000,
+        "CREDIT_CARD": 1000000000,
+        "CN_ID_CARD": 109575000,
+    }.get(kind, 999999)
+    return lambda n: fake_other_value(kind, lang, (slot + n) % limit, original, key)
 
 
 def request_anonymizer(
@@ -914,6 +968,8 @@ def request_anonymizer(
     segments: Iterable[tuple[str, Sequence[SpanTuple], str]],
     *,
     gender_detector: GenderDetectorProtocol | None = None,
+    alias_scope: str | None = None,
+    alias_cache: DualCache | None = None,
 ) -> ConversationAnonymizer:
     """Reserve all originals before allocating a single alias space for the request."""
     engine: Final = ConversationAnonymizer(
@@ -922,6 +978,12 @@ def request_anonymizer(
         excluded_words=BASE_EXCLUDED_WORDS | config.extra_excluded_words,
         gender_detector=gender_detector,
     )
+    if alias_scope is not None:
+        ttl: Final = config.session_map_ttl_seconds if alias_scope and not config.default_no_retention else 0
+        scope: Final = f"managed-alias:v1:{config.policy_version}:{alias_scope}".encode()
+        key: Final = hmac.digest(config.scope_hash_key, scope, "sha256") if ttl > 0 else os.urandom(32)
+        engine.register_managed(segments, key, ttl, None if config.local_only else alias_cache)
+        return engine
     for text, spans, lang in segments:
         engine.register(text, spans, lang)
     return engine
@@ -952,6 +1014,46 @@ class ConversationAnonymizer:
         self.legacy_email_tokens: Final[dict[str, str]] = {}  # mutable-ok: restore pre-migration replies
         self._literal_regex: re.Pattern[str] | None = None
         self._literal_regex_size: int = -1
+
+    def register_managed(
+        self,
+        segments: Iterable[tuple[str, Sequence[SpanTuple], str]],
+        key: bytes,
+        ttl: int,
+        cache: DualCache | None,
+    ) -> None:
+        factories: Final[dict[str, Callable[[int], str]]] = {}  # mutable-ok: keep factories only for this request
+        for text, spans, lang in segments:
+            for start, end, kind, _ in spans:
+                value = text[start:end]
+                if value in factories or kind in IRREVERSIBLE_ENTITY_TYPES:
+                    continue
+                factory = _managed_candidate(value, kind, lang, key, self._gender_detector)
+                if factory is not None:
+                    factories[value] = factory
+                    self.entity_types[value] = kind
+                    self.entity_languages[value] = lang
+
+        pending = tuple(sorted(factories))  # rebind-ok: retry only aliases already owned by another source
+        slots: Final = {value: str(i) for i, value in enumerate(pending)}
+        for _ in range(16):
+            # Previously issued aliases take priority over the order of the current request.
+            # Let the atomic claim choose the owner when several candidates coincide.
+            batch = {
+                value: self.allocator.allocate(
+                    slots[value],
+                    factories[value],
+                    reserve=ttl <= 0,
+                    exclude_name=value.casefold() if self.entity_types[value] == "PERSON" else "",
+                )
+                for value in pending
+            }
+            conflicts = alias_conflicts(batch, key, ttl, cache) if ttl > 0 else frozenset[str]()
+            self.entity_map.update((src, alias) for src, alias in batch.items() if src not in conflicts)
+            if not conflicts:
+                return
+            pending = tuple(sorted(conflicts))
+        raise HTTPException(503, "privacy_alias_unavailable")
 
     def _name_candidate(self, pool: Sequence[str], n: int, lang: str) -> str:
         round_no: Final = n // len(pool)

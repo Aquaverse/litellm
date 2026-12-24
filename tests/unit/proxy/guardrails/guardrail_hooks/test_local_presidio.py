@@ -3701,3 +3701,87 @@ def test_remote_rejected_segment_stops_other_segments_retries_and_later_chunks()
         asyncio.run(inspect(DualCheckEngine(cfg, PiiDetector(cfg, analyzer=analyzer))))
         assert started.is_set()
         assert late_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "index"), [("reasoning_content", 0), ("content", 1), ("refusal", 2)])
+@pytest.mark.parametrize("ending", ["finish", "eof", "sse", "interleaved"])
+async def test_streamed_email_tail_stays_in_its_original_field_and_choice(field: str, index: int, ending: str) -> None:
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(user_id="test")
+    email: Final = "reader@example.com"
+    request: Final[dict[str, object]] = {
+        "stream": True,
+        "litellm_call_id": "field-tail",
+        "messages": [{"role": "user", "content": email}],
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=request)
+    alias: Final = _first_message_text(request)
+    assert alias != email
+
+    def frame(choice: int, delta: Mapping[str, str], finish: str | None = None) -> object:
+        event: Final = {"choices": [{"index": choice, "delta": delta, "finish_reason": finish}]}
+        return f"data: {json.dumps(event)}\n\n".encode() if ending == "sse" else event
+
+    async def chunks() -> AsyncGenerator[object, None]:
+        yield frame(index, {field: alias[:4]})
+        if ending == "interleaved":
+            yield frame(index + 1, {}, "stop")
+        yield frame(index, {field: alias[4:]})
+        yield frame(0, {"content": "Done."})
+        if ending != "eof":
+            yield frame(index, {}, "stop")
+
+    output: Final[dict[tuple[int, str], str]] = {}  # mutable-ok: assemble streamed fields separately per choice
+    async for chunk in guard.async_post_call_streaming_iterator_hook(auth, chunks(), request):
+        parsed = json.loads(chunk.decode().removeprefix("data: ")) if isinstance(chunk, bytes) else chunk
+        assert isinstance(parsed, dict)
+        for choice in parsed["choices"]:
+            for name, part in choice["delta"].items():
+                key = choice["index"], name
+                output[key] = output.get(key, "") + part
+    assert output == {(index, field): email, (0, "content"): "Done."}
+
+
+@pytest.mark.parametrize("marker", ["_", "__"])
+def test_emphasized_email_restores_only_standalone_display_text(marker: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_arguments
+
+    email: Final = "reader@example.com"
+    alias: Final = "alias@example.org"
+    aliases: Final = {alias: email}
+    marked: Final = f"{marker}{alias}{marker}"
+    protected: Final = f"id{marked} {marked}id x+{marked} {marked}.invalid {marked}_suffix {marked}@example.net"
+    reply: Final = f"Send to {marked}. {protected} ({marked}) {marked}"
+    restored: Final = f"{marker}{email}{marker}"
+    expected: Final = f"Send to {restored}. {protected} ({restored}) {restored}"
+    assert restore_sensitive_text(reply, aliases) == expected
+    assert _stream_spoken_reply(tuple(reply), aliases) == expected
+    for split in range(len(reply) + 1):
+        assert _stream_spoken_reply((reply[:split], reply[split:]), aliases) == expected
+    arguments: Final = json.dumps({"identifier": marked})
+    assert restore_arguments(arguments, aliases) == arguments
+
+
+@pytest.mark.parametrize("combined", (False, True))
+def test_sse_chat_tail_precedes_done_without_finish_reason(combined: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    alias: Final = "alias@example.org"
+    state: Final = StreamRestoreState(restore_map=RestoreMap({alias: "reader@example.com"}))
+    event: Final = {"choices": [{"index": 3, "delta": {"reasoning_content": alias}}]}
+    frame: Final = f"data: {json.dumps(event)}\n\n".encode()
+    done: Final = b"data: [DONE]\n\n"
+    if not combined:
+        state.process_chunk(frame)
+    output, finished = state.process_chunk(frame + done if combined else done)
+    assert isinstance(output, bytes) and finished and output.endswith(done)
+    tail: Final = output.removesuffix(done).strip().splitlines()[-1]
+    assert json.loads(tail.removeprefix(b"data: ")) == {
+        "choices": [{"index": 3, "delta": {"reasoning_content": "reader@example.com"}}]
+    }
+    assert state.flush_remaining() == ()

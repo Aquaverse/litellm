@@ -1458,3 +1458,117 @@ def test_definition_cache_obeys_device_policy_and_retention_boundaries(sent: lis
     policy: Final = Privacy(rules={"PERSON": "block"})
     _run("test", defaults=tools, policy=policy)
     assert tools[0] in sent
+
+
+@pytest.mark.usefixtures("sent")
+@pytest.mark.parametrize(
+    ("label", "first", "second"),
+    (
+        ("收件人：", "张三", "李四"),
+        ("邮箱：", "one@example.org", "two@example.org"),
+        ("手机：", "13800000000", "13800000001"),
+        ("地址：", "北京市海淀区测试路1号", "北京市海淀区测试路2号"),
+        ("身份证号：", "11010119900101123X", "110101199001011234"),
+    ),
+)
+def test_managed_aliases_follow_visible_values_when_history_is_trimmed_or_reordered(
+    label: str, first: str, second: str
+) -> None:
+    a: Final = f"{label}{first}。"
+    b: Final = f"{label}{second}。"
+    initial: Final = _run(a).protected
+    trimmed: Final = _run(b).protected
+    ordered: Final = _run(b, history=(("user", a),)).protected
+    reversed_turn: Final = _run(a, history=(("user", b),)).protected
+    (old_alias,) = initial.restore
+    (new_alias,) = trimmed.restore
+    assert old_alias != new_alias
+    assert restore_sensitive_text(old_alias, trimmed.restore) == old_alias
+    assert trimmed.restore == {new_alias: second}
+    assert ordered.restore == reversed_turn.restore == {old_alias: first, new_alias: second}
+    assert restore_sensitive_text(f"{old_alias} / {new_alias}", reversed_turn.restore) == f"{first} / {second}"
+
+
+@pytest.mark.usefixtures("sent")
+def test_managed_aliases_never_cross_authorized_sessions_or_reuse_private_turns() -> None:
+    question: Final = "联系人：张三，邮箱：one@example.org，手机：13800000000。"
+    initial: Final = _run(question).protected.restore
+    assert set(initial.values()) == {"张三", "one@example.org", "13800000000"}
+    assert _run(question).protected.restore == initial
+    for isolated in (
+        _run(question, org="other"),
+        _run(question, member="other"),
+        _run(question, instance="other"),
+        _run(question, session="other"),
+        _run(question, revision=2),
+    ):
+        assert initial != isolated.protected.restore
+    assert _run(question, session="").protected.restore != _run(question, session="").protected.restore
+    assert _run(question, member="").protected.restore != _run(question, member="").protected.restore
+    assert _run(question, instance="").protected.restore != _run(question, instance="").protected.restore
+    assert _run(question, no_retention=True).protected.restore != _run(question, no_retention=True).protected.restore
+
+
+def test_alias_claims_reject_different_owners_but_isolate_sessions() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.alias_claims import alias_conflicts
+
+    key: Final = os.urandom(32)
+    assert not alias_conflicts({"first": "sample"}, key, 60, None)
+    assert alias_conflicts({"other": "SAMPLE", "second": "another"}, key, 60, None) == {"other"}
+    assert not alias_conflicts({"first": "sample", "second": "another"}, key, 60, None)
+    assert not alias_conflicts({"other": "sample"}, os.urandom(32), 60, None)
+
+
+def test_managed_alias_claims_use_one_batch_of_digests_and_fail_closed() -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.caching.redis_cache import RedisCache
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.alias_claims import alias_conflicts
+
+    class Probe(RedisCache):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+            self.calls += 1
+            if self.calls > 1:
+                raise TimeoutError
+            assert len(keys) == 2 and len(args) == 3 and args[0] == 60
+            assert all(re.fullmatch(r"local_presidio:claims:\{[a-f0-9]{64}\}:[a-f0-9]{64}", key) for key in keys)
+            assert all(re.fullmatch(r"[a-f0-9]{64}", str(arg)) for arg in args[1:])
+            return [1, 0]
+
+    probe: Final = Probe()
+    cache: Final = DualCache(redis_cache=probe)
+    key: Final = os.urandom(32)
+    aliases: Final = {"first": "new", "second": "existing"}
+    assert alias_conflicts(aliases, key, 60, cache) == {"second"}
+    assert probe.calls == 1
+    with pytest.raises(HTTPException) as caught:
+        alias_conflicts(aliases, key, 60, cache)
+    assert caught.value.status_code == 503
+
+
+def test_managed_earlier_address_keeps_its_alias_when_collisions_arrive_before_it() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import request_anonymizer
+
+    config: Final = LocalPresidioConfig(scope_hash_key=hashlib.sha256(b"test-address-batch").digest())
+    originals: Final = tuple(f"北京市海淀区测试路{i}号" for i in range(1000))
+
+    def aliases(values: tuple[str, ...]) -> Mapping[str, str]:
+        parts: Final = ((s, ((0, len(s), "STREET_ADDRESS", 1.0),), "zh") for s in values)
+        return request_anonymizer(config, values, parts, alias_scope="shared").entity_map
+
+    sequential: Final = {s: aliases((s,))[s] for s in reversed(sorted(originals))}
+    assert len(set(sequential.values())) == len(originals)
+    assert aliases(originals) == aliases(tuple(reversed(originals))) == sequential
+
+
+def test_scoped_alias_does_not_reproduce_a_short_name_inside_a_longer_name() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import request_anonymizer
+
+    config: Final = LocalPresidioConfig(scope_hash_key=hashlib.sha256(b"test-short-name").digest())
+    for original in ("Alex", "Max", "Ann"):
+        segments = ((original, ((0, len(original), "PERSON", 1.0),), "de"),)
+        for index in (15, 27):
+            engine = request_anonymizer(config, (original,), segments, alias_scope=f"variant-{index}")
+            assert original.casefold() not in engine.entity_map[original].casefold()

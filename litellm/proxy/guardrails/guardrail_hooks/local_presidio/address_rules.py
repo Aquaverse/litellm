@@ -247,7 +247,8 @@ _DE_SPAN_HINT_RE: Final = re.compile(
 )
 _ZH_HSPACE_RUN_RE: Final = re.compile(rf"{_ZH_HSPACE}+")
 _ZH_COMPACT_SPACE_RE: Final = re.compile(
-    r"(?<=[\u4e00-\u9fff]) (?!(?:[1-9]\d{5})(?!\d| ?(?:号|栋|幢|座|层|室|单元)))| (?=[\u4e00-\u9fff])"
+    r"(?<=[\u4e00-\u9fff]) (?![A-Z][a-z]+ [A-Z][a-z]+\b)"
+    r"(?!(?:[1-9]\d{5})(?!\d| ?(?:号|栋|幢|座|层|室|单元)))| (?=[\u4e00-\u9fff])"
 )
 
 

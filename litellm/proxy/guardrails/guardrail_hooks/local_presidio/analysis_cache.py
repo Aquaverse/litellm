@@ -27,6 +27,10 @@ class _SyncCache(Protocol):
     def set_cache(self, *, key: str, value: Mapping[str, str], ttl: int) -> None: ...
 
 
+class _ChunkBatch(Protocol):
+    def batch_get_cache(self, *, keys: Sequence[str]) -> Sequence[object] | None: ...
+
+
 class _BatchCache(Protocol):
     async def async_batch_get_cache(self, *, keys: Sequence[str], throttle_redis: bool) -> Sequence[object] | None: ...
 
@@ -39,6 +43,12 @@ class OnnxAnalysis:
     completed: tuple[DetectedEntity, ...] | None = None
     chunks: AnalysisCache | None = None
     excluded: tuple[tuple[int, int], ...] = ()
+    window_scope: AnalysisCache | None = None
+    prefetched: tuple[str, tuple[DetectedEntity, ...]] | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self.cached is None and self.prefetched is None
 
     def record(self, entities: tuple[DetectedEntity, ...]) -> None:
         self.completed = entities
@@ -66,6 +76,15 @@ class AnalysisCache:
         ).encode()
         self._key: Final = hmac.digest(config.scope_hash_key, b"onnx:v1:" + context, "sha256")
 
+    @cached_property
+    def window_headers(self) -> Mapping[str, str]:
+        if not self._scope or self._ttl <= 0 or self._config.default_no_retention:
+            return {}
+        return {
+            "X-Presidio-Cache-Scope": hmac.digest(self._key, b"model-windows:v1", "sha256").hex(),
+            "X-Presidio-Cache-TTL": str(min(self._ttl, 600)),
+        }
+
     def cache_key(self, text: str) -> str:
         parts: Final = tuple(analysis_parts(text))
         material: Final = (
@@ -79,12 +98,13 @@ class AnalysisCache:
         return AnalysisCache(self._backend, self._config, f"field-chunks:v1:{self._scope}")
 
     def for_field(self, text: str, analysis: OnnxAnalysis) -> OnnxAnalysis:
-        if analysis.cached is not None or len(text) <= self._config.remote_analyzer_chunk_chars:
+        if analysis.cached is not None:
             return analysis
         # Chunk workers cannot distinguish a trusted placeholder from a literal in the request context.
         if "[" in text and any(not isinstance(part, str) for part in analysis_parts(text)):
             return analysis
-        return OnnxAnalysis(chunks=self._field_chunks)
+        chunks: Final = self._field_chunks if len(text) > self._config.remote_analyzer_chunk_chars else None
+        return OnnxAnalysis(chunks=chunks, window_scope=self)
 
     def _signature(self, key: str, payload: str) -> str:
         return hmac.digest(self._key, (key + payload).encode("utf-8", "surrogatepass"), "sha256").hex()
@@ -117,6 +137,21 @@ class AnalysisCache:
         cache: Final = require_attributes(self._backend, _SyncCache, "get_cache", "set_cache")
         stored: Final = as_str_mapping(cache.get_cache(key=key))
         return self._read(key, stored.get("signed")).cached if stored else None
+
+    def load_chunks(self, keys: Sequence[str]) -> Mapping[str, tuple[DetectedEntity, ...]]:
+        unique: Final = list(dict.fromkeys(keys))
+        if len(unique) < 2 or not hasattr(self._backend, "batch_get_cache"):
+            return {key: rows for key in unique if (rows := self.load_chunk(key)) is not None}
+        cache: Final = require_attributes(self._backend, _ChunkBatch, "batch_get_cache")
+        values: Final = cache.batch_get_cache(keys=unique)
+        if values is None or len(values) != len(unique):
+            return {}
+        hits: Final[dict[str, tuple[DetectedEntity, ...]]] = {}  # mutable-ok: verify each signed entry separately
+        for key, value in zip(unique, values, strict=True):
+            stored = as_str_mapping(value)
+            if stored and (rows := self._read(key, stored.get("signed")).cached) is not None:
+                hits[key] = rows
+        return hits
 
     def save_chunk(self, key: str, entities: tuple[DetectedEntity, ...]) -> None:
         cache: Final = require_attributes(self._backend, _SyncCache, "get_cache", "set_cache")

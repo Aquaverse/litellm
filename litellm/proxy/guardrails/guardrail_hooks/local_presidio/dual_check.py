@@ -347,7 +347,7 @@ class LocalContextualSemanticClassifier:
                         end=m.end(),
                         entity_type="CN_ID_CARD",
                         score=0.98,
-                        decision="redact",
+                        decision="anonymize",
                         matched_text=m.group(),
                         source="local_contextual",
                     )
@@ -604,7 +604,7 @@ def _merge_rule_and_semantic_spans(
             sem_span.source == "local_contextual"
             and sem_span.entity_type == "PHONE_NUMBER"
             and any(
-                start <= loc_start and loc_end <= end and entity_type == "IBAN_CODE"
+                start <= loc_start and loc_end <= end and entity_type in {"IBAN_CODE", "US_SSN"}
                 for start, end, entity_type, _ in resolved_rules
             )
         ):
@@ -677,19 +677,11 @@ class DualCheckEngine:
         unique_texts: Final = tuple(dict.fromkeys(seg.text for seg in segments if seg.analyze and seg.text.strip()))
         if not unique_texts:
             return {}
-        if history is None:
-            return await self._detect_batch(unique_texts, None)
-        lock: Final = self._history_locks.setdefault(history.cache_key(unique_texts[0]), asyncio.Lock())
-        async with lock:
-            return await self._detect_batch(unique_texts, history)
-
-    async def _detect_batch(
-        self, unique_texts: Sequence[str], history: AnalysisCache | None
-    ) -> dict[str, tuple[str, tuple[SpanTuple, ...], bool]]:  # mutable-ok: assembled detector output by unique text
         analyses: Final[Mapping[str, OnnxAnalysis]] = await history.load(unique_texts) if history is not None else {}
 
-        async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
-            analysis: Final = history.for_field(txt, analyses[txt]) if history is not None else None
+        async def detect(
+            txt: str, analysis: OnnxAnalysis | None
+        ) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
             res: Final = await asyncio.to_thread(
                 self._detector.detect_pii_spans,
                 txt,
@@ -699,6 +691,16 @@ class DualCheckEngine:
             if history is not None and analysis is not None and analysis.completed is not None:
                 await history.save(txt, analysis.completed)
             return txt, res
+
+        async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
+            if history is None or analyses[txt].cached is not None:
+                return await detect(txt, analyses.get(txt))
+            # A common first message should not serialize independent continuations.
+            lock: Final = self._history_locks.setdefault(history.cache_key(txt), asyncio.Lock())
+            waiting: Final = lock.locked()
+            async with lock:
+                latest: Final = (await history.load((txt,)))[txt] if waiting else analyses[txt]
+                return await detect(txt, history.for_field(txt, latest))
 
         results: Final[dict[str, tuple[str, tuple[SpanTuple, ...], bool]]] = {}  # mutable-ok: bounded detector batches
         try:
