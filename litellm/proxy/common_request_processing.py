@@ -1528,6 +1528,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc) or detail_error_param(raw_detail),
         code=error_status,
+        openai_code="privacy_blocked" if raw_detail == "privacy_blocked" else None,
         provider_specific_fields=redacted_provider_specific_fields(merged_fields),
         headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
         keep_status=_message_beside_kind(raw_detail) is not None,

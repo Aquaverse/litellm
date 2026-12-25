@@ -4449,6 +4449,8 @@ def proxy_exception_status_code(message: str, code: str) -> str:
 
 
 def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    if status_code == "403" and carried_code == "privacy_blocked":
+        return "privacy_blocked"
     return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
 
 
