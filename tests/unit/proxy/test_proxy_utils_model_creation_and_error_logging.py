@@ -2421,6 +2421,96 @@ def _raise_unmapped(model_id: str) -> ModelInfo:
     raise ValueError(f"This model isn't mapped yet: {model_id}")
 
 
+def test_listing_exposes_only_public_capabilities_of_an_aliased_backend() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "public-name",
+                "litellm_params": {"model": "openai/fixture-chat"},
+                "model_info": {"supports_pdf_input": False, "private_setting": "internal"},
+            }
+        ],
+        model_group_alias={"alias": "public-name"},
+    )
+
+    def lookup(model: str) -> ModelInfo:
+        if model != "openai/fixture-chat":
+            return _raise_unmapped(model)
+        return _fake_model_info(
+            supports_vision=True,
+            supports_pdf_input=True,
+            supported_modalities=["text", "image"],
+            supported_output_modalities=["text"],
+            max_input_tokens=8192,
+        )
+
+    result: Final = create_model_info_response("alias", "openai", llm_router=router, get_model_info=lookup)
+    assert result["id"] == "alias"
+    assert result["max_input_tokens"] == 8192
+    assert result["supports_vision"] is True
+    assert result["supports_pdf_input"] is False
+    assert result["supported_modalities"] == ("text", "image")
+    assert result["supported_output_modalities"] == ("text",)
+    assert "private_setting" not in result
+    assert "model_info" not in result
+
+
+def test_listing_keeps_a_vision_opt_out_local_to_one_name_on_a_shared_backend() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "standard-chat", "litellm_params": {"model": "openai/gpt-4o"}},
+            {
+                "model_name": "restricted-chat",
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"supports_vision": False, "supported_modalities": ["text"]},
+            },
+        ],
+    )
+    standard: Final = create_model_info_response("standard-chat", "openai", llm_router=router)
+    restricted: Final = create_model_info_response("restricted-chat", "openai", llm_router=router)
+    assert standard["supports_vision"] is True
+    assert restricted["supports_vision"] is False
+    assert restricted["supported_modalities"] == ("text",)
+
+
+def test_listing_intersects_declarations_even_for_deployments_with_the_same_cost_key() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "openai/shared-chat", "api_base": "https://one.example.com"},
+                "model_info": {"supported_modalities": ["text", "image"], "supports_pdf_input": True},
+            },
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "openai/shared-chat", "api_base": "https://two.example.com"},
+                "model_info": {"supports_vision": False, "supported_modalities": ["text"]},
+            },
+        ],
+    )
+    result: Final = create_model_info_response("mixed", "openai", llm_router=router, get_model_info=_raise_unmapped)
+    assert result["supports_vision"] is False
+    assert result["supported_modalities"] == ("text",)
+    assert "supports_pdf_input" not in result
+
+
+def test_listing_never_promotes_malformed_inputs_or_output_images_to_vision() -> None:
+    result: Final = create_model_info_response(
+        "output-only",
+        "openai",
+        get_model_info=lambda _: _fake_model_info(
+            supports_vision="false",
+            supported_modalities=["image", None],
+            supported_output_modalities=["image"],
+            supports_pdf_input=True,
+        ),
+    )
+    assert "supports_vision" not in result
+    assert "supported_modalities" not in result
+    assert result["supported_output_modalities"] == ("image",)
+    assert result["supports_pdf_input"] is True
+
+
 def test_create_model_info_response_includes_max_tokens_from_lookup():
     response = create_model_info_response(
         model_id="some-model",

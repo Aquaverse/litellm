@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.batch_utils import deployment_supported_endpoints
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, without
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_model
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
@@ -159,6 +160,11 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
     return _MODEL_INFO_ADAPTER.validate_python(deployment.get("model_info") or {})
+
+
+def _listing_overrides(info: Mapping[str, object]) -> Mapping[str, object]:
+    fields: Final = ("supports_vision", "supports_pdf_input", "supported_modalities", "supported_output_modalities")
+    return MappingProxyType({key: info[key] for key in fields if key in info})
 
 
 def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
@@ -913,17 +919,20 @@ class HostModelInfo:
         if not deployments:
             return self._core_get_wildcard_listing_info(model_name, team_id)
         wire: Final = _Wire()
-        call: Final = self._core_handle().model_listing_info(
-            [
-                wire.to_wire(_priced_under_its_provider(deployment, provider_row))
-                for deployment, provider_row in zip(
-                    deployments, _provider_base_model_rows(deployments, reads_params_base_model=True), strict=True
-                )
-            ]
+        priced: Final = tuple(
+            _priced_under_its_provider(deployment, provider_row)
+            for deployment, provider_row in zip(
+                deployments, _provider_base_model_rows(deployments, reads_params_base_model=True), strict=True
+            )
         )
+        call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in priced])
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
         return DeploymentModelListingInfo(
+            capability_overrides=tuple(
+                (deployment_backend_model(deployment) or None, _listing_overrides(_configured_model_info(deployment)))
+                for deployment in priced
+            ),
             cost_map_keys=tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
             max_input_tokens=cast("int | None", listing["max_input_tokens"]),  # cast-ok: router-core's limit
             max_output_tokens=cast("int | None", listing["max_output_tokens"]),  # cast-ok: router-core's limit
@@ -937,6 +946,7 @@ class HostModelInfo:
             return None
         return DeploymentModelListingInfo(
             cost_map_keys=(),
+            capability_overrides=tuple((None, _listing_overrides(info)) for info in model_infos),
             max_input_tokens=_widest_limit(model_infos, "max_input_tokens"),
             max_output_tokens=_widest_limit(model_infos, "max_output_tokens"),
         )
