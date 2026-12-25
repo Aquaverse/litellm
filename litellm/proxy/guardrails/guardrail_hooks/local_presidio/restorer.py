@@ -15,6 +15,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
+from litellm.rust_bridge import _rust
 
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
 from .recognizers import EMAIL_PATTERN, PHONE_PATTERN, json_value_ranges, overlaps_ranges
@@ -127,7 +128,6 @@ _IPV4_SHAPE_RE: Final = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _NUMERIC_IDENTIFIER_RE: Final = re.compile(r"^(?:\+?[0-9][0-9 \t./()\-*]{5,}[0-9Xx]|[A-Z]{2}\d{2}[0-9A-Z ]{10,}\d{4})$")
 _IDENTIFIER_SEP_RE: Final = re.compile(r"[ \t./()\-*]+")
 _TAIL_TOKEN_RE: Final = re.compile(r"^\d{3}[\dXx]$")
-_ASCII_ALNUM_RE: Final = re.compile(r"[0-9A-Za-z]")
 _TAIL_OPEN_WRAP: Final = r"""[ \t*_`"'“‘「『（(\[【#]*"""
 _TAIL_CLOSE_WRAP: Final = r"""[*_`"'”’」』）)\]】]*"""
 _TAIL_DIRECT_CUE: Final = (
@@ -172,9 +172,6 @@ _DIGIT_WORDS: Final = MappingProxyType({**{word: str(i) for i, word in enumerate
 _SPOKEN_GAP: Final = r"[ \t,\uff0c\u2013\u2014-]{1,4}"
 _SPOKEN_STEP: Final = rf"{_SPOKEN_GAP}(?:{'|'.join(_DIGIT_WORDS)})(?!\w)"
 _SPOKEN_PHONE: Final = re.compile(rf"(?ai)(?<!\w)plus((?:{_SPOKEN_STEP}){{8,15}})(?!{_SPOKEN_STEP}|{_SPOKEN_GAP}\d)")
-_SPOKEN_PREFIX: Final = re.compile(
-    rf"(?ai)(?<!\w)(?:p|pl|plu|plus(?:{_SPOKEN_STEP}){{0,15}}(?:{_SPOKEN_GAP}\w{{0,5}})?)\Z"
-)
 _PHONE_DIGITS: Final = re.compile(r"\+[1-9][0-9]{7,14}")
 
 
@@ -274,7 +271,7 @@ def _is_emphasized_email(match: re.Match[str], left_context: str) -> bool:
     return bool(re.match(r"""(?:\Z|[\s)\]}"'”’」】〉》，、：。？！:;,!?]|\.(?:\s|\Z))""", after))
 
 
-def _restore_text_with_hits(
+def _restore_with_context(
     text: str,
     restore_map: Mapping[str, str],
     *,
@@ -347,24 +344,61 @@ def _restore_text_with_hits(
     return final_text, hits + tail_hits + spoken_hits
 
 
-def _tail_stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
-    if not text:
-        return 0
-    tail_map: Final = _derive_tail_map(restore_map)
-    if not tail_map:
-        return 0
-    max_probe: Final = min(4, len(text))
-    for k in range(max_probe, 0, -1):
-        suffix = text[-k:]
-        if not any(key.startswith(suffix) for key in tail_map):
-            continue
-        prev_char = text[-k - 1] if len(text) > k else (left_context[-1] if left_context else "")
-        if prev_char and _ASCII_ALNUM_RE.fullmatch(prev_char):
-            continue
-        preceding = (left_context + text[:-k])[-_TAIL_CONTEXT_WINDOW:]
-        if _TAIL_CUE_SUFFIX_RE.search(preceding) is not None:
-            return k
-    return 0
+class TextRestorer:
+    """Share a completed-text matcher across fields with the same authorized mapping."""
+
+    def __init__(self, restore_map: Mapping[str, str]) -> None:
+        self.mapping: Final = restore_map
+        self._kernel: _rust.PresidioStream | None = None
+
+    def _can_skip(self, text: str) -> bool:
+        if "@" in text:
+            return False
+        if all("@" in key for key in self.mapping):
+            return True
+        if len(self.mapping) < 8 or len(self.mapping) * len(text) > 1_048_576:
+            return False
+        # Spoken phones and identifier tails can match without a literal alias.
+        if re.search(r"\d|(?ai:plus)", text):
+            return False
+        return not any(key.strip() in text for key in self.mapping)
+
+    def with_hits(
+        self, text: str, *, protected_ranges: Sequence[tuple[int, int]] = (), left_context: str = ""
+    ) -> tuple[str, int]:
+        if not text or not self.mapping:
+            return text, 0
+        small: Final = len(self.mapping) <= 4 and len(text) < 256
+        needs_context: Final = left_context or protected_ranges
+        if small or needs_context or text.lstrip().startswith(("{", "[")):
+            return _restore_with_context(
+                text, self.mapping, protected_ranges=protected_ranges, left_context=left_context
+            )
+        try:
+            if self._kernel is None:
+                if self._can_skip(text):
+                    return text, 0
+                self._kernel = stream_restorer(self.mapping)
+            restored, _, hits = self._kernel.feed("", text, True)
+        except UnicodeEncodeError:
+            return _restore_with_context(text, self.mapping)
+        return restored, hits
+
+    def restore(
+        self,
+        text: str,
+        *,
+        protected_ranges: Sequence[tuple[int, int]] = (),
+        left_context: str = "",
+        allow_bare_tail: bool = False,
+    ) -> str:
+        whole_reply: Final = not left_context and not protected_ranges
+        if allow_bare_tail and whole_reply and re.fullmatch(r"\s*[0-9]{4}\s*", text):
+            digits: Final = text.strip()
+            original: Final = _derive_tail_map(self.mapping).get(digits)
+            if original:
+                return text.replace(digits, original)
+        return self.with_hits(text, protected_ranges=protected_ranges, left_context=left_context)[0]
 
 
 def restore_sensitive_text(
@@ -375,25 +409,15 @@ def restore_sensitive_text(
     left_context: str = "",
     allow_bare_tail: bool = False,
 ) -> str:
-    whole_reply: Final = not left_context and not protected_ranges
-    if allow_bare_tail and whole_reply and re.fullmatch(r"\s*[0-9]{4}\s*", text):
-        digits: Final = text.strip()
-        original: Final = _derive_tail_map(restore_map).get(digits)
-        if original:
-            return text.replace(digits, original)
-    restored, _ = _restore_text_with_hits(
-        text,
-        restore_map,
-        protected_ranges=protected_ranges,
-        left_context=left_context,
+    return TextRestorer(restore_map).restore(
+        text, protected_ranges=protected_ranges, left_context=left_context, allow_bare_tail=allow_bare_tail
     )
-    return restored
 
 
 def count_restore_hits(text: object, restore_map: Mapping[str, str], *, left_context: str = "") -> int:
     if not isinstance(text, str) or not text:
         return 0
-    _, hits = _restore_text_with_hits(text, restore_map, left_context=left_context)
+    _, hits = TextRestorer(restore_map).with_hits(text, left_context=left_context)
     return hits
 
 
@@ -456,10 +480,10 @@ def chat_argument_edits(
                 yield function, "arguments", raw
 
 
-def _restore_field(field_name: str, value: str, restore: Mapping[str, str]) -> tuple[str, int]:
+def _restore_field(field_name: str, value: str, restore: TextRestorer) -> tuple[str, int]:
     if field_name == "arguments":
-        return _restore_arguments_with_hits(value, restore)
-    return _restore_text_with_hits(value, restore)
+        return _restore_arguments_with_hits(value, restore.mapping)
+    return restore.with_hits(value)
 
 
 def get_container_field(container: object, field_name: str) -> object:
@@ -533,7 +557,7 @@ def _stream_object_field_names(value: object) -> frozenset[str]:
 
 def _restore_dict_in_place(
     value: dict[str, object],  # mutable-ok: mutates response dict fields in place
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     total_hits = 0  # rebind-ok: sums hits across dict fields
@@ -541,14 +565,14 @@ def _restore_dict_in_place(
     finished = value.get("done") is True or value.get("finish_reason") is not None  # rebind-ok: tracks finish signal
     for key, item in list(value.items()):
         if isinstance(item, str):
-            if _is_unauthorized_tool_argument_field(value, key, restore_map):
+            if _is_unauthorized_tool_argument_field(value, key, restorer.mapping):
                 continue
-            restored, hits = _restore_field(key, item, restore_map)
+            restored, hits = _restore_field(key, item, restorer)
             value[key] = restored  # rebind-ok: mutates response dict field in place
             total_hits += hits
             changed = changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             total_hits += c_hits
             changed = changed or c_changed
             finished = finished or c_fin
@@ -558,7 +582,7 @@ def _restore_dict_in_place(
 def _restore_list_in_place(
     raw_list: object,
     items: Sequence[object],
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     l_hits = 0  # rebind-ok: sums hits across list elements
@@ -566,13 +590,12 @@ def _restore_list_in_place(
     l_finished = False  # rebind-ok: tracks finish signal across list elements
     for idx, item in enumerate(items):
         if isinstance(item, str):
-            hits = count_restore_hits(item, restore_map)
-            restored = restore_sensitive_text(item, restore_map)
+            restored, hits = restorer.with_hits(item)
             set_item(raw_list, idx, restored)
             l_hits += hits
             l_changed = l_changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             l_hits += c_hits
             l_changed = l_changed or c_changed
             l_finished = l_finished or c_fin
@@ -581,7 +604,7 @@ def _restore_list_in_place(
 
 def _restore_attrs_in_place(
     value: object,
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     o_hits = 0  # rebind-ok: sums hits across object attributes
@@ -592,14 +615,14 @@ def _restore_attrs_in_place(
         if item is _MISSING_ATTR:
             continue
         if isinstance(item, str):
-            if _is_unauthorized_tool_argument_field(value, field_name, restore_map):
+            if _is_unauthorized_tool_argument_field(value, field_name, restorer.mapping):
                 continue
-            restored, hits = _restore_field(field_name, item, restore_map)
+            restored, hits = _restore_field(field_name, item, restorer)
             if set_container_field(value, field_name, restored):
                 o_hits += hits
                 o_changed = o_changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             o_hits += c_hits
             o_changed = o_changed or c_changed
             o_finished = o_finished or c_fin
@@ -611,6 +634,14 @@ def restore_object_strings_in_place(
     restore_map: Mapping[str, str],
     seen: set[int] | None = None,  # mutable-ok: cycle guard across nested response graph
 ) -> tuple[int, bool, bool]:
+    return _restore_object_strings_in_place(value, TextRestorer(restore_map), seen)
+
+
+def _restore_object_strings_in_place(
+    value: object,
+    restorer: TextRestorer,
+    seen: set[int] | None = None,  # mutable-ok: cycle guard across nested response graph
+) -> tuple[int, bool, bool]:
     visited: Final[set[int]] = seen if seen is not None else set()  # mutable-ok: cycle guard set
     val_id: Final = id(value)
     if val_id in visited:
@@ -618,12 +649,12 @@ def restore_object_strings_in_place(
     if _is_trackable_container(value):
         visited.add(val_id)
     if is_str_keyed_dict(value):
-        return _restore_dict_in_place(value, restore_map, visited)
+        return _restore_dict_in_place(value, restorer, visited)
     items: Final = as_object_list(value)
     if items is not None:
-        return _restore_list_in_place(value, items, restore_map, visited)
+        return _restore_list_in_place(value, items, restorer, visited)
     if hasattr(value, "__dict__"):
-        return _restore_attrs_in_place(value, restore_map, visited)
+        return _restore_attrs_in_place(value, restorer, visited)
     return 0, False, False
 
 
@@ -678,6 +709,7 @@ def attach_privacy_receipt(response: object, receipt: PrivacyPolicyReceipt) -> N
 
 def restore_response(response: object, restore_map: Mapping[str, str], hook_name: str) -> object:
     choices: Final = object_items(get_container_field(response, "choices"))
+    restorer: Final = TextRestorer(restore_map)
     if choices:
         restored_choices = 0  # rebind-ok: counts modified choices
         total_hits = 0  # rebind-ok: counts total fake->real replacements
@@ -688,7 +720,7 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
             for target, key, replacement in edits:
                 set_container_field(target, key, replacement)
             c_hits, c_changed, _ = (
-                restore_object_strings_in_place(choice, restore_map, {id(calls)})
+                _restore_object_strings_in_place(choice, restorer, {id(calls)})
                 if not isinstance(restore_map, RestoreMap) or restore_map.allow_ui_restore
                 else (0, False, False)
             )
@@ -706,7 +738,7 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
 
     if isinstance(restore_map, RestoreMap) and not restore_map.allow_ui_restore:
         return response
-    hits, changed, _ = restore_object_strings_in_place(response, restore_map)
+    hits, changed, _ = _restore_object_strings_in_place(response, restorer)
     if hits or changed:
         verbose_proxy_logger.info(
             "[LocalPresidio Restore Done] hook=%s | choices=0 | changed=%s | total_hits=%d",
@@ -784,62 +816,21 @@ def append_notice_to_stream_chunk(response: object, restore_map: RestoreMap) -> 
         return
 
 
-def _scan_fake_suffix_lengths(text: str, restore_map: Mapping[str, str]) -> tuple[int, int, int]:
-    normalized: Final = _lower_email_domain(text)
-
-    def ends_with(prefix: str) -> bool:
-        return (normalized if "@" in prefix else text).endswith(prefix)
-
-    max_len = 0  # rebind-ok: tracks longest partial prefix match at end of text
-    longest_complete = 0  # rebind-ok: tracks longest complete fake value suffix
-    longest_boundary_complete = 0  # rebind-ok: tracks complete token requiring right-boundary check
-    for fake_val in restore_map:
-        core = _lower_email_domain(fake_val.strip())
-        if ends_with(core):
-            longest_complete = max(longest_complete, len(core))
-            if "@" in core or restore_key_needs_right_boundary(core):
-                longest_boundary_complete = max(longest_boundary_complete, len(core))
-        if restore_key_allows_bare_possessive_s(core) and text.endswith(core + "s"):
-            longest_boundary_complete = max(longest_boundary_complete, len(core) + 1)
-        for prefix_len in range(1, len(core)):
-            if prefix_len > max_len and ends_with(core[:prefix_len]):
-                max_len = prefix_len
-    return max_len, longest_complete, longest_boundary_complete
-
-
-def longest_fake_prefix_suffix(text: str, restore_map: Mapping[str, str]) -> int:
-    max_len, longest_complete, longest_boundary_complete = _scan_fake_suffix_lengths(text, restore_map)
-
-    def with_left_context(length: int) -> int:
-        start_pos: Final = len(text) - length
-        return length + 1 if start_pos > 0 and is_latin_token_char(text[start_pos - 1]) else length
-
-    def with_boundary_evidence(length: int, *, include_left_context: bool = True) -> int:
-        safe_end: Final = len(text) - length
-        expanded_len = length  # rebind-ok: expands holdback if preceding token awaits boundary check
-        expanded = False  # rebind-ok: records whether expansion occurred
-        for fake_val in restore_map:
-            core = fake_val.strip()
-            if restore_key_needs_right_boundary(core) and text[:safe_end].endswith(core):
-                expanded_len += len(core)
-                expanded = True
-                break
-        if include_left_context or expanded:
-            return with_left_context(expanded_len)
-        return expanded_len
-
-    if longest_boundary_complete:
-        return max(
-            with_boundary_evidence(max_len) if max_len else 0,
-            with_boundary_evidence(longest_boundary_complete),
+def stream_restorer(
+    restore: Mapping[str, str], *, managed: bool = False, bare_tail: bool = False
+) -> _rust.PresidioStream:
+    entries: Final = tuple(
+        (
+            key,
+            original,
+            restore_key_needs_right_boundary(key.strip()),
+            restore_key_allows_bare_possessive_s(key.strip()),
+            "@" in key and re.fullmatch(EMAIL_PATTERN.regex, key.strip()) is not None,
+            key.startswith("+") and re.fullmatch(PHONE_PATTERN.regex, original) is not None,
         )
-    if longest_complete > max_len:
-        return 0
-    if max_len:
-        return with_boundary_evidence(max_len)
-    if text and is_latin_token_char(text[-1]):
-        return with_boundary_evidence(1, include_left_context=False)
-    return 0
+        for key, original in restore.items()
+    )
+    return _rust.PresidioStream(entries, managed, bare_tail)
 
 
 _TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
@@ -971,8 +962,9 @@ class ChatToolBuffer:
         original: Final = {
             i: t.arguments.getvalue() for i, t in tools.items() if not t.arguments.closed and t.arguments.tell()
         }
+        kernel: Final = stream_restorer(restore) if original and restore else None
         converted: Final = {
-            i: restore_arguments(args, restore) if _declared(tools[i].name.getvalue(), tool_names) else args
+            i: kernel.arguments(args) if kernel and _declared(tools[i].name.getvalue(), tool_names) else args
             for i, args in original.items()
         }
         tools.clear()
@@ -982,8 +974,7 @@ class ChatToolBuffer:
 @dataclass(slots=True)
 class StreamRestoreState:
     restore_map: RestoreMap
-    buffers: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field cross-chunk holdback buffer
-    tail_contexts: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field emitted tail context window
+    kernel: _rust.PresidioStream = field(init=False, repr=False, compare=False)
     has_tool_calls: bool = False
     notice_sent: bool = False
     chunks: int = 0
@@ -993,6 +984,9 @@ class StreamRestoreState:
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
     last_chunk_kind: str = ""
     tool_buffers: dict[int, ChatToolBuffer] = field(default_factory=dict)  # mutable-ok: isolate streaming choices
+
+    def __post_init__(self) -> None:
+        self.kernel = stream_restorer(self.restore_map if self.restore_map.allow_ui_restore else {})
 
     def attach_notice(self, chunk: object) -> bool:
         if not self.restore_map.privacy_notice or not self.restore_map.allow_ui_restore or self.notice_sent:
@@ -1031,7 +1025,7 @@ class StreamRestoreState:
 
     def process_chunk(self, chunk: object) -> tuple[object, bool]:
         restored, finished = self._process_chunk(chunk)
-        if finished and (self.tool_buffers or any(_CHAT_TAIL.match(path) for path in self.buffers)):
+        if finished and (self.tool_buffers or any(_CHAT_TAIL.match(path) for path in self.kernel.pending())):
             return restored, False
         return restored, finished
 
@@ -1046,8 +1040,7 @@ class StreamRestoreState:
             restored_str, b_hits, b_changed, b_fin = _restore_raw_sse_or_json_str(
                 decoded,
                 self.restore_map,
-                buffers=self.buffers,
-                tail_contexts=self.tail_contexts,
+                kernel=self.kernel,
                 flush=False,
                 state=self,
             )
@@ -1061,8 +1054,7 @@ class StreamRestoreState:
             restored_s, s_hits, s_changed, s_fin = _restore_raw_sse_or_json_str(
                 chunk,
                 self.restore_map,
-                buffers=self.buffers,
-                tail_contexts=self.tail_contexts,
+                kernel=self.kernel,
                 flush=False,
                 state=self,
             )
@@ -1084,8 +1076,7 @@ class StreamRestoreState:
         finished: Final = stream_has_finish_signal(chunk)
         walk_ctx: Final = _StreamWalkContext(
             restore_map=self.restore_map,
-            buffers=self.buffers,
-            tail_contexts=self.tail_contexts,
+            kernel=self.kernel,
             # Chat tool arguments have a distinct policy. Never rewrite their JSON as display text.
             seen={id(get_container_field(get_container_field(c, "delta"), "tool_calls")) for c in choices},
             flush=finished,
@@ -1109,7 +1100,7 @@ class StreamRestoreState:
         return chunk, finished
 
     def flush_remaining(self) -> tuple[object, ...]:
-        if not self.buffers and not self.tool_buffers:
+        if not self.kernel.pending() and not self.tool_buffers:
             return ()
         emitted: Final[list[object]] = []  # mutable-ok: builds tail delta chunks on stream end
         for index, buffer in self.tool_buffers.items():
@@ -1118,14 +1109,9 @@ class StreamRestoreState:
                 calls = [{"index": i, "function": {"arguments": args}} for i, args in arguments.items()]
                 emitted.append({"choices": [{"index": index, "delta": {"tool_calls": calls}}]})
         self.tool_buffers.clear()
-        for path, tail in list(self.buffers.items()):
-            self.buffers.pop(path, None)
-            if not tail:
-                continue
-            prev_ctx = self.tail_contexts.pop(path, "")
-            restored_tail, tail_hits = _restore_text_with_hits(tail, self.restore_map, left_context=prev_ctx)
-            if restored_tail != tail:
-                self.hits += tail_hits
+        for path in self.kernel.pending():
+            restored_tail, _, tail_hits = self.kernel.feed(path, "", True)
+            self.hits += tail_hits
             chat_tail = _chat_tail_chunk(path, restored_tail, self.last_chunk_kind)
             if chat_tail is not None:
                 emitted.append(chat_tail)
@@ -1168,58 +1154,12 @@ def _safe_path_component(value: object) -> str:
     return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", text) else "<key>"
 
 
-def stream_holdback(text: str, left_context: str, restore_map: Mapping[str, str]) -> int:
-    if not left_context and text.lstrip().startswith(("{", "[")):
-        return len(text)
-    base: Final = max(
-        longest_fake_prefix_suffix(text, restore_map), _tail_stream_holdback(text, left_context, restore_map)
-    )
-    # Keep up to 16 words (each at most 5 letters plus 4 separators) to reject longer numbers.
-    spoken: Final = _SPOKEN_PREFIX.search(text, max(0, len(text) - (4 + 16 * 9)))
-    hold: Final = max(base, len(spoken[0])) if spoken and any(key.startswith("+") for key in restore_map) else base
-    end: Final = len(text) - hold
-    if "@" not in text or not end:
-        return hold
-    # A pending character may extend the address, including after a period.
-    punctuation: Final = end - int(text[end - 1] == ".")
-    domain_end: Final = len(text[:punctuation].removesuffix("_").removesuffix("_"))
-    normalized: Final = _lower_email_domain(text[:domain_end])
-    longest: Final = max(
-        (len(key) for key in restore_map if "@" in key and normalized.endswith(_lower_email_domain(key))), default=0
-    )
-    return len(text) - domain_end + longest if longest else hold
-
-
-def _restore_streaming_segment(
-    text: str,
-    restore_map: Mapping[str, str],
-    field_path: str,
-    buffers: dict[str, str],  # mutable-ok: cross-chunk buffer mutated per path
-    *,
-    tail_contexts: dict[str, str] | None = None,  # mutable-ok: tracks recent emitted left context per path
-    flush: bool = False,
-) -> tuple[str, int, bool]:
-    combined: Final = buffers.get(field_path, "") + text
-    left_ctx: Final = tail_contexts.get(field_path, "") if tail_contexts is not None else ""
-    hold_len: Final = 0 if flush else stream_holdback(combined, left_ctx, restore_map)
-    safe_text: Final = combined[:-hold_len] if hold_len else combined
-    if hold_len:
-        buffers[field_path] = combined[-hold_len:]  # rebind-ok: updates per-field stream holdback buffer
-    else:
-        buffers.pop(field_path, None)
-    restored, hits = _restore_text_with_hits(safe_text, restore_map, left_context=left_ctx)
-    if tail_contexts is not None and restored:
-        tail_contexts[field_path] = (left_ctx + restored)[-_TAIL_CONTEXT_WINDOW:]  # rebind-ok: updates stream context
-    return restored, hits, restored != text
-
-
 @dataclass(frozen=True, slots=True)
 class _StreamWalkContext:
     restore_map: Mapping[str, str]
-    buffers: dict[str, str]  # mutable-ok: shared per-stream field holdback map
+    kernel: _rust.PresidioStream
     seen: set[int]  # mutable-ok: cycle detection set
     flush: bool
-    tail_contexts: dict[str, str] = field(default_factory=dict)  # mutable-ok: per-field emitted tail context window
 
 
 def _restore_buffered_dict(
@@ -1235,14 +1175,8 @@ def _restore_buffered_dict(
         if isinstance(item, str) and key in _STREAM_TEXT_FIELD_NAMES:
             if _is_unauthorized_tool_argument_field(value, key, ctx.restore_map):
                 continue
-            restored, hits, f_changed = _restore_streaming_segment(
-                item,
-                ctx.restore_map,
-                child_path,
-                ctx.buffers,
-                tail_contexts=ctx.tail_contexts,
-                flush=ctx.flush,
-            )
+            restored, _, hits = ctx.kernel.feed(child_path, item, ctx.flush)
+            f_changed = restored != item
             if f_changed:
                 value[key] = restored  # rebind-ok: mutates stream chunk dict field in place
             d_hits += hits
@@ -1274,14 +1208,8 @@ def _restore_buffered_list(
         if isinstance(item, str) and inherited_field in _STREAM_TEXT_FIELD_NAMES:
             if not _allow_tool_restore(ctx.restore_map) and inherited_field == "arguments":
                 continue
-            restored, hits, f_changed = _restore_streaming_segment(
-                item,
-                ctx.restore_map,
-                child_path,
-                ctx.buffers,
-                tail_contexts=ctx.tail_contexts,
-                flush=ctx.flush,
-            )
+            restored, _, hits = ctx.kernel.feed(child_path, item, ctx.flush)
+            f_changed = restored != item
             if f_changed:
                 set_item(raw_list, idx, restored)
             l_hits += hits
@@ -1299,7 +1227,7 @@ def _finish_choice(choice: object, ctx: _StreamWalkContext, path: str) -> _Strea
         return replace(ctx, flush=False)
     # An empty finish delta must release only this choice's outstanding fields, including non-display text.
     prefix: Final = f"{path}.delta."
-    for pending in ctx.buffers:
+    for pending in ctx.kernel.pending():
         if not pending.startswith(prefix):
             continue
         field_name = pending[len(prefix) :]
@@ -1326,14 +1254,8 @@ def _restore_buffered_attrs(
         if isinstance(item, str) and field_name in _STREAM_TEXT_FIELD_NAMES:
             if _is_unauthorized_tool_argument_field(value, field_name, ctx.restore_map):
                 continue
-            restored, hits, f_changed = _restore_streaming_segment(
-                item,
-                ctx.restore_map,
-                child_path,
-                ctx.buffers,
-                tail_contexts=ctx.tail_contexts,
-                flush=ctx.flush,
-            )
+            restored, _, hits = ctx.kernel.feed(child_path, item, ctx.flush)
+            f_changed = restored != item
             if f_changed and set_container_field(value, field_name, restored):
                 o_changed = True
             o_hits += hits
@@ -1550,10 +1472,9 @@ def _bridge_responses_tool_events(
     return synthesized
 
 
-def _restore_json_value(value: object, restore_map: Mapping[str, str]) -> tuple[object, int, bool, bool]:
+def _restore_json_value(value: object, kernel: _rust.PresidioStream) -> tuple[object, int, bool, bool]:
     if isinstance(value, str):
-        hits: Final = count_restore_hits(value, restore_map)
-        restored: Final = restore_sensitive_text(value, restore_map)
+        restored, _, hits = kernel.feed("raw", value, True)
         return restored, hits, restored != value, False
     items: Final = as_object_list(value)
     if items is not None:
@@ -1562,7 +1483,7 @@ def _restore_json_value(value: object, restore_map: Mapping[str, str]) -> tuple[
         changed = False  # rebind-ok: tracks change across JSON array
         fin = False  # rebind-ok: tracks finish signal across JSON array
         for item in items:
-            r_item, h, c, f = _restore_json_value(item, restore_map)
+            r_item, h, c, f = _restore_json_value(item, kernel)
             out_list.append(r_item)
             t_hits += h
             changed = changed or c
@@ -1575,7 +1496,7 @@ def _restore_json_value(value: object, restore_map: Mapping[str, str]) -> tuple[
         d_changed = False  # rebind-ok: tracks change across JSON object
         d_fin = bool(mapping.get("done") is True or mapping.get("finish_reason") is not None)  # rebind-ok: finish flag
         for k, item in mapping.items():
-            r_item, h, c, f = _restore_json_value(item, restore_map)
+            r_item, h, c, f = _restore_json_value(item, kernel)
             out_dict[k] = r_item
             d_hits += h
             d_changed = d_changed or c
@@ -1599,15 +1520,11 @@ def _sse_stream_path(parsed: object) -> str:
 def _restore_sse_lines(
     raw: str,
     restore_map: Mapping[str, str],
-    buffers: dict[str, str],  # mutable-ok: cross-chunk SSE holdback buffers
+    kernel: _rust.PresidioStream,
     *,
-    tail_contexts: dict[str, str] | None = None,  # mutable-ok: per-field emitted tail context window
     flush: bool,
     state: StreamRestoreState | None = None,
 ) -> tuple[str, int, bool, bool]:
-    active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: ensures shared tail context map across SSE lines
-        tail_contexts if tail_contexts is not None else {}
-    )
     out_lines: Final[list[str]] = []  # mutable-ok: rebuilds SSE frame lines
     total_hits = 0  # rebind-ok: accumulates restore hits across SSE data lines
     any_changed = False  # rebind-ok: tracks any data line change
@@ -1623,12 +1540,10 @@ def _restore_sse_lines(
             if payload_part == "[DONE]":
                 any_finished = True
                 # Some providers omit finish_reason or put [DONE] in the same chunk as the last delta.
-                for path in tuple(buffers):
+                for path in kernel.pending():
                     if not _CHAT_TAIL.fullmatch(path):
                         continue
-                    tail, tail_hits, _ = _restore_streaming_segment(
-                        "", restore_map, path, buffers, tail_contexts=active_tail_ctx, flush=True
-                    )
+                    tail, _, tail_hits = kernel.feed(path, "", True)
                     tail_frame = _chat_tail_chunk(path, tail, "str")
                     if isinstance(tail_frame, str):
                         out_lines.append(tail_frame)
@@ -1639,14 +1554,8 @@ def _restore_sse_lines(
         try:
             parsed = json_loaded(payload_part)
         except ValueError:
-            r_seg, seg_hits, seg_changed = _restore_streaming_segment(
-                payload_part,
-                restore_map,
-                "sse_raw",
-                buffers,
-                tail_contexts=active_tail_ctx,
-                flush=flush,
-            )
+            r_seg, _, seg_hits = kernel.feed("sse_raw", payload_part, flush)
+            seg_changed = r_seg != payload_part
             total_hits += seg_hits
             any_changed = any_changed or seg_changed
             out_lines.append(f"data: {r_seg}{line_ending}")
@@ -1655,8 +1564,7 @@ def _restore_sse_lines(
         any_finished = any_finished or fin
         walk_ctx = _StreamWalkContext(
             restore_map=restore_map,
-            buffers=buffers,
-            tail_contexts=active_tail_ctx,
+            kernel=kernel,
             seen=set(),
             flush=flush or fin,
         )
@@ -1673,30 +1581,22 @@ def _restore_raw_sse_or_json_str(
     raw: str,
     restore_map: Mapping[str, str],
     *,
-    buffers: dict[str, str] | None = None,  # mutable-ok: optional per-stream holdback buffers
-    tail_contexts: dict[str, str] | None = None,  # mutable-ok: optional per-stream tail context window
+    kernel: _rust.PresidioStream,
     flush: bool = False,
     state: StreamRestoreState | None = None,
 ) -> tuple[str, int, bool, bool]:
-    active_buffers: Final[dict[str, str]] = buffers if buffers is not None else {}  # mutable-ok: holdback buffer map
-    active_tail_ctx: Final[dict[str, str]] = (  # mutable-ok: tail context window map
-        tail_contexts if tail_contexts is not None else {}
-    )
     if "data:" in raw and ("\n" in raw or raw.lstrip().startswith("data:")):
-        return _restore_sse_lines(
-            raw, restore_map, active_buffers, tail_contexts=active_tail_ctx, flush=flush, state=state
-        )
+        return _restore_sse_lines(raw, restore_map, kernel, flush=flush, state=state)
     try:
         parsed: Final = json_loaded(raw)
     except ValueError:
-        restored, hits = _restore_text_with_hits(raw, restore_map)
+        restored, _, hits = kernel.feed("raw", raw, True)
         return restored, hits, restored != raw, False
-    if active_buffers is buffers and is_str_keyed_dict(parsed):
+    if is_str_keyed_dict(parsed):
         fin: Final = stream_has_finish_signal(parsed)
         walk_ctx: Final = _StreamWalkContext(
             restore_map=restore_map,
-            buffers=active_buffers,
-            tail_contexts=active_tail_ctx,
+            kernel=kernel,
             seen=set(),
             flush=flush or fin,
         )
@@ -1705,7 +1605,7 @@ def _restore_raw_sse_or_json_str(
         if not changed_buf and not hits_buf and not attached:
             return raw, 0, False, fin
         return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), hits_buf, changed_buf, fin
-    restored_json, j_hits, changed, finished = _restore_json_value(parsed, restore_map)
+    restored_json, j_hits, changed, finished = _restore_json_value(parsed, kernel)
     if not changed:
         return raw, j_hits, False, finished
     return json.dumps(restored_json, ensure_ascii=False, separators=(",", ":")), j_hits, True, finished

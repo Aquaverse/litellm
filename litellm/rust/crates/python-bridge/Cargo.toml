@@ -31,6 +31,7 @@ litellm-repositories.workspace = true
 litellm-spend-log-writer.workspace = true
 fancy-regex.workspace = true
 litellm-redaction.workspace = true
+litellm-local-presidio.workspace = true
 litellm-tracing.workspace = true
 litellm-spend-clickhouse.workspace = true
 litellm-storage-clickhouse.workspace = true

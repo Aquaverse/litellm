@@ -48,6 +48,10 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
     PiiDetector,
     RegexFallbackAnalyzer,
     RemotePresidioOnnxAnalyzer,
+    detect_language,
+    iter_execution_secret_candidates,
+    looks_german_document,
+    resolve_overlaps,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import (
@@ -236,6 +240,10 @@ def test_chinese_identifiers_names_addresses_and_false_positive_exclusions(tmp_p
         ("P.O. Box ٣", 0.85),
         ("Lindenstraße ３", 0.85),
         ("12345 Berlin", 0.8),
+        ("12345 am Main", 0.8),
+        ("Rıng 5", 0.85),
+        ("23A\x1fGreen Street", 0.85),
+        ("P.O. Box\x1c３", 0.85),
     ),
 )
 def test_address_detection_preserves_unnumbered_places_and_unicode_house_numbers(address: str, score: float) -> None:
@@ -243,6 +251,114 @@ def test_address_detection_preserves_unnumbered_places_and_unicode_house_numbers
     assert find_addresses(prefix + address) == (
         DetectedEntity(len(prefix), len(prefix + address), "STREET_ADDRESS", score),
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "document"),
+    (
+        ("", "en", False),
+        ("die der das the and for", "en", False),
+        ("der die daſ", "de", True),
+        ("der die das\u0301", "de", True),
+        ("der die das²", "en", False),
+        ("中文 der die das", "zh", True),
+        ("中文 für", "zh", True),
+        ("Steuer-İD", "en", True),
+        ("senden Sie", "en", True),
+        ("Herr A", "en", True),
+        ("herr A", "en", False),
+        ("xSteuer-ID", "en", False),
+        ("\ud800中文", "zh", False),
+    ),
+)
+def test_request_language_and_document_decisions(text: str, language: str, document: bool) -> None:
+    assert (detect_language(text), looks_german_document(text)) == (language, document)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "kind"),
+    (
+        ("Uſername=", "LOGIN_ACCOUNT"),
+        ("PİN=", "PIN"),
+        ("pıN=", "PIN"),
+        ("toKen=", "SECRET"),
+        ("verification code is ", "OTP"),
+        ("验证码为", "OTP"),
+        ("?sig=", "SECRET"),
+        ("DB_PASS=", "PASSWORD"),
+        ("client_secret=", "API_KEY"),
+        ("backup-code=", "RECOVERY_CODE"),
+    ),
+)
+def test_request_candidates_preserve_value_offsets(prefix: str, kind: str) -> None:
+    lead: Final = "🙂 " + prefix
+    text: Final = lead + str(100000 + 23456)
+    assert DetectedEntity(len(lead), len(text), kind, 1.0) in tuple(iter_execution_secret_candidates(text))
+
+
+@pytest.mark.parametrize("char", ("\u1c89", "\U0002ebf0", "\U0001e5d0", "\U00011f02", "\u0301", "_", "²", "🙂"))
+def test_document_boundaries_follow_runtime_word_characters(char: str) -> None:
+    boundary: Final = re.fullmatch(r"\w", char) is None
+    assert looks_german_document(char + "Steuer-ID") == boundary
+    assert looks_german_document("Steuer-ID" + char) == boundary
+    assert looks_german_document(char + "Frau A") == boundary
+    assert detect_language(char + "der die das") == ("de" if boundary else "en")
+
+    prefix: Final = char + "Steuer-ID: "
+    text: Final = prefix + str(12345678900 + 1)
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    lang, spans, _ = detector.detect_pii_spans(text, use_local_cache=False)
+    assert lang == ("de" if boundary else "en")
+    assert ((len(prefix), len(text), "DE_TAX_ID", 1.0) in spans) == boundary
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value", "kind"),
+    (
+        ("🙂 ", "reader@example.org", "EMAIL_ADDRESS"),
+        ("🙂 ", "+1 2 0 2 5 5 5 0 1 4 2", "PHONE_NUMBER"),
+        ("我叫", "张小明", "PERSON"),
+        ("Herr ", "Beispiel", "PERSON"),
+        ("🙂 ", "2001:db8::1", "IP_ADDRESS"),
+        ("🙂 ", "aa:bb:cc:dd:ee:ff", "MAC_ADDRESS"),
+        ("🙂 ", "https://example.org/a", "URL"),
+        ("Driver license: ", "A1BCD", "US_DRIVER_LICENSE"),
+    ),
+)
+def test_fallback_candidates_preserve_offsets_and_filters(prefix: str, value: str, kind: str) -> None:
+    analyzer: Final = RegexFallbackAnalyzer()
+    text: Final = prefix + value
+    hits: Final = analyzer.analyze(text=text, language="en", score_threshold=0.35, entities=[kind])
+    assert [(hit.start, hit.end, hit.entity_type) for hit in hits] == [(len(prefix), len(text), kind)]
+    assert not analyzer.analyze(text=text, language="en", score_threshold=1.1, entities=[kind])
+    assert not analyzer.analyze(text=text, language="en", score_threshold=0.35, entities=[])
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "kind"),
+    (
+        ("Please contact \nAlice", "Alice", "PERSON"),
+        ("请联系\x1fAlice", "Alice", "PERSON"),
+        ("senden Sie Anna", "Anna", "PERSON"),
+        ('{"recipient":"Alice"}', "Alice", "PERSON"),
+        ("Name: Alice Smith", "Alice Smith", "PERSON"),
+        ("请通知张小明明天", "张小明", "PERSON"),
+        ("我在示例有限公司工作", "示例有限公司", "ORGANIZATION"),
+        ("name,id\n张小明,123", "张小明", "PERSON"),
+        ("🙂 电话：13800138000", "13800138000", "PHONE_NUMBER"),
+        ("Driver license: A1BCD", "A1BCD", "US_DRIVER_LICENSE"),
+    ),
+)
+def test_managed_contacts_with_empty_remote_results(text: str, value: str, kind: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import OnnxAnalysis
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[]))) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org", http_client=HTTPHandler(client=client)
+        )
+        detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=analyzer)
+        spans: Final = detector.detect_managed_spans(text, OnnxAnalysis(cached=()))
+        assert [(text[start:end], entity) for start, end, entity, _ in spans] == [(value, kind)]
 
 
 def test_german_payroll_entities_and_chinese_order_number_isolation() -> None:
@@ -3915,3 +4031,68 @@ def test_sse_chat_tail_precedes_done_without_finish_reason(combined: bool) -> No
         "choices": [{"index": 3, "delta": {"reasoning_content": "reader@example.com"}}]
     }
     assert state.flush_remaining() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allow_first", "expected"), [(True, "尾号 0145"), (False, "替代 0123")])
+async def test_stream_tail_cue_uses_only_authorized_output(allow_first: bool, expected: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    decisions: Final = iter((allow_first, True))
+
+    async def allowed() -> bool:
+        return next(decisions)
+
+    async def source() -> AsyncGenerator[str, None]:
+        for text in ("替代 ", "01", "23"):
+            yield "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    frames: Final = [
+        frame
+        async for frame in restore_stream(
+            source(),
+            restore={"替代": "尾号", "+12025550123": "+12025550145"},
+            tool_restore={},
+            phone_tail_requested=False,
+            allowed=allowed,
+        )
+    ]
+    assert frames[-1] == "data: [DONE]\n\n"
+    assert "".join(json.loads(frame[5:])["choices"][0]["delta"]["content"] for frame in frames[:-1]) == expected
+
+
+def test_overlap_priority_keeps_adjacent_entities_and_stable_ties() -> None:
+    spans: Final = (
+        (2, 7, "PERSON", 0.7),
+        (0, 2, "PERSON", 1.0),
+        (7, 9, "PERSON", 1.0),
+        (1, 5, "ORGANIZATION", 1.0),
+        (2, 7, "STREET_ADDRESS", 0.9),
+        (2, 7, "ORGANIZATION", 0.9),
+    )
+    assert resolve_overlaps(spans) == (spans[1], spans[4], spans[2])
+
+
+def test_large_replay_respects_latin_edges_and_refreshes_after_registration() -> None:
+    session: Final = ConversationAnonymizer()
+    for i in range(12):
+        email = f"user{i}@example.org"
+        session.register(email, ((0, len(email), "EMAIL_ADDRESS", 1.0),), "en")
+    first: Final = "user1@example.org"
+    alias: Final = session.entity_map[first]
+    assert session.replace(f"😀{first} é{first} {first}z") == f"😀{alias} é{first} {first}z"
+    extra: Final = "other@example.org"
+    session.register(extra, ((0, len(extra), "EMAIL_ADDRESS", 1.0),), "en")
+    assert session.replace(f"{first} {extra}") == f"{alias} {session.entity_map[extra]}"
+
+
+def test_large_restore_map_keeps_json_ids_and_field_protection_independent() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_object_strings_in_place
+
+    mapping: Final = {**{f"alias{i}": f"original{i}" for i in range(16)}, " Ada ": "Alice"}
+    fields: Final = ["😀alias11 alias1", '{"id":"alias1","text":"alias2"}', "中 Ada é", "alias1"]
+    hits, changed, _ = restore_object_strings_in_place(fields, mapping)
+    assert changed and hits == 5
+    assert fields == ["😀original11 original1", '{"id":"alias1","text":"original2"}', "中Alice é", "original1"]
+    assert restore_sensitive_text("alias1 alias2", mapping, protected_ranges=((0, 6),)) == "alias1 original2"

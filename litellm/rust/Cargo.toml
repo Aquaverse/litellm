@@ -16,6 +16,7 @@ litellm-router-types = { path = "crates/router-types" }
 litellm-router-core = { path = "crates/router-core" }
 litellm-tracing = { path = "crates/tracing" }
 litellm-redaction = { path = "crates/redaction" }
+litellm-local-presidio = { path = "crates/local-presidio" }
 litellm-spend-clickhouse = { path = "crates/spend-clickhouse" }
 litellm-storage-clickhouse = { path = "crates/storage-clickhouse" }
 litellm-inference = { path = "crates/inference" }

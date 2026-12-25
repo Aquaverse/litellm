@@ -2728,3 +2728,25 @@ def test_other_ip_respects_existing_mask_and_opt_out_unless_explicitly_overridde
     assert protect(parts, off, Preferences()).texts == (parts[0][1],)
     assert protect(parts, masked, Preferences()).texts == ("IP: [REDACTED]",)
     assert protect(parts, denied, Preferences()).blocked
+
+
+def test_mixed_keyword_modes_keep_rule_order_and_source_offsets_across_fields() -> None:
+    policy: Final = Privacy(
+        scope="all",
+        rules={"TERM": "mask"},
+        keywords=(
+            Keyword(rule_id="standard", term="project"),
+            Keyword(rule_id="exact", term="Code", match="exact"),
+            Keyword(rule_id="short", term="hr"),
+        ),
+    )
+    prefix: Final = "Project notes. " * 12
+    result: Final = protect(
+        (("body", prefix + "Ｐｒｏ ject Code code HR xHR"), ("attachment", "😀project Ｈ Ｒ code")),
+        policy,
+        Preferences(),
+    )
+    assert result.texts == (
+        "[REDACTED] notes. " * 12 + "[REDACTED] [REDACTED] code [REDACTED] xHR",
+        "😀[REDACTED] [REDACTED] code",
+    )

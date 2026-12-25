@@ -1,21 +1,22 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Final
 
 from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
+from litellm.rust_bridge import _rust
 
 from .restorer import (
     ChatToolBuffer,
+    TextRestorer,
     chat_argument_edits,
     choice_has_tool_calls,
     get_container_field,
     restore_sensitive_text,
     set_container_field,
-    stream_holdback,
+    stream_restorer,
 )
 
 
@@ -48,11 +49,12 @@ async def restore_response(
 ) -> None:
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
+    restorer: Final = TextRestorer(restore)
     for choice in choices:
         message = get_container_field(choice, "message")
         content = get_container_field(message, "content")
         if isinstance(content, str) and restore:
-            visible = restore_sensitive_text(content, restore, allow_bare_tail=phone_tail_requested)
+            visible = restorer.restore(content, allow_bare_tail=phone_tail_requested)
             if visible != content:
                 edits.append((message, "content", visible))
         elif restore:
@@ -61,7 +63,7 @@ async def restore_response(
                     continue
                 text = get_container_field(block, "text")
                 if isinstance(text, str):
-                    visible = restore_sensitive_text(text, restore, allow_bare_tail=phone_tail_requested)
+                    visible = restorer.restore(text, allow_bare_tail=phone_tail_requested)
                     if visible != text:
                         edits.append((block, "text", visible))
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))
@@ -77,29 +79,17 @@ def _event(event: Mapping[str, object], choice: Mapping[str, object]) -> str:
     return "data: " + json.dumps({**event, "choices": [choice]}) + "\n\n"
 
 
-def _split_text(value: str, context: str, restore: Mapping[str, str], phone_tail_requested: bool) -> tuple[str, str]:
-    possible_tail: Final = phone_tail_requested and not context and len(value) <= 32
-    if possible_tail and re.fullmatch(r"\s*[0-9]{0,4}\s*", value):
-        return "", value
-    hold: Final = stream_holdback(value, context, restore)
-    return (value[:-hold], value[-hold:]) if hold else (value, "")
-
-
 async def _finish(
     event: Mapping[str, object],
-    pending: str,
-    context: str,
+    kernel: _rust.PresidioStream,
     tools: ChatToolBuffer,
     *,
-    restore: Mapping[str, str],
     tool_restore: Mapping[str, str],
-    phone_tail_requested: bool,
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None,
 ) -> str:
-    visible: Final = restore_sensitive_text(
-        pending, restore, left_context=context, allow_bare_tail=phone_tail_requested
-    )
+    visible, unchanged, _ = kernel.feed("", "", True)
+    pending: Final = visible if unchanged is None else unchanged
     original, converted = tools.finish(tool_restore, tool_names)
     disclose: Final = visible != pending or original != converted
     authorized: Final = disclose and await allowed()
@@ -126,8 +116,7 @@ async def restore_stream(
     tool_names: frozenset[str] | None = None,
     privacy_notice: Mapping[str, object] | None = None,
 ) -> AsyncGenerator[str, None]:
-    pending = ""  # rebind-ok: text awaiting a token boundary
-    context = ""  # rebind-ok: preceding context for numeric tails
+    kernel: Final = stream_restorer(restore, managed=True, bare_tail=phone_tail_requested)
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
     tools: Final = ChatToolBuffer()
     has_tools = False  # rebind-ok: remember tools across fragmented deltas
@@ -141,12 +130,9 @@ async def restore_stream(
         last = {}  # rebind-ok: finish, usage and DONE may all signal the same end
         return await _finish(
             event,
-            pending,
-            context,
+            kernel,
             tools,
-            restore=restore,
             tool_restore=tool_restore,
-            phone_tail_requested=phone_tail_requested,
             allowed=allowed,
             tool_names=tool_names,
         )
@@ -171,10 +157,12 @@ async def restore_stream(
                 tools.collect(delta)
             content = delta.get("content")
             if isinstance(content, str):
-                ready, pending = _split_text(pending + content, context, restore, phone_tail_requested)
-                visible = await display(ready, restore=restore, allowed=allowed, left_context=context, final=False)
-                context = (context + visible)[-128:]
-                set_container_field(delta, "content", visible)
+                candidate, unchanged, _ = kernel.feed("", content, False)
+                if unchanged is not None and not await allowed():
+                    kernel.denied()
+                    set_container_field(delta, "content", unchanged)
+                else:
+                    set_container_field(delta, "content", candidate)
             if choice.get("finish_reason") is not None:
                 if delta:
                     yield _event({k: v for k, v in event.items() if k != "usage"}, {**choice, "finish_reason": None})
