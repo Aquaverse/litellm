@@ -85,8 +85,6 @@ def test_privacy_block_reports_distinct_sources_and_categories_including_overlap
         "param": None,
         "provider_specific_fields": {
             "privacy_block": {
-                "source": "body",
-                "category": "EMAIL",
                 "reasons": [
                     {"source": "body", "category": "EMAIL"},
                     {"source": "body", "category": "TERM"},

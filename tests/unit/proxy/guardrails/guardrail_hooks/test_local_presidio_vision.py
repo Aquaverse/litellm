@@ -275,8 +275,6 @@ def test_privacy_block_collects_body_and_all_local_pages_before_egress(monkeypat
         failure: Final = proxy_exception_from_http_exception(denial.value, {})
         assert failure.provider_specific_fields == {
             "privacy_block": {
-                "source": "body",
-                "category": "EMAIL",
                 "reasons": [
                     {"source": "body", "category": "EMAIL"},
                     {"source": "attachment", "category": "PHONE"},
@@ -357,7 +355,9 @@ def test_mandatory_managed_policy_on_image(monkeypatch: pytest.MonkeyPatch, acti
             with pytest.raises(HTTPException, match="privacy_blocked") as denial:
                 _checked(request, policy)
             failure: Final = proxy_exception_from_http_exception(denial.value, {})
-            assert failure.provider_specific_fields == {"privacy_block": {"source": "attachment", "category": "PHONE"}}
+            assert failure.provider_specific_fields == {
+                "privacy_block": {"reasons": [{"source": "attachment", "category": "PHONE"}]}
+            }
             assert not route.calls
         else:
             checked = _checked(request, policy)

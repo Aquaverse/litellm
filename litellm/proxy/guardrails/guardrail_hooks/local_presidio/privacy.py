@@ -284,10 +284,7 @@ class PrivacyBlocked(HTTPException):
     def __init__(self, reasons: tuple[BlockReason, ...]) -> None:
         super().__init__(403, "privacy_blocked")
         entries: Final = [{"source": src, "category": cat} for src, cat in dict.fromkeys(reasons)]
-        # Older clients read the first reason directly.
-        self.provider_specific_fields: Final = {
-            "privacy_block": {**entries[0], **({"reasons": entries} if len(entries) > 1 else {})}
-        }
+        self.provider_specific_fields: Final = {"privacy_block": {"reasons": entries}}
 
 
 class Hit(Contract):
