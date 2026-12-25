@@ -20,7 +20,7 @@ from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
 from .notices import clean_request_history, latest_direct_user_index
-from .privacy import Contract, Preferences, Privacy, Protection, Source, protect
+from .privacy import Category, Contract, Preferences, Privacy, Protection, Source, protect
 from .recognizers import CREDENTIAL_FIELD_RE
 
 _Name: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
@@ -292,6 +292,7 @@ def protect_chat(
     message_indexes: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
+    blocked_pages: tuple[Category, ...] = (),
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
@@ -366,6 +367,7 @@ def protect_chat(
         notice_users=frozenset() if summary else notice_users,
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
+        blocked_pages=blocked_pages,
     )
     protected: Final = protect(
         bodies + tuple(parts), privacy, prefs, detector=detector, context=context, metadata=metadata

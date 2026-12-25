@@ -4096,6 +4096,24 @@ class TestGuardrailBlockErrorPayloadNeverStringifiesNone:
         assert payload["type"] == expected_type
         assert payload["param"] is None
 
+    @pytest.mark.parametrize(
+        ("status", "detail", "code"),
+        [
+            (403, "privacy_blocked", "privacy_blocked"),
+            (403, "outside_model_scope", "403"),
+            (400, "privacy_blocked", "400"),
+        ],
+    )
+    def test_privacy_block_code_is_distinct_from_other_denials(self, status: int, detail: str, code: str) -> None:
+        failure: Final = proxy_exception_from_http_exception(HTTPException(status, detail), {})
+        assert failure.code == str(status)
+        assert failure.to_dict() == {
+            "message": detail,
+            "type": "permission_error" if status == 403 else "invalid_request_error",
+            "param": None,
+            "code": code,
+        }
+
     def test_a_type_and_param_the_exception_carries_win_over_the_fallback(self):
         from litellm.proxy.common_request_processing import (
             proxy_exception_from_http_exception,
