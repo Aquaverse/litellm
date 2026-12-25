@@ -639,6 +639,20 @@ def _contact_name_end(text: str, end: int, excluded_words: AbstractSet[str]) -> 
     return tail.end()
 
 
+def _latin_trigger(prefix: re.Pattern[str]) -> str:
+    """Relax word boundaries and allow the final newline accepted by Python's $ anchor."""
+    body: Final = prefix.pattern.removesuffix("$").replace(r"\b", "").replace(r"\s", r"[\s\x1c-\x1f]")
+    flags: Final = "i" if prefix.flags & re.IGNORECASE else ""
+    return rf"(?{flags}:{body.removeprefix('(?i)')})\n?[A-ZÀ-ÖØ-Þ][a-zA-ZÀ-ÖØ-öø-ÿ]"
+
+
+LATIN_CONTEXT_TRIGGER: Final = "|".join(
+    _latin_trigger(pattern) for pattern in (_EN_SINGLE_PERSON_INTRO_RE, _JSON_PERSON_FIELD_PREFIX_RE)
+)
+ZH_LATIN_CONTEXT_TRIGGER: Final = _latin_trigger(_ZH_PERSON_INTRO_RE)
+DE_LATIN_CONTEXT_TRIGGER: Final = _latin_trigger(_DE_MIXED_PERSON_PREFIX_RE)
+
+
 def _iter_contextual_latin_names(
     text: str,
     *,

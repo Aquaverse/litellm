@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from functools import cache
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
+
+from litellm.rust_bridge import _rust
 
 from .lexicons import BASE_ZH_ADDRESS_EXCLUDED_WORDS
 from .models import DetectedEntity, PatternSpec
@@ -221,22 +225,33 @@ _ZH_PLACE_PATTERNS: Final = (
         score=0.8,
     ),
 )
-_NUMBERED_ADDRESS_PATTERNS: Final = (
-    PatternSpec(
-        name="en_street_address",
-        regex=_EN_ADDRESS_LEAD + _EN_ADDRESS_STREET + _EN_ADDRESS_UNIT + _EN_ADDRESS_CITY + _EN_ADDRESS_POSTAL,
-        score=0.85,
-    ),
-    PatternSpec(name="en_po_box", regex=r"\b(?:P\.?\s?O\.?\s+Box)\s+\d{1,6}\b", score=0.85),
-    PatternSpec(name="de_street_address", regex=_DE_ADDRESS, score=0.85),
-    PatternSpec(name="de_postal_city", regex=DE_POSTAL_CITY, score=0.8),
-)
-ADDRESS_PATTERNS: Final = _ZH_ROAD_PATTERNS + _ZH_PLACE_PATTERNS + _NUMBERED_ADDRESS_PATTERNS
 _ADDRESS_GROUPS: Final = (
-    (re.compile(_ZH_ROAD_SUFFIX), _ZH_ROAD_PATTERNS),
-    (re.compile(_ZH_PLACE_SUFFIX), _ZH_PLACE_PATTERNS),
-    (re.compile(r"\d"), _NUMBERED_ADDRESS_PATTERNS),
+    (_ZH_ROAD_SUFFIX, _ZH_ROAD_PATTERNS),
+    (_ZH_PLACE_SUFFIX, _ZH_PLACE_PATTERNS),
+    (
+        r"\d{1,6}[A-Z]?[\s\x1c-\x1f]+[A-Z][a-z]",
+        (
+            PatternSpec(
+                name="en_street_address",
+                regex=_EN_ADDRESS_LEAD + _EN_ADDRESS_STREET + _EN_ADDRESS_UNIT + _EN_ADDRESS_CITY + _EN_ADDRESS_POSTAL,
+                score=0.85,
+            ),
+        ),
+    ),
+    (
+        r"Box[\s\x1c-\x1f]+\d",
+        (PatternSpec(name="en_po_box", regex=r"\b(?:P\.?\s?O\.?\s+Box)\s+\d{1,6}\b", score=0.85),),
+    ),
+    (rf"{DE_STREET_SUFFIX}[ \t]*\d", (PatternSpec(name="de_street_address", regex=_DE_ADDRESS, score=0.85),)),
+    (r"[1-9]\d{4}[ \t]+", (PatternSpec(name="de_postal_city", regex=DE_POSTAL_CITY, score=0.8),)),
 )
+ADDRESS_PATTERNS: Final = tuple(chain.from_iterable(patterns for _, patterns in _ADDRESS_GROUPS))
+
+
+@cache
+def address_index() -> _rust.PresidioAddressIndex:
+    return _rust.PresidioAddressIndex(tuple(required for required, _ in _ADDRESS_GROUPS))
+
 
 _ZH_ADDRESS_LEADING_NOISE: Final = "在于到去从往住的是或位我你他她它这那哪条讨论研究分析"
 _ZH_ADDRESS_LABEL: Final = re.compile(r"地址[为是]")
@@ -365,12 +380,10 @@ def trim_address_span(
     return cur_start, _unit_room_end(text, trimmed_end)
 
 
-def _iter_address_matches(text: str) -> Iterator[DetectedEntity]:
+def iter_address_matches(text: str, candidates: Sequence[int]) -> Iterator[DetectedEntity]:
     flags: Final = re.DOTALL | re.MULTILINE
-    for required, patterns in _ADDRESS_GROUPS:
-        if not required.search(text):
-            continue
-        for pattern in patterns:
+    for index in candidates:
+        for pattern in _ADDRESS_GROUPS[index][1]:
             for match in re.finditer(pattern.regex, text, flags):
                 if match.end() > match.start():
                     yield DetectedEntity(
@@ -451,7 +464,7 @@ def remote_address_end(text: str, end: int, starts: frozenset[int]) -> int:
 def find_addresses(text: str, *, enabled: bool = True) -> tuple[DetectedEntity, ...]:
     if not enabled:
         return ()
-    return tuple(_iter_address_matches(text))
+    return tuple(iter_address_matches(text, address_index().matches(text)))
 
 
 def detect_address_country(address: str) -> str:

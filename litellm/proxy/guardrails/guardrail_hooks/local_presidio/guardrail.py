@@ -116,11 +116,11 @@ from .recognizers import (
     remote_analysis_budget,
 )
 from .restorer import (
+    TextRestorer,
     append_notice_to_response,
     attach_privacy_receipt,
     detach_response,
     restore_response,
-    restore_sensitive_text,
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer, request_anonymizer
@@ -547,12 +547,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
     def _canonicalize_session_history(base_segments: Sequence[TextSegment], session_rmap: Mapping[str, str]) -> None:
         if not session_rmap:
             return
+        restorer: Final = TextRestorer(session_rmap)
         for seg in base_segments:
             if seg.role not in {"assistant", "tool", "function"}:
                 continue
-            canonical = restore_sensitive_text(
-                seg.text, session_rmap, protected_ranges=catalog_metadata_ranges(seg.text)
-            )
+            canonical = restorer.restore(seg.text, protected_ranges=catalog_metadata_ranges(seg.text))
             if canonical != seg.text:
                 seg.text = canonical
                 if seg.setter is not None:
@@ -1347,7 +1346,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             if not rmap:
                 return inputs
             restored_copy: Final = copy.copy(inputs)
-            restored_copy["texts"] = [restore_sensitive_text(txt, rmap) for txt in texts]
+            restorer: Final = TextRestorer(rmap)
+            restored_copy["texts"] = [restorer.restore(txt) for txt in texts]
             return restored_copy
 
         analyzed: Final[list[tuple[str, str, tuple[tuple[int, int, str, float], ...]]]] = (  # mutable-ok: local batch
