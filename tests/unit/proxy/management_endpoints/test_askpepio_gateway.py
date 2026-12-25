@@ -65,18 +65,35 @@ def test_mandatory_terms_are_checked_in_every_part_and_block_wins_over_overlap()
     assert not protect((("body", "星辰\n计划"),), policy, Preferences()).hits
 
 
-def test_privacy_block_exposes_only_the_first_source_and_category() -> None:
+def test_privacy_block_reports_distinct_sources_and_categories_including_overlaps() -> None:
     from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
 
-    policy: Final = Privacy(keywords=(Keyword(rule_id="internal", term="restricted", action="block"),))
-    protected: Final = protect((("body", "restricted"), ("attachment", "restricted")), policy, Preferences())
+    policy: Final = Privacy(
+        rules={"EMAIL": "block"},
+        keywords=(Keyword(rule_id="internal", term="restricted", action="block"),),
+    )
+    protected: Final = protect(
+        (("body", "restricted@example.org restricted@example.org"), ("attachment", "restricted")),
+        policy,
+        Preferences(),
+    )
     failure: Final = proxy_exception_from_http_exception(protected.block_error(), {})
     assert failure.to_dict() == {
         "code": "privacy_blocked",
         "type": "permission_error",
         "message": "privacy_blocked",
         "param": None,
-        "provider_specific_fields": {"privacy_block": {"source": "body", "category": "TERM"}},
+        "provider_specific_fields": {
+            "privacy_block": {
+                "source": "body",
+                "category": "EMAIL",
+                "reasons": [
+                    {"source": "body", "category": "EMAIL"},
+                    {"source": "body", "category": "TERM"},
+                    {"source": "attachment", "category": "TERM"},
+                ],
+            }
+        },
     }
 
 

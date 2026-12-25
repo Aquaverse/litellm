@@ -218,6 +218,7 @@ def prepare_pages(
     *,
     restricted: bool,
     deadline: float,
+    before_classify: Callable[[], None] | None = None,
 ) -> tuple[Page, ...]:
     if restricted and cfg.endpoint_scope == "external" and categories:
         raise HTTPException(403, "external_attachment_forbidden")
@@ -230,7 +231,17 @@ def prepare_pages(
             if layer:
                 check(layer)
         pages: Final = tuple(_scan(normalize(raw), check, deadline) for raw, _ in inputs)
-        classified: Final = tuple(_classify(page, cfg, categories, check) for page in pages)
+        if before_classify:
+            before_classify()
+
+        def check_retry(text: str) -> tuple[SpanTuple, ...]:
+            spans: Final = check(text)
+            # Stop immediately if a high-resolution retry reveals another local block.
+            if before_classify:
+                before_classify()
+            return spans
+
+        classified: Final = tuple(_classify(page, cfg, categories, check_retry) for page in pages)
     except HTTPException:
         raise
     except httpx.TimeoutException:

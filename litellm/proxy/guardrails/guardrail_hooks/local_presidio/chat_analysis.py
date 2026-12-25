@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -21,6 +21,9 @@ from .recognizers import (
     PiiDetector,
     catalog_metadata_ranges,
 )
+
+if TYPE_CHECKING:
+    from .privacy import Category
 
 SHORT_DIALOGUE_CHARS: Final = 384
 
@@ -46,6 +49,7 @@ class ScanContext:
     notice_users: frozenset[int] = frozenset()
     tool_inputs: frozenset[int] = frozenset()
     acknowledgements: frozenset[int] = frozenset()
+    blocked_pages: tuple[Category, ...] = ()
 
 
 class _Catalog(BaseModel):

@@ -258,6 +258,35 @@ async def test_managed_block_on_later_page_prevents_all_egress(monkeypatch: pyte
         assert not provider.calls
 
 
+def test_privacy_block_collects_body_and_all_local_pages_before_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    parts: Final = [
+        {"type": "text", "text": "demo@example.org"},
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+        {"type": "file", "file": {"filename": "private.pdf", "file_data": _pdf()}},
+    ]
+    policy: Final = Privacy(
+        rules={"PHONE": "block", "EMAIL": "block"},
+        keywords=[{"term": "Sample 3", "action": "block", "rule_id": "stop"}],
+    )
+    with respx.mock as provider:
+        with pytest.raises(HTTPException, match="privacy_blocked") as denial:
+            _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, policy)
+        failure: Final = proxy_exception_from_http_exception(denial.value, {})
+        assert failure.provider_specific_fields == {
+            "privacy_block": {
+                "source": "body",
+                "category": "EMAIL",
+                "reasons": [
+                    {"source": "body", "category": "EMAIL"},
+                    {"source": "attachment", "category": "PHONE"},
+                    {"source": "attachment", "category": "TERM"},
+                ],
+            }
+        }
+        assert not provider.calls
+
+
 @pytest.mark.asyncio
 async def test_streaming_json_restores_values_only_after_authorization() -> None:
     async def events() -> AsyncGenerator[str, None]:

@@ -277,10 +277,17 @@ class Privacy(PrivacyRules):
         return "mask" if action == "replace" else action
 
 
+BlockReason: TypeAlias = tuple[Source, Category]
+
+
 class PrivacyBlocked(HTTPException):
-    def __init__(self, source: Source, category: Category) -> None:
+    def __init__(self, reasons: tuple[BlockReason, ...]) -> None:
         super().__init__(403, "privacy_blocked")
-        self.provider_specific_fields: Final = {"privacy_block": {"source": source, "category": category}}
+        entries: Final = [{"source": src, "category": cat} for src, cat in dict.fromkeys(reasons)]
+        # Older clients read the first reason directly.
+        self.provider_specific_fields: Final = {
+            "privacy_block": {**entries[0], **({"reasons": entries} if len(entries) > 1 else {})}
+        }
 
 
 class Hit(Contract):
@@ -315,11 +322,11 @@ class Protection:
     notice: str = field(default="", repr=False)
     privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
 
+    block_reasons: tuple[BlockReason, ...] = ()
+
     def block_error(self) -> HTTPException:
-        if not self.hits:
-            return HTTPException(403, "privacy_blocked")
-        first: Final = self.hits[0]
-        return PrivacyBlocked(first.source, first.category)
+        reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
+        return PrivacyBlocked(reasons) if reasons else HTTPException(403, "privacy_blocked")
 
     def can_restore_phone_tail(self) -> bool:
         replaced: Final = frozenset(h.category for h in self.hits if h.action == "replace")
@@ -805,7 +812,7 @@ def _scan(
         (*matches_by_key[key], *_visual_matches(policy, context.visual.get(i, ()), key[1]))
         for i, key in enumerate(keys)
     )
-    if any(any(m.action == "block" for m in matches) for matches in local):
+    if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):
         return local
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
@@ -1089,7 +1096,7 @@ def managed_pages(
     prefs: Preferences,
     metadata: Mapping[str, object] | None,
     deadline: float,
-) -> tuple[Page, ...]:
+) -> tuple[tuple[Page, ...], tuple[Category, ...]]:
     cfg: Final = gateway_detector().config
     vision: Final = cfg.attachment_vision
     if not vision:
@@ -1101,18 +1108,66 @@ def managed_pages(
         tuple(k for c, k in _ENTITIES.items() if policy.mode(c) == "block" or (enabled and policy.mode(c) != "off"))
     )
 
+    blocked: Final[dict[Category, None]] = {}  # mutable-ok: collect local OCR categories across pages
+
+    def reject_blocked_pages() -> None:
+        if blocked:
+            raise PrivacyBlocked(tuple(("attachment", category) for category in blocked))
+
     def check(text: str) -> tuple[SpanTuple, ...]:
         hits: Final = _matches(
             text, policy, enabled, terms, tuple(iter_execution_secret_candidates(text)), ((0, len(text)),)
         )
         for hit in hits:
             if hit.action == "block":
-                raise PrivacyBlocked("attachment", hit.category)
+                blocked[hit.category] = None
         return ()
 
     constraints: Final = extract_privacy_constraints({"metadata": metadata or {}}, cfg)
     restricted: Final = tier.local_only or tier.no_retention or restrict_external(cfg, constraints)
-    return prepare_pages(vision, inputs, categories, check, restricted=restricted, deadline=deadline)
+    try:
+        pages: Final = prepare_pages(
+            vision,
+            inputs,
+            categories,
+            check,
+            restricted=restricted,
+            deadline=deadline,
+            before_classify=reject_blocked_pages,
+        )
+    except PrivacyBlocked:
+        return (), tuple(blocked)
+    return pages, ()
+
+
+def _blocked_protection(
+    parts: tuple[tuple[Source, str], ...],
+    spans: tuple[tuple[Match, ...], ...],
+    blocked_pages: tuple[Category, ...],
+) -> Protection | None:
+    # Auditing coalesces overlapping spans. Capture distinct categories before merging.
+    reasons: Final[dict[BlockReason, None]] = {}  # mutable-ok: ordered source/category set across parts
+    hits: Final[list[Hit]] = []  # mutable-ok: collect coalesced audit spans
+    for (src, text), matches in zip(parts, spans, strict=True):
+        blocked = tuple(m for m in matches if m.action == "block")
+        for m in sorted(blocked, key=lambda item: (item.start, -item.end)):
+            reasons["attachment" if m.embedded else src, m.category] = None
+        for m in _merge(text, blocked):
+            hits.append(
+                Hit(
+                    source="attachment" if m.embedded else src,
+                    category=m.category,
+                    rule_id=m.rule,
+                    action="block",
+                    placeholder="",
+                    count=1,
+                )
+            )
+    if blocked_pages:
+        raise PrivacyBlocked((*reasons, *(("attachment", cat) for cat in blocked_pages)))
+    if not hits:
+        return None
+    return Protection((), tuple(hits), MappingProxyType({}), True, block_reasons=tuple(reasons))
 
 
 def protect(
@@ -1143,22 +1198,9 @@ def protect(
             ),
         )
 
-    def blocks() -> Iterator[Hit]:
-        for (src, text), matches in zip(parts, spans, strict=True):
-            blocked = tuple(m for m in matches if m.action == "block")
-            for m in _merge(text, blocked):
-                yield Hit(
-                    source="attachment" if m.embedded else src,
-                    category=m.category,
-                    rule_id=m.rule,
-                    action="block",
-                    placeholder="",
-                    count=1,
-                )
-
-    rejected: Final = tuple(blocks())
-    if rejected:
-        return Protection((), rejected, MappingProxyType({}), True)
+    rejection: Final = _blocked_protection(parts, spans, scan.blocked_pages)
+    if rejection:
+        return rejection
 
     def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.

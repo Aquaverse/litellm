@@ -472,7 +472,7 @@ def _check(
         check_target(chat.model)
         if "image" not in cfg.admitted_modalities:
             raise HTTPException(422, "unsupported_modality")
-    pages: Final = (
+    pages, blocked_pages = (
         managed_pages(
             tuple((image.raw, image.layer) for image in images.values()),
             privacy,
@@ -481,7 +481,7 @@ def _check(
             time.monotonic() + vision.request_deadline_seconds,
         )
         if vision
-        else ()
+        else ((), ())
     )
     scans: Final = tuple(image.scan() for image in images.values()) if scan and not vision else ()
     recognized: Final = tuple(page.scan.text for page in pages) or tuple(line.text for line in scans)
@@ -493,6 +493,7 @@ def _check(
         prefs,
         recognized,
         visual_spans=tuple(page.spans for page in pages),
+        blocked_pages=blocked_pages,
         visual_names=frozenset(images) if vision else frozenset(),
         session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
