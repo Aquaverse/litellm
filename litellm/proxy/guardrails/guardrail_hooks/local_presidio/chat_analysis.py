@@ -68,6 +68,7 @@ class ScanContext:
     tool_inputs: frozenset[int] = frozenset()
     acknowledgements: frozenset[int] = frozenset()
     blocked_pages: tuple[Category, ...] = ()
+    ocr_texts: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 class _Catalog(BaseModel):

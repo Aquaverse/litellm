@@ -368,6 +368,7 @@ def protect_chat(
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
         blocked_pages=blocked_pages,
+        ocr_texts=frozenset(image_texts),
     )
     protected: Final = protect(
         bodies + tuple(parts), privacy, prefs, detector=detector, context=context, metadata=metadata

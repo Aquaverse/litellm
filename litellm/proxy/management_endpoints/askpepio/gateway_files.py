@@ -138,6 +138,8 @@ class ImagePart:
         text: Final = "\n".join(line.text for line in lines)
         if "\x00" in text or len(text) > 100000:
             raise HTTPException(422, "invalid_image_text")
+        if not text.strip():
+            raise HTTPException(422, "no_image_text")
 
         def words() -> Iterator[OcrWordBox]:
             offset = 0  # rebind-ok: account for the separating newline in the joined text

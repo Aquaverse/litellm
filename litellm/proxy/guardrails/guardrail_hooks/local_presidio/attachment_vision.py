@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -20,12 +21,36 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 
 from .config import AttachmentVision, LocalPresidioConfig
-from .models import ReplacementEdit, SpanTuple
+from .models import DetectedEntity, ReplacementEdit, SpanTuple
 from .recipient_policy import RequestPrivacyConstraints
-from .recognizers import find_execution_secrets
+from .recognizers import find_execution_secrets, iter_execution_secret_candidates
 from .vision_pixels import Scan, compact, deskew, encode, normalize, recognize, redraw, remaining
 
 LocalCheck: TypeAlias = Callable[[str], tuple[SpanTuple, ...]]
+
+# RapidOCR can split a label inside a word. Never rewrite text used for glyph offsets.
+_PASSWORD_LABEL: Final = re.compile(
+    r"(?i)(?<![a-z0-9_])p[ \t]*a[ \t]*s[ \t]*s[ \t]*w[ \t]*o[ \t]*r[ \t]*d(?=\s*[:=：])"
+)
+
+
+RecordCredential: TypeAlias = Callable[[str], None]
+
+
+def ocr_credentials(text: str) -> tuple[DetectedEntity, ...]:
+    # Keep the field width so candidate offsets still refer to the original OCR boxes.
+    normalized: Final = _PASSWORD_LABEL.sub(lambda m: "password".ljust(len(m[0])), text)
+    original: Final = tuple(iter_execution_secret_candidates(text))
+    if text == normalized:
+        return original
+    return tuple(dict.fromkeys((*original, *iter_execution_secret_candidates(normalized))))
+
+
+def _check_credentials(text: str, record: RecordCredential | None) -> None:
+    for hit in sorted(ocr_credentials(text), key=lambda item: item.start):
+        if record is None:
+            raise HTTPException(422, "attachment_credential")
+        record(hit.entity_type)
 
 
 class _Strict(BaseModel):
@@ -171,23 +196,27 @@ class Page:
             raise HTTPException(503, "attachment_redraw_failed") from None
 
 
-def _scan(png: bytes, check: LocalCheck, deadline: float) -> Page:
+def _scan(png: bytes, check: LocalCheck, deadline: float, record: RecordCredential | None = None) -> Page:
     scan: Final = recognize(png, deadline)
-    if find_execution_secrets(scan.text):
-        raise HTTPException(422, "attachment_credential")
+    _check_credentials(scan.text, record)
     spans: Final = check(scan.text)
     aligned: Final = deskew(png, scan)
     if aligned is png:
         return Page(png, scan, spans, deadline)
     corrected: Final = recognize(aligned, deadline)
-    if find_execution_secrets(corrected.text) or any(
-        compact(scan.text[a:b]) not in compact(corrected.text) for a, b, _, _ in spans
-    ):
+    _check_credentials(corrected.text, record)
+    if any(compact(scan.text[a:b]) not in compact(corrected.text) for a, b, _, _ in spans):
         raise HTTPException(422, "unsafe_attachment_rotation")
     return Page(aligned, corrected, check(corrected.text), deadline)
 
 
-def _classify(page: Page, cfg: AttachmentVision, categories: Mapping[str, str], check: LocalCheck) -> Page:
+def _classify(
+    page: Page,
+    cfg: AttachmentVision,
+    categories: Mapping[str, str],
+    check: LocalCheck,
+    record: RecordCredential | None,
+) -> Page:
     from PIL import Image
 
     if not categories:
@@ -200,7 +229,7 @@ def _classify(page: Page, cfg: AttachmentVision, categories: Mapping[str, str], 
             if im.width * im.height > 3_000_000:
                 raise HTTPException(422, "attachment_alignment_failed")
             current = _scan(  # rebind-ok: use larger scan
-                encode(im.resize((im.width * 2, im.height * 2))), check, page.deadline
+                encode(im.resize((im.width * 2, im.height * 2))), check, page.deadline, record
             )
         hits = align(current.scan.text, items, categories)  # rebind-ok: use larger scan
         if hits is None or any(
@@ -218,30 +247,43 @@ def prepare_pages(
     *,
     restricted: bool,
     deadline: float,
-    before_classify: Callable[[], None] | None = None,
+    before_classify: Callable[[tuple[str, ...]], None] | None = None,
 ) -> tuple[Page, ...]:
     if restricted and cfg.endpoint_scope == "external" and categories:
         raise HTTPException(403, "external_attachment_forbidden")
     try:
         if len(inputs) > 32 or sum(len(raw) for raw, _ in inputs) > 64 * 1024 * 1024:
             raise HTTPException(422, "attachment_limit")
+        # Managed requests collect only distinct kinds across local scans. Other callers reject immediately.
+        credentials: Final[dict[str, None]] = {}  # mutable-ok: distinct local kinds only
+
+        def record_credential(kind: str) -> None:
+            credentials[kind] = None
+
+        record: Final = record_credential if before_classify else None
+
+        def verify() -> None:
+            if before_classify:
+                before_classify(tuple(credentials))
+            if credentials:
+                raise HTTPException(422, "attachment_credential")
+
         for _, layer in inputs:
-            if len(layer) > 100000 or find_execution_secrets(layer):
+            if len(layer) > 100000 or (not before_classify and find_execution_secrets(layer)):
                 raise HTTPException(422, "unsafe_attachment_layer")
             if layer:
+                _check_credentials(layer, record)
                 check(layer)
-        pages: Final = tuple(_scan(normalize(raw), check, deadline) for raw, _ in inputs)
-        if before_classify:
-            before_classify()
+        pages: Final = tuple(_scan(normalize(raw), check, deadline, record) for raw, _ in inputs)
+        verify()
 
         def check_retry(text: str) -> tuple[SpanTuple, ...]:
             spans: Final = check(text)
             # Stop immediately if a high-resolution retry reveals another local block.
-            if before_classify:
-                before_classify()
+            verify()
             return spans
 
-        classified: Final = tuple(_classify(page, cfg, categories, check_retry) for page in pages)
+        classified: Final = tuple(_classify(page, cfg, categories, check_retry, record) for page in pages)
     except HTTPException:
         raise
     except httpx.TimeoutException:
