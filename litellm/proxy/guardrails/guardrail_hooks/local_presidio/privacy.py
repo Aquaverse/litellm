@@ -62,6 +62,7 @@ from .recognizers import (
 )
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
+from .vision_pixels import compact
 
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[\w.:-]+$")]
 Action: TypeAlias = Literal["replace", "mask", "block", "off"]
@@ -143,6 +144,7 @@ _MAILBOX_CHAR: Final = re.compile(r"[a-zA-Z0-9._%+-]")
 _CONTACT_JOIN: Final = r"以及|或者|还有|[和与及或]"
 _CONTACT_GAP: Final = re.compile(rf"\s*(?:{_CONTACT_JOIN}|and|or|[,，;；、_/|&])\s*|\s+", re.I)
 _CONTACT_TYPES: Final = frozenset(("EMAIL", "PHONE", "CARD", "ID", "IP", "ADDRESS", "PERSON"))
+_MASKED_MOBILE: Final = re.compile(r"(?:\+?86)?1[3-9][0-9]\*{4}[0-9]{4}")
 _EMAIL_CONNECTOR: Final = re.compile(
     rf"(?:(?P<domain>(?<=[\w.%+-])@{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
     rf"(?=[a-zA-Z0-9._%+-]{{1,64}}@{_EMAIL_DOMAIN})"
@@ -805,11 +807,13 @@ def _address_matches(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
             yield Match(start, right, item.category, item.rule, item.action)
 
 
-def _visual_matches(policy: Privacy, spans: tuple[SpanTuple, ...], enabled: bool) -> Iterator[Match]:
+def _visual_matches(text: str, policy: Privacy, spans: tuple[SpanTuple, ...], enabled: bool) -> Iterator[Match]:
     for start, end, kind, _ in spans:
         category = _CATEGORIES.get(kind)
         if category is not None:
             action = policy.mode(category)
+            if action == "replace" and category == "PHONE" and _MASKED_MOBILE.fullmatch(compact(text[start:end])):
+                continue
             if action == "block" or (enabled and action != "off"):
                 yield Match(start, end, category, category, action)
 
@@ -841,7 +845,7 @@ def _scan(
     }
 
     local: Final = tuple(
-        (*matches_by_key[key], *_visual_matches(policy, context.visual.get(i, ()), key[1]))
+        (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
         for i, key in enumerate(keys)
     )
     if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):

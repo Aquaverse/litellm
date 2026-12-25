@@ -21,6 +21,7 @@ import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
     LocalPresidioDependencies,
@@ -28,7 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import find_font_path
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RecognizerResultProtocol
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Privacy
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, protect
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.vision_pixels import encode, recognize
@@ -83,6 +84,38 @@ def test_alignment_keeps_source_offsets_and_repeated_values() -> None:
         (13, 24, "PHONE_NUMBER", 1.0),
     )
     assert align("139000O1234", items, {"PHONE": "PHONE_NUMBER"}) is None
+
+
+@pytest.mark.parametrize("masked", ["138****0000", "＋８６ １３８ ＊＊＊＊ ００００"])
+def test_managed_image_preserves_masked_mobile_but_replaces_clear_number(masked: str) -> None:
+    text: Final = f"{masked}\n{_NUMBER}"
+    items: Final = tuple(Candidate(category="PHONE", value=value) for value in (masked, _NUMBER))
+    spans: Final = align(text, items, {"PHONE": "PHONE_NUMBER"})
+    assert spans is not None
+    result: Final = protect(
+        (("attachment", text),),
+        Privacy(scope="attachments"),
+        Preferences(),
+        context=ScanContext(visual={0: spans}, notice_users=frozenset({0})),
+        metadata={"pii_show_replacements": True},
+    )
+    assert result.privacy_notice
+    (entry,) = result.privacy_notice["replacements"]
+    assert entry["original"] == _NUMBER
+    assert entry["surrogate"] != _NUMBER
+    assert result.edits == (((len(masked) + 1, len(text), entry["surrogate"]),),)
+    assert result.texts == (f"{masked}\n{entry['surrogate']}",)
+
+
+def test_managed_image_masked_mobile_still_respects_explicit_block() -> None:
+    masked: Final = "138****0000"
+    result: Final = protect(
+        (("attachment", masked),),
+        Privacy(rules={"PHONE": "block"}),
+        Preferences(),
+        context=ScanContext(visual={0: ((0, len(masked), "PHONE_NUMBER", 1.0),)}),
+    )
+    assert result.block_reasons == (("attachment", "PHONE"),)
 
 
 class _TextAnalyzer:
