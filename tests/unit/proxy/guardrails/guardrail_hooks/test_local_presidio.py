@@ -296,6 +296,71 @@ def test_request_candidates_preserve_value_offsets(prefix: str, kind: str) -> No
     assert DetectedEntity(len(lead), len(text), kind, 1.0) in tuple(iter_execution_secret_candidates(text))
 
 
+@pytest.mark.parametrize("char", ("\u1c89", "\U0002ebf0", "\U0001e5d0", "\U00011f02", "\u0301", "_", "²", "🙂"))
+def test_document_boundaries_follow_runtime_word_characters(char: str) -> None:
+    boundary: Final = re.fullmatch(r"\w", char) is None
+    assert looks_german_document(char + "Steuer-ID") == boundary
+    assert looks_german_document("Steuer-ID" + char) == boundary
+    assert looks_german_document(char + "Frau A") == boundary
+    assert detect_language(char + "der die das") == ("de" if boundary else "en")
+
+    prefix: Final = char + "Steuer-ID: "
+    text: Final = prefix + str(12345678900 + 1)
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=RegexFallbackAnalyzer())
+    lang, spans, _ = detector.detect_pii_spans(text, use_local_cache=False)
+    assert lang == ("de" if boundary else "en")
+    assert ((len(prefix), len(text), "DE_TAX_ID", 1.0) in spans) == boundary
+
+
+@pytest.mark.parametrize(
+    ("prefix", "value", "kind"),
+    (
+        ("🙂 ", "reader@example.org", "EMAIL_ADDRESS"),
+        ("🙂 ", "+1 2 0 2 5 5 5 0 1 4 2", "PHONE_NUMBER"),
+        ("我叫", "张小明", "PERSON"),
+        ("Herr ", "Beispiel", "PERSON"),
+        ("🙂 ", "2001:db8::1", "IP_ADDRESS"),
+        ("🙂 ", "aa:bb:cc:dd:ee:ff", "MAC_ADDRESS"),
+        ("🙂 ", "https://example.org/a", "URL"),
+        ("Driver license: ", "A1BCD", "US_DRIVER_LICENSE"),
+    ),
+)
+def test_fallback_candidates_preserve_offsets_and_filters(prefix: str, value: str, kind: str) -> None:
+    analyzer: Final = RegexFallbackAnalyzer()
+    text: Final = prefix + value
+    hits: Final = analyzer.analyze(text=text, language="en", score_threshold=0.35, entities=[kind])
+    assert [(hit.start, hit.end, hit.entity_type) for hit in hits] == [(len(prefix), len(text), kind)]
+    assert not analyzer.analyze(text=text, language="en", score_threshold=1.1, entities=[kind])
+    assert not analyzer.analyze(text=text, language="en", score_threshold=0.35, entities=[])
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "kind"),
+    (
+        ("Please contact \nAlice", "Alice", "PERSON"),
+        ("请联系\x1fAlice", "Alice", "PERSON"),
+        ("senden Sie Anna", "Anna", "PERSON"),
+        ('{"recipient":"Alice"}', "Alice", "PERSON"),
+        ("Name: Alice Smith", "Alice Smith", "PERSON"),
+        ("请通知张小明明天", "张小明", "PERSON"),
+        ("我在示例有限公司工作", "示例有限公司", "ORGANIZATION"),
+        ("name,id\n张小明,123", "张小明", "PERSON"),
+        ("🙂 电话：13800138000", "13800138000", "PHONE_NUMBER"),
+        ("Driver license: A1BCD", "A1BCD", "US_DRIVER_LICENSE"),
+    ),
+)
+def test_managed_contacts_with_empty_remote_results(text: str, value: str, kind: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import OnnxAnalysis
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[]))) as client:
+        analyzer: Final = RemotePresidioOnnxAnalyzer(
+            base_url="https://analyzer.example.org", http_client=HTTPHandler(client=client)
+        )
+        detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=analyzer)
+        spans: Final = detector.detect_managed_spans(text, OnnxAnalysis(cached=()))
+        assert [(text[start:end], entity) for start, end, entity, _ in spans] == [(value, kind)]
+
+
 def test_german_payroll_entities_and_chinese_order_number_isolation() -> None:
     cfg: Final = LocalPresidioConfig()
     detector: Final = PiiDetector(

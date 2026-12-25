@@ -3760,8 +3760,17 @@ class PresidioAddressIndex:
 @final
 class PresidioScanner:
     def __new__(
-        cls, de: Sequence[str], en: Sequence[str], document: str, groups: Sequence[Sequence[str]]
+        cls,
+        languages: tuple[Sequence[str], Sequence[str]],
+        document: str,
+        word_class: str,
+        groups: Sequence[Sequence[str]],
+        signals: Sequence[str],
+        fallback: Sequence[str],
     ) -> PresidioScanner: ...
     def language(self, text: str) -> tuple[str, bool]: ...
     def credentials(self, text: str) -> list[int]: ...
-    def scan(self, text: str, addresses: PresidioAddressIndex | None) -> tuple[str, bool, list[int], list[int]]: ...
+    def fallback(self, text: str) -> list[int]: ...
+    def scan(
+        self, text: str, addresses: PresidioAddressIndex | None, local: bool
+    ) -> tuple[str, bool, list[int], list[int], list[int], list[int]]: ...

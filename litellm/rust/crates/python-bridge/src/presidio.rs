@@ -1,6 +1,6 @@
 //! Request screening and streaming restoration with no retained Python references.
 use litellm_host_python::release_gil;
-use litellm_local_presidio::{AddressIndex, Entry, Scanner, Stream};
+use litellm_local_presidio::{Entry, RuleIndex, Scanner, Stream};
 use pyo3::{exceptions::PyValueError, prelude::*, pybacked::PyBackedStr, types::PyString};
 
 type Alias = (String, String, bool, bool, bool, bool);
@@ -56,13 +56,13 @@ impl PresidioStream {
 
 /// Reusable for both standalone address checks and combined request scans.
 #[pyclass(frozen)]
-pub(crate) struct PresidioAddressIndex(AddressIndex);
+pub(crate) struct PresidioAddressIndex(RuleIndex);
 
 #[pymethods]
 impl PresidioAddressIndex {
     #[new]
     fn new(py: Python<'_>, patterns: Vec<String>) -> PyResult<Self> {
-        release_gil(py, move || AddressIndex::new(patterns))
+        release_gil(py, move || RuleIndex::new(patterns))
             .map(Self)
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
@@ -73,6 +73,15 @@ impl PresidioAddressIndex {
     }
 }
 
+type ScanResult = (
+    &'static str,
+    bool,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
 /// Shared immutable rules. Only language flags and candidate IDs cross back to Python.
 #[pyclass(frozen)]
 pub(crate) struct PresidioScanner(Scanner);
@@ -82,14 +91,26 @@ impl PresidioScanner {
     #[new]
     fn new(
         py: Python<'_>,
-        de: Vec<String>,
-        en: Vec<String>,
+        languages: (Vec<String>, Vec<String>),
         document: String,
+        word_class: String,
         groups: Vec<Vec<String>>,
+        signals: Vec<String>,
+        fallback: Vec<String>,
     ) -> PyResult<Self> {
-        release_gil(py, move || Scanner::new(de, en, &document, groups))
-            .map(Self)
-            .map_err(PyValueError::new_err)
+        release_gil(py, move || {
+            Scanner::new(
+                languages.0,
+                languages.1,
+                &document,
+                &word_class,
+                groups,
+                signals,
+                fallback,
+            )
+        })
+        .map(Self)
+        .map_err(PyValueError::new_err)
     }
 
     fn language(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> (&'static str, bool) {
@@ -102,17 +123,35 @@ impl PresidioScanner {
         release_gil(py, || self.0.credentials(&text))
     }
 
+    fn fallback(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> Vec<usize> {
+        let text = text.to_string_lossy();
+        release_gil(py, || self.0.fallback(&text))
+    }
+
     fn scan(
         &self,
         py: Python<'_>,
         text: &Bound<'_, PyString>,
         addresses: Option<&PresidioAddressIndex>,
-    ) -> (&'static str, bool, Vec<usize>, Vec<usize>) {
+        local: bool,
+    ) -> ScanResult {
         let text = text.to_string_lossy();
         release_gil(py, || {
             let (lang, german) = self.0.language(&text);
             let hits = addresses.map_or_else(Vec::new, |idx| idx.0.matches(&text));
-            (lang, german, hits, self.0.credentials(&text))
+            let fallback = if local {
+                self.0.fallback(&text)
+            } else {
+                Vec::new()
+            };
+            (
+                lang,
+                german,
+                hits,
+                self.0.credentials(&text),
+                self.0.signals(&text),
+                fallback,
+            )
         })
     }
 }

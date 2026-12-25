@@ -3,16 +3,16 @@ use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexSet};
 use std::collections::HashSet;
 
-/// Necessary conditions for each group of address expressions.
-pub struct AddressIndex(RegexSet);
+/// Necessary conditions for a group of rules. Empty patterns match unconditionally.
+pub struct RuleIndex(RegexSet);
 
-impl AddressIndex {
+impl RuleIndex {
     pub fn new(patterns: Vec<String>) -> Result<Self, regex::Error> {
         RegexSet::new(patterns).map(Self)
     }
 
     pub fn matches(&self, text: &str) -> Vec<usize> {
-        if text.contains(['İ', 'ı']) {
+        if text.contains(['İ', 'ı', 'ſ', 'K']) {
             return (0..self.0.len()).collect();
         }
         self.0.matches(text).iter().collect()
@@ -71,6 +71,8 @@ pub struct Scanner {
     words: Regex,
     document: Regex,
     credentials: Credentials,
+    signals: RuleIndex,
+    fallback: RuleIndex,
 }
 
 impl Scanner {
@@ -78,18 +80,23 @@ impl Scanner {
         de: Vec<String>,
         en: Vec<String>,
         document: &str,
+        word_class: &str,
         groups: Vec<Vec<String>>,
+        signals: Vec<String>,
+        fallback: Vec<String>,
     ) -> Result<Self, String> {
         // Python word boundaries include numbers and exclude combining marks.
         let pattern = format!(
-            r"(?:^|[^\p{{L}}\p{{N}}_])(?:(?i:{document})(?:$|[^\p{{L}}\p{{N}}_])|(?:Herrn|Herr|Frau)[ \t]+[A-ZÄÖÜ])"
+            r"(?:^|[^{word_class}])(?:(?i:{document})(?:$|[^{word_class}])|(?:Herrn|Herr|Frau)[ \t]+[A-ZÄÖÜ])"
         );
         Ok(Self {
             de: de.into_iter().collect(),
             en: en.into_iter().collect(),
-            words: Regex::new(r"[\p{L}\p{N}_]+").map_err(|e| e.to_string())?,
+            words: Regex::new(&format!("[{word_class}]+")).map_err(|e| e.to_string())?,
             document: Regex::new(&pattern).map_err(|e| e.to_string())?,
             credentials: Credentials::new(groups).map_err(|e| e.to_string())?,
+            signals: RuleIndex::new(signals).map_err(|e| e.to_string())?,
+            fallback: RuleIndex::new(fallback).map_err(|e| e.to_string())?,
         })
     }
 
@@ -131,6 +138,14 @@ impl Scanner {
         (lang, document || german)
     }
 
+    pub fn signals(&self, text: &str) -> Vec<usize> {
+        self.signals.matches(text)
+    }
+
+    pub fn fallback(&self, text: &str) -> Vec<usize> {
+        self.fallback.matches(text)
+    }
+
     pub fn credentials(&self, text: &str) -> Vec<usize> {
         self.credentials.matches(text)
     }
@@ -157,15 +172,35 @@ mod tests {
     }
 
     #[rstest]
+    #[case::non_ascii_digits("１２３", vec![0, 2])]
+    #[case::overlapping("name 123", vec![0, 1, 2])]
+    #[case::empty("", vec![2])]
+    #[case::case_variants("ı", vec![0, 1, 2])]
+    fn screening(#[case] text: &str, #[case] expected: Vec<usize>) {
+        let index = RuleIndex::new(vec![r"\d{3}".into(), "name".into(), String::new()]).unwrap();
+        assert_eq!(index.matches(text), expected);
+    }
+
+    #[rstest]
     #[case::mixed("中文 der der der", ("zh", true))]
     #[case::tie("der der der the the the", ("en", false))]
     #[case::combining("der der der\u{301}", ("de", true))]
     #[case::numeric("der der der²", ("en", false))]
     #[case::title("Herr A", ("en", true))]
     #[case::document("Steuer-ID", ("en", true))]
+    #[case::runtime_boundary("\u{1c89}Steuer-ID", ("en", true))]
+    #[case::runtime_token("\u{1c89}der der der", ("de", true))]
     fn language(#[case] text: &str, #[case] expected: (&str, bool)) {
-        let scanner =
-            Scanner::new(vec!["der".into()], vec!["the".into()], "steuer-id", vec![]).unwrap();
+        let scanner = Scanner::new(
+            vec!["der".into()],
+            vec!["the".into()],
+            "steuer-id",
+            "A-Za-z0-9_²",
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
         assert_eq!(scanner.language(text), expected);
     }
 }

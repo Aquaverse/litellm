@@ -7,9 +7,10 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -17,8 +18,10 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum
 from functools import cache
 from itertools import chain, product
+from types import MappingProxyType
 from typing import Final, NamedTuple, Protocol, TypeAlias
 
 import httpx
@@ -68,9 +71,12 @@ from .person_rules import (
     CHINESE_NAME_PATTERNS,
     CJK_CHAR_RE,
     DE_ADDRESS_VERBS,
+    DE_LATIN_CONTEXT_TRIGGER,
     DE_PERSON_PATTERNS,
+    LATIN_CONTEXT_TRIGGER,
     LATIN_NAMEISH_RE,
     ORG_DESIGNATOR_RE,
+    ZH_LATIN_CONTEXT_TRIGGER,
     clean_latin_person_span,
     extend_cjk_name_left,
     extend_latin_name_right,
@@ -406,13 +412,19 @@ _IBAN_LABEL: Final = re.compile(r"\bIBAN[ \t]*[:：=#]?[ \t]*[a-zäöüß]{0,32}
 _STRUCTURED_IBAN: Final = re.compile(
     r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?(?![A-Z0-9])"
 )
-_FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
-    ("US_SSN", _US_SSN_SHAPE_RE, 0),
-    ("US_SSN", re.compile(r"(?i)(?:\bssn\b|social security number|社会安全号码)\s*[:：#]?\s*(\d{9})(?!\d)"), 1),
+_FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int, str], ...]] = (
+    ("US_SSN", _US_SSN_SHAPE_RE, 0, r"\d{4}"),
+    (
+        "US_SSN",
+        re.compile(r"(?i)(?:\bssn\b|social security number|社会安全号码)\s*[:：#]?\s*(\d{9})(?!\d)"),
+        1,
+        r"\d{6}",
+    ),
     (
         "US_PASSPORT",
         re.compile(r"(?i)(?:\bpassport(?:\s+(?:number|no\.?))?|护照(?:号码|号)?)\s*[:：#]?\s*([A-Z]?\d{8,9})(?!\w)"),
         1,
+        r"\d{6}",
     ),
     (
         "US_DRIVER_LICENSE",
@@ -421,17 +433,24 @@ _FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...
             r"\s*[:：#]?\s*((?=[A-Z0-9]*\d)[A-Z0-9]{5,18})(?!\w)"
         ),
         1,
+        r"(?i:driver)|驾照|驾驶证",
     ),
-    ("IP_ADDRESS", re.compile(r"(?<![\w:])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w:])"), 0),
+    ("IP_ADDRESS", re.compile(r"(?<![\w:])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w:])"), 0, r"\d\.\d"),
     (
         "IP_ADDRESS",
         re.compile(r"(?<![\w:])(?:[A-Fa-f0-9]{0,4}:){2,7}[A-Fa-f0-9:.]{0,39}(?:/\d{1,3})?(?![\w:])"),
         0,
+        r":[a-fA-F0-9]{0,4}:",
     ),
-    ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}\b"), 0),
-    ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}\b"), 0),
-    ("URL", re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"'，。；、！？）]+"), 0),
-    ("IBAN_CODE", _STRUCTURED_IBAN, 0),
+    (
+        "MAC_ADDRESS",
+        re.compile(r"(?i)\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}\b"),
+        0,
+        r"[0-9a-fA-F]{2}[:-][0-9a-fA-F]{2}[:-]",
+    ),
+    ("MAC_ADDRESS", re.compile(r"(?i)\b[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}\b"), 0, r"[0-9a-fA-F]{4}\."),
+    ("URL", re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"'，。；、！？）]+"), 0, r"(?i:https?://|www\.)"),
+    ("IBAN_CODE", _STRUCTURED_IBAN, 0, r"[A-Z]{2}\d\d"),
 )
 _DE_DOCUMENT_ENTITIES: Final[frozenset[str]] = frozenset({"DE_TAX_ID"})
 
@@ -550,13 +569,24 @@ def _catalog_patterns(
 _CATALOG_PATTERNS: Final = tuple(_catalog_patterns(depth) for depth in range(3))
 
 
+def _word_ranges() -> Iterator[str]:
+    """Build the running interpreter's word class once, in bounded chunks."""
+    chunk_size: Final = 8192
+    for start in range(0, sys.maxunicode + 1, chunk_size):
+        block = "".join(map(chr, range(start, min(start + chunk_size, sys.maxunicode + 1))))
+        for match in re.finditer(r"\w+", block):
+            yield f"{block[match.start()]}-{block[match.end() - 1]}"
+
+
 @cache
 def _scanner() -> _rust.PresidioScanner:
     return _rust.PresidioScanner(
-        _DE_LANGUAGE_HINTS.split("|"),
-        _EN_LANGUAGE_HINTS.split("|"),
+        (_DE_LANGUAGE_HINTS.split("|"), _EN_LANGUAGE_HINTS.split("|")),
         _DE_DOCUMENT_HINTS,
+        "".join(_word_ranges()),
         tuple(rule.cues for rule in _SECRET_RULES),
+        tuple(signal.value for signal in _SIGNALS),
+        tuple(cue for _, _, _, cue in _FALLBACK_SPECS) + tuple(cue for _, _, _, cue in _FALLBACK_STRUCTURED_PATTERNS),
     )
 
 
@@ -1084,21 +1114,48 @@ _NAME_LINE: Final = re.compile(
 )
 
 
-class RegexFallbackAnalyzer:
-    """Pure-Python pattern analyzer used when presidio_analyzer/SpaCy is absent or for deterministic unit tests."""
+class _Signal(Enum):
+    """Necessary conditions only. The original patterns still produce all spans."""
 
-    def __init__(self) -> None:
-        self._specs: Final[tuple[tuple[str, PatternSpec, int], ...]] = (
-            ("PHONE_NUMBER", PHONE_PATTERN, 0),
-            ("EMAIL_ADDRESS", EMAIL_PATTERN, 0),
-            ("CN_ID_CARD", CN_ID_PATTERN, 0),
-            ("DE_TAX_ID", DE_TAX_ID_PATTERN, 0),
-            ("DE_SV_NUMBER", DE_SV_NUMBER_PATTERN, 0),
-            ("DE_BIRTHDATE", DE_BIRTHDATE_PATTERN, 0),
-            ("IBAN_CODE", DE_IBAN_PATTERN, re.IGNORECASE),
-            *(("PERSON", spec, 0) for spec in CHINESE_NAME_PATTERNS),
-            *(("PERSON", spec, 0) for spec in DE_PERSON_PATTERNS),
-        )
+    IDENTIFIER = r"(?i:bank|driv|steuer|versicherungsnummer|sv[ -]?n|iban)|[A-Z]{2}\d\d"
+    CHINESE_NAME = r"我叫|我是|本人叫|寄给|姓|联|收|负|客户|患者|员工|通知|先生|女士|(?i:contact|full_name|user|name)"
+    NAME_LINE = "(?m)" + _NAME_LINE.pattern
+    PHONE = r"\d{3}|\+"
+    CN_ID = r"\d{6}"
+    SUPPLEMENT = (
+        r"我叫|本人叫|请通知|请联系|先生|女士|[和与及]|公司名称|单位名称|工作单位|所属公司|供职于|任职于|就职于|我在"
+    )
+    LATIN_NAME = LATIN_CONTEXT_TRIGGER
+    ZH_LATIN_NAME = ZH_LATIN_CONTEXT_TRIGGER
+    DE_LATIN_NAME = DE_LATIN_CONTEXT_TRIGGER
+
+
+_SIGNALS: Final = tuple(_Signal)
+_PERSON_CUES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "chinese_name_after_wo_shi": "我是",
+        "chinese_name_after_wo_jiao": "我叫",
+        "chinese_name_after_xing_ming": "姓名|本人叫|联系|用户|同事|朋友|通知",
+        "chinese_name_after_label": "姓名|联系人|收件人|负责人|客户|患者|员工",
+        "chinese_name_before_title": "先生|女士|老师|博士|教授|主任|经理",
+        "de_person_after_title": "Herr|Frau",
+        "de_person_after_label": "Name:|Mitarbeiter:|Angestellter:",
+    }
+)
+_FALLBACK_SPECS: Final[tuple[tuple[str, PatternSpec, int, str], ...]] = (
+    ("PHONE_NUMBER", PHONE_PATTERN, 0, r"\d{3}|\+"),
+    ("EMAIL_ADDRESS", EMAIL_PATTERN, 0, "@"),
+    ("CN_ID_CARD", CN_ID_PATTERN, 0, r"\d{6}"),
+    ("DE_TAX_ID", DE_TAX_ID_PATTERN, 0, r"\d{6}"),
+    ("DE_SV_NUMBER", DE_SV_NUMBER_PATTERN, 0, r"\d{6}"),
+    ("DE_BIRTHDATE", DE_BIRTHDATE_PATTERN, 0, "Geburtsdatum"),
+    ("IBAN_CODE", DE_IBAN_PATTERN, re.IGNORECASE, r"(?i:DE)\d\d"),
+    *(("PERSON", spec, 0, _PERSON_CUES.get(spec.name, "")) for spec in (*CHINESE_NAME_PATTERNS, *DE_PERSON_PATTERNS)),
+)
+
+
+class RegexFallbackAnalyzer:
+    """Pattern analyzer for environments without presidio_analyzer or spaCy."""
 
     def analyze(
         self,
@@ -1108,9 +1165,16 @@ class RegexFallbackAnalyzer:
         score_threshold: float,
         entities: list[str],  # mutable-ok: matches AnalyzerProtocol signature
     ) -> Sequence[RecognizerResultProtocol]:
+        return self.analyze_candidates(text, score_threshold, entities, _scanner().fallback(text))
+
+    def analyze_candidates(
+        self, text: str, score_threshold: float, entities: Sequence[str], candidates: Sequence[int]
+    ) -> tuple[DetectedEntity, ...]:
         allowed: Final = frozenset(entities)
         found: Final[list[DetectedEntity]] = []  # mutable-ok: local accumulator
-        for entity_type, spec, flags in self._specs:
+        split: Final = bisect_left(candidates, len(_FALLBACK_SPECS))
+        for index in candidates[:split]:
+            entity_type, spec, flags, _ = _FALLBACK_SPECS[index]
             if entity_type not in allowed or spec.score < score_threshold:
                 continue
             for match in re.finditer(spec.regex, text, flags):
@@ -1124,7 +1188,8 @@ class RegexFallbackAnalyzer:
                             context_validated=(entity_type == "PERSON"),
                         )
                     )
-        for entity_type, pattern, group in _FALLBACK_STRUCTURED_PATTERNS:
+        for index in candidates[split:]:
+            entity_type, pattern, group, _ = _FALLBACK_STRUCTURED_PATTERNS[index - len(_FALLBACK_SPECS)]
             if entity_type not in allowed or score_threshold > 0.85:
                 continue
             for match in pattern.finditer(text):
@@ -1136,7 +1201,6 @@ class RegexFallbackAnalyzer:
                 end = start + len(value)
                 if end > start and _valid_fallback_structured_value(entity_type, value):
                     found.append(DetectedEntity(start, end, entity_type, 0.85))
-        _ = language
         return tuple(found)
 
 
@@ -1965,31 +2029,61 @@ def _supplement_contacts(
             yield DetectedEntity(start, end, "ORGANIZATION", 0.95, context_validated=True)
 
 
+def _phone_candidates(text: str, *, is_remote: bool) -> Iterator[DetectedEntity]:
+    for match in _LABELED_MOBILE_RE.finditer(text):
+        yield DetectedEntity(*match.span(1), "PHONE_NUMBER", 1.0)
+    if is_remote:
+        for match in re.finditer(rf"(?<!\d)(?=[+018]){_CN_CONTACT_MOBILE}", text):
+            yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
+        for match in _LABELED_PHONE.finditer(text):
+            yield DetectedEntity(*match.span(1), "PHONE_NUMBER", PHONE_PATTERN.score)
+
+
 def _local_contact_candidates(
-    text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool
+    text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool, signals: frozenset[_Signal]
 ) -> Iterator[DetectedEntity]:
-    yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
+    if _Signal.IDENTIFIER in signals:
+        yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
     if "PERSON" in cfg.entities:
-        yield from find_contextual_chinese_names(text)
-        if name_lines:
+        if _Signal.CHINESE_NAME in signals:
+            yield from find_contextual_chinese_names(text)
+        if name_lines and _Signal.NAME_LINE in signals:
             for match in _NAME_LINE.finditer(text):
                 yield DetectedEntity(*match.span(1), "PERSON", 0.85)
-    if "PHONE_NUMBER" in cfg.entities:
-        for match in _LABELED_MOBILE_RE.finditer(text):
-            yield DetectedEntity(*match.span(1), "PHONE_NUMBER", 1.0)
-        if is_remote:
-            for match in re.finditer(rf"(?<!\d)(?=[+018]){_CN_CONTACT_MOBILE}", text):
-                yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
-            for match in _LABELED_PHONE.finditer(text):
-                yield DetectedEntity(*match.span(1), "PHONE_NUMBER", PHONE_PATTERN.score)
+    if _Signal.PHONE in signals and "PHONE_NUMBER" in cfg.entities:
+        yield from _phone_candidates(text, is_remote=is_remote)
     if not is_remote:
         return
     if "EMAIL_ADDRESS" in cfg.entities and "@" in text and CJK_CHAR_RE.search(text):
         for match in re.finditer(EMAIL_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
-    if cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:
+    if _Signal.CN_ID in signals and cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:
         for match in re.finditer(CN_ID_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "CN_ID_CARD", CN_ID_PATTERN.score)
+
+
+def _analyze_pass(
+    engine: AnalyzerProtocol,
+    text: str,
+    language: str,
+    entities: list[str],  # mutable-ok: AnalyzerProtocol signature requires list[str]
+    analysis: OnnxAnalysis | None,
+    fallback: Sequence[int],
+) -> Sequence[RecognizerResultProtocol]:
+    try:
+        if type(engine) is RegexFallbackAnalyzer:
+            return engine.analyze_candidates(text, 0.35, entities, fallback)
+        if isinstance(engine, RemotePresidioOnnxAnalyzer):
+            return engine.analyze(
+                text=text, language=language, score_threshold=0.35, entities=entities, analysis=analysis
+            )
+        return engine.analyze(text=text, language=language, score_threshold=0.35, entities=entities)
+    except DetectorExecutionError:
+        raise
+    except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+        raise DetectorExecutionError(str(exc), code="detector_timeout", detector="presidio") from exc
+    except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
+        raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="presidio") from exc
 
 
 class PiiDetector:
@@ -2335,16 +2429,17 @@ class PiiDetector:
         self, text: str, analysis: OnnxAnalysis | None, *, managed: bool = False
     ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
-        detected_lang, german_doc, addresses, credentials = _scanner().scan(
-            text, address_index() if cfg.detect_address else None
+        engine: Final = self._get_analyzer()
+        detected_lang, german_doc, addresses, credentials, signal_ids, fallback = _scanner().scan(
+            text, address_index() if cfg.detect_address else None, type(engine) is RegexFallbackAnalyzer
         )
+        signals: Final = frozenset(_SIGNALS[i] for i in signal_ids)
         lang: Final = "de" if german_doc and detected_lang == "en" else detected_lang
         german_person: Final = german_doc and cfg.detect_de_person
         primary_lang: Final = analyzer_language(lang)
         run_en_second: Final = (
             cfg.mixed_script_analysis and primary_lang == "zh" and bool(LATIN_NAMEISH_RE.search(text))
         )
-        engine: Final = self._get_analyzer()
         analyzer_langs: Final = (
             ("auto",)
             if isinstance(engine, RemotePresidioOnnxAnalyzer)
@@ -2353,23 +2448,12 @@ class PiiDetector:
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
         is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
         onnx: Final = (analysis or OnnxAnalysis()) if is_remote_engine else None
-        collected.extend(_local_contact_candidates(text, cfg, name_lines=managed, is_remote=is_remote_engine))
+        collected.extend(
+            _local_contact_candidates(text, cfg, name_lines=managed, is_remote=is_remote_engine, signals=signals)
+        )
         entities_arg: Final = _analyzer_entities(cfg, is_remote=is_remote_engine)
         for index, a_lang in enumerate(analyzer_langs):
-            try:
-                part = (
-                    engine.analyze(
-                        text=text, language=a_lang, score_threshold=0.35, entities=entities_arg, analysis=onnx
-                    )
-                    if isinstance(engine, RemotePresidioOnnxAnalyzer)
-                    else engine.analyze(text=text, language=a_lang, score_threshold=0.35, entities=entities_arg)
-                )
-            except DetectorExecutionError:
-                raise
-            except (httpx.TimeoutException, LiteLLMTimeout) as exc:
-                raise DetectorExecutionError(str(exc), code="detector_timeout", detector="presidio") from exc
-            except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
-                raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="presidio") from exc
+            part = _analyze_pass(engine, text, a_lang, entities_arg, onnx, fallback)
             if index:
                 collected.extend(r for r in part if not CJK_CHAR_RE.search(text[r.start : r.end]))
             else:
@@ -2378,18 +2462,27 @@ class PiiDetector:
         if onnx and managed and CJK_CHAR_RE.search(text):
             rows: Final = onnx.cached if onnx.cached is not None else onnx.completed
             if rows is not None:
-                onnx.supplements = tuple(_supplement_contacts(text, rows, cfg))
+                onnx.supplements = tuple(_supplement_contacts(text, rows, cfg)) if _Signal.SUPPLEMENT in signals else ()
                 collected.extend(onnx.supplements)
         restored_names: Final = (r for r in (onnx.supplements if onnx else ()) if r.entity_type == "PERSON")
         completed_names: Final = frozenset(chain.from_iterable(range(r.start, r.end) for r in restored_names))
         excluded_words: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
         deduped: Final = _dedupe_entities(fix_misclassified_entities(collected, text, self._gender_detector))
-        contextual: Final = find_contextual_single_latin_names(
-            text,
-            allow_zh=cfg.mixed_script_analysis and primary_lang == "zh",
-            allow_de=german_person,
-            excluded_words=excluded_words,
-            detector=self._gender_detector,
+        allow_zh: Final = cfg.mixed_script_analysis and primary_lang == "zh"
+        contextual: Final = (
+            find_contextual_single_latin_names(
+                text,
+                allow_zh=allow_zh,
+                allow_de=german_person,
+                excluded_words=excluded_words,
+                detector=self._gender_detector,
+            )
+            if (
+                _Signal.LATIN_NAME in signals
+                or (allow_zh and _Signal.ZH_LATIN_NAME in signals)
+                or (german_person and _Signal.DE_LATIN_NAME in signals)
+            )
+            else ()
         )
         with_de_names: Final = (
             (*deduped, *contextual, *find_de_names(text, enabled=cfg.detect_de_person))

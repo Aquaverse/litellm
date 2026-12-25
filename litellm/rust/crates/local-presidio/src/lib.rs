@@ -1,6 +1,6 @@
 //! Local request screening and request-scoped streaming restoration.
 mod scanner;
-pub use scanner::{AddressIndex, Scanner};
+pub use scanner::{RuleIndex, Scanner};
 mod aliases;
 mod hold;
 mod numbers;
