@@ -321,6 +321,7 @@ class Protection:
     privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
 
     block_reasons: tuple[BlockReason, ...] = ()
+    allow_message_logging: bool = False
 
     def block_error(self) -> HTTPException:
         reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
@@ -1342,4 +1343,12 @@ def protect(
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
         notice=notice,
         privacy_notice=privacy_notice,
+        allow_message_logging=(
+            not tier.no_retention
+            and policy.enabled("body", prefs)
+            and (
+                policy.enabled("attachment", prefs)
+                or not any(source == "attachment" or DESKTOP_FILE_RE.search(text) for source, text in parts)
+            )
+        ),
     )

@@ -991,7 +991,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
             local_only=constraints.local_only,
             has_external_model_provider=(self._model_provider is not None),
         )
-        if not cfg.retain_business_payload_in_logs or cfg.attachment_vision:
+        managed: Final = managed_privacy_applied(data.get("litellm_call_id"))
+        suppress_payload: Final = (
+            constraints.no_retention if managed else not cfg.retain_business_payload_in_logs or cfg.attachment_vision
+        )
+        if suppress_payload:
             _ensure_no_payload_logging_controls(data)
         if constraints.no_retention:
             _ensure_no_retention_cache_controls(data)
@@ -1007,7 +1011,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             else None
         )
         opted_out: Final = choices == (False, False) or not self._pii_replace_enabled(data)
-        managed: Final = managed_privacy_applied(data.get("litellm_call_id"))
         bypass: Final = not policy.enabled and (managed or opted_out)
         if (managed and cfg.attachment_vision) or bypass:
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()

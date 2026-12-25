@@ -2213,6 +2213,7 @@ def _managed_reply(
         checked.tools,
         tool_restore=checked.protected.tool_restore,
         privacy_notice=checked.protected.privacy_notice,
+        allow_message_logging=checked.protected.allow_message_logging,
     )
     protected: Final = managed.messages[-1].content
     assert isinstance(protected, str)
@@ -2245,6 +2246,123 @@ async def _managed_deltas(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store", [True, False])
+@pytest.mark.parametrize("with_guardrail", [False, True])
+@pytest.mark.parametrize("ledger", [False, True])
+async def test_managed_spend_logs_keep_only_the_provider_exchange(
+    monkeypatch: pytest.MonkeyPatch, store: bool, with_guardrail: bool, ledger: bool
+) -> None:
+    import json
+    from datetime import datetime, timezone
+
+    import litellm
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import LocalPresidioGuardrail
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.types.utils import ModelResponse
+
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"store_prompts_in_spend_logs": store, "use_spend_logs_ledger": ledger}
+    )
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    email: Final = "reader@example.org"
+    managed, alias = _managed_reply(email, key="active", ui=True, show=True)
+    body: Final = {**managed.sanitized(), "litellm_call_id": managed.call_id}
+    if with_guardrail:
+        with gateway_placeholders((), managed_call=managed.call_id):
+            await LocalPresidioGuardrail().async_pre_call_hook(data=body)
+    reply: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": alias}}])
+    assert (await managed.restored(reply)).choices[0].message.content == email
+    deltas: Final = await _managed_deltas(managed, ({"content": alias[:4]}, {"content": alias[4:]}), "stop")
+    assert "".join(delta.content or "" for delta in deltas) == email
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": managed.model,
+            "litellm_params": {"metadata": body["metadata"], "proxy_server_request": {"body": body}},
+            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(body),
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "model_map_information": None,
+                "response": reply.model_dump(),
+                "metadata": {},
+            },
+        },
+        response_obj=reply,
+        start_time=now,
+        end_time=now,
+    )
+    request: Final = json.loads(row["proxy_server_request"])
+    response: Final = json.loads(row["response"])
+    assert email not in str(row) and "privacy_notice" not in str(row)
+    if store:
+        assert alias in request["messages"][-1]["content"]
+        assert response["choices"][0]["message"]["content"] == alias
+    else:
+        assert (request, response) == ({}, {})
+
+
+@pytest.mark.parametrize(
+    ("source", "text", "body", "attachment", "allowed"),
+    [
+        ("body", "reader@example.org", False, True, False),
+        ("attachment", "reader@example.org", True, False, False),
+        ("body", '<file name="office.txt">reader@example.org</file>', True, False, False),
+        ("body", "Nothing private", True, False, True),
+        ("attachment", "reader@example.org", True, True, True),
+    ],
+)
+def test_managed_message_logging_requires_protection_for_the_supplied_sources(
+    source: Source, text: str, body: bool, attachment: bool, allowed: bool
+) -> None:
+    prefs: Final = Preferences(body_opt_in=body, attachment_opt_in=attachment)
+    protected: Final = protect(((source, text),), Privacy(), prefs)
+    assert protected.allow_message_logging is allowed
+    assert not allowed or "reader@example.org" not in str(protected.texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "redact"),
+    [
+        ({}, False),
+        ({"no_retention": True}, True),
+        ({"privacy_policy": {"retention_policy": "no_retention"}}, True),
+        ({"turn_off_message_logging": True}, True),
+        ({"turn_off_message_logging": False, "requester_metadata": {"no_retention": True}}, True),
+    ],
+)
+async def test_managed_admission_respects_stricter_request_privacy(
+    monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, object], redact: bool
+) -> None:
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    chat: Final = Chat.model_validate(
+        {
+            "model": "demo",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "mail@example.org"}],
+            "metadata": metadata,
+        }
+    )
+    managed: Final = await gateway_runtime.admit(
+        _admission_store(None, [], monkeypatch), "org", "bound", chat, "context"
+    )
+    params: Final = initialize_standard_callback_dynamic_params(dict(managed.sanitized()))
+    assert should_redact_message_logging({"standard_callback_dynamic_params": params}) is redact
+
+
+@pytest.mark.asyncio
 async def test_count_only_reply_has_no_replacement_log() -> None:
     from litellm.types.utils import ModelResponse
 
@@ -2265,6 +2383,7 @@ async def test_count_only_reply_has_no_replacement_log() -> None:
 async def test_private_replacements_require_opt_in_and_authorization(show: bool, ui: bool, key: str) -> None:
     import json
     from collections.abc import AsyncGenerator
+
     from litellm.types.utils import ModelResponse
 
     email: Final = "reader@example.org"
