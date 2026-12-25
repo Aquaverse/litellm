@@ -24,7 +24,7 @@ from litellm.rust_bridge import _rust
 
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
-from .attachment_vision import Page, prepare_pages, restrict_external
+from .attachment_vision import Page, ocr_credentials, prepare_pages, restrict_external
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses, tool_analyses
 from .config import LocalPresidioConfig
 from .dual_check import enforce_local_only_boundaries
@@ -284,7 +284,8 @@ BlockReason: TypeAlias = tuple[Source, Category]
 class PrivacyBlocked(HTTPException):
     def __init__(self, reasons: tuple[BlockReason, ...]) -> None:
         super().__init__(403, "privacy_blocked")
-        entries: Final = [{"source": src, "category": cat} for src, cat in dict.fromkeys(reasons)]
+        self.reasons: Final = tuple(dict.fromkeys(reasons))
+        entries: Final = [{"source": src, "category": cat} for src, cat in self.reasons]
         self.provider_specific_fields: Final = {"privacy_block": {"reasons": entries}}
 
 
@@ -865,7 +866,7 @@ def _scan(
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
     secrets: Final = {
-        text: tuple(iter_execution_secret_candidates(text))
+        text: ocr_credentials(text) if text in context.ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
     matches_by_key: Final = {
@@ -1163,14 +1164,14 @@ def managed_pages(
 
     blocked: Final[dict[Category, None]] = {}  # mutable-ok: collect local OCR categories across pages
 
-    def reject_blocked_pages() -> None:
-        if blocked:
-            raise PrivacyBlocked(tuple(("attachment", category) for category in blocked))
+    def reject_blocked_pages(kinds: tuple[str, ...]) -> None:
+        # Never send credentials to vision, even when the text policy allows masking or opt-out.
+        if kinds or blocked:
+            categories: Final[tuple[Category, ...]] = tuple(_CREDENTIALS.get(kind, "SECRET") for kind in kinds)
+            raise PrivacyBlocked(tuple(("attachment", category) for category in (*categories, *blocked)))
 
     def check(text: str) -> tuple[SpanTuple, ...]:
-        hits: Final = _matches(
-            text, policy, enabled, terms, tuple(iter_execution_secret_candidates(text)), ((0, len(text)),)
-        )
+        hits: Final = _matches(text, policy, enabled, terms, (), ((0, len(text)),))
         for hit in hits:
             if hit.action == "block":
                 blocked[hit.category] = None
@@ -1188,8 +1189,8 @@ def managed_pages(
             deadline=deadline,
             before_classify=reject_blocked_pages,
         )
-    except PrivacyBlocked:
-        return (), tuple(blocked)
+    except PrivacyBlocked as exc:
+        return (), tuple(category for _, category in exc.reasons)
     return pages, ()
 
 

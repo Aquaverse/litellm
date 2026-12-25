@@ -1253,12 +1253,12 @@ async def test_managed_image_reaches_the_model_with_only_the_required_ocr_passes
 
     def read(_: object) -> tuple[OcrLine, ...]:
         scans.append(1)
-        return ()
+        return (OcrLine("public", [(0, 6, (40, 50, 100, 72))]),)
 
     monkeypatch.setattr(gateway_files, "local_ocr", lambda: gateway_files.LocalOCR(read))
     picture: Final[dict[str, object]] = {
         "type": "image_url",
-        "image_url": {"url": _picture_url(text=""), "detail": "auto"},
+        "image_url": {"url": _picture_url(text="public"), "detail": "auto"},
     }
     policy: Final = Privacy(
         scope="attachments" if forced else "user",
@@ -2869,3 +2869,21 @@ def test_mixed_keyword_modes_keep_rule_order_and_source_offsets_across_fields() 
         "[REDACTED] notes. " * 12 + "[REDACTED] [REDACTED] code [REDACTED] xHR",
         "😀[REDACTED] [REDACTED] code",
     )
+
+
+@pytest.mark.parametrize("text", ["passwo rd=" + "sample", " ", ""])
+def test_local_image_preflight_handles_split_labels_and_empty_ocr(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    lines: Final = (OcrLine(text, [(0, len(text), (40, 50, 250, 72))]),) if text else ()
+    ocr: Final = gateway_files.LocalOCR(lambda _: lines)
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    parts: Final[list[dict[str, object]]] = [{"type": "image_url", "image_url": {"url": _picture_url()}}]
+    if not text.strip():
+        with pytest.raises(HTTPException, match="no_image_text"):
+            _checked_image(Privacy(), parts)
+        return
+    result: Final = _checked_image(Privacy(), parts)
+    assert result.protected.blocked and not result.messages
+    assert result.protected.block_reasons == (("attachment", "SECRET"),)
