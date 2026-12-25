@@ -706,6 +706,8 @@ async def admit(
         )
         await record(db, entry)
     if reason:
+        if reason == "privacy_blocked":
+            raise protected.block_error()
         if reason == "input_limit":
             raise HTTPException(422, reason)
         raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason)

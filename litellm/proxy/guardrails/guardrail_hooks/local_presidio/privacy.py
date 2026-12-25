@@ -277,6 +277,12 @@ class Privacy(PrivacyRules):
         return "mask" if action == "replace" else action
 
 
+class PrivacyBlocked(HTTPException):
+    def __init__(self, source: Source, category: Category) -> None:
+        super().__init__(403, "privacy_blocked")
+        self.provider_specific_fields: Final = {"privacy_block": {"source": source, "category": category}}
+
+
 class Hit(Contract):
     source: Source
     category: Category
@@ -308,6 +314,12 @@ class Protection:
     tool_restore: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
     notice: str = field(default="", repr=False)
     privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
+
+    def block_error(self) -> HTTPException:
+        if not self.hits:
+            return HTTPException(403, "privacy_blocked")
+        first: Final = self.hits[0]
+        return PrivacyBlocked(first.source, first.category)
 
     def can_restore_phone_tail(self) -> bool:
         replaced: Final = frozenset(h.category for h in self.hits if h.action == "replace")
@@ -1093,8 +1105,9 @@ def managed_pages(
         hits: Final = _matches(
             text, policy, enabled, terms, tuple(iter_execution_secret_candidates(text)), ((0, len(text)),)
         )
-        if any(m.action == "block" for m in hits):
-            raise HTTPException(403, "privacy_blocked")
+        for hit in hits:
+            if hit.action == "block":
+                raise PrivacyBlocked("attachment", hit.category)
         return ()
 
     constraints: Final = extract_privacy_constraints({"metadata": metadata or {}}, cfg)

@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
@@ -324,8 +325,10 @@ def test_mandatory_managed_policy_on_image(monkeypatch: pytest.MonkeyPatch, acti
     with respx.mock(assert_all_called=False) as provider:
         route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
         if action == "block":
-            with pytest.raises(HTTPException, match="privacy_blocked"):
+            with pytest.raises(HTTPException, match="privacy_blocked") as denial:
                 _checked(request, policy)
+            failure: Final = proxy_exception_from_http_exception(denial.value, {})
+            assert failure.provider_specific_fields == {"privacy_block": {"source": "attachment", "category": "PHONE"}}
             assert not route.calls
         else:
             checked = _checked(request, policy)
