@@ -4868,6 +4868,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-local-presidio"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex 0.19.2",
+ "indexmap 2.14.2",
+ "regex",
+ "rstest",
+ "serde_json",
+]
+
+[[package]]
 name = "litellm-model-catalog"
 version = "0.1.0"
 dependencies = [
@@ -4968,6 +4979,7 @@ dependencies = [
  "litellm-inference-transcription",
  "litellm-llms",
  "litellm-llms-types",
+ "litellm-local-presidio",
  "litellm-model-catalog",
  "litellm-model-catalog-refresh",
  "litellm-python-compat",

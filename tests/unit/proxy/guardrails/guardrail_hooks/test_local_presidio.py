@@ -4135,3 +4135,32 @@ async def test_packed_dialogue_rechecks_ambiguous_rows_and_keeps_tool_cache_sepa
             data={"session_id": "chat", "messages": [{"role": "tool", "tool_call_id": "read", "content": fourth}]},
         )
         assert sent == [fourth]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allow_first", "expected"), [(True, "尾号 0145"), (False, "替代 0123")])
+async def test_stream_tail_cue_uses_only_authorized_output(allow_first: bool, expected: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    decisions: Final = iter((allow_first, True))
+
+    async def allowed() -> bool:
+        return next(decisions)
+
+    async def source() -> AsyncGenerator[str, None]:
+        for text in ("替代 ", "01", "23"):
+            yield "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    frames: Final = [
+        frame
+        async for frame in restore_stream(
+            source(),
+            restore={"替代": "尾号", "+12025550123": "+12025550145"},
+            tool_restore={},
+            phone_tail_requested=False,
+            allowed=allowed,
+        )
+    ]
+    assert frames[-1] == "data: [DONE]\n\n"
+    assert "".join(json.loads(frame[5:])["choices"][0]["delta"]["content"] for frame in frames[:-1]) == expected
