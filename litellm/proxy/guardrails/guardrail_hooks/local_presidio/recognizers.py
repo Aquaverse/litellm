@@ -17,8 +17,9 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cache
 from itertools import chain, product
-from typing import Final, Protocol, TypeAlias
+from typing import Final, NamedTuple, Protocol, TypeAlias
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -28,8 +29,9 @@ from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.rust_bridge import _rust
 
-from .address_rules import find_addresses, is_non_address_word, trim_address_span
+from .address_rules import address_index, is_non_address_word, iter_address_matches, trim_address_span
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .config import (
     DEFAULT_PII_ENTITIES,
@@ -216,15 +218,29 @@ _TOKEN_FIELD: Final = (
 _ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
 _OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
 _CREDENTIAL_FIELDS: Final = (
-    ("LOGIN_ACCOUNT", r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account"),
-    ("PUBLIC_KEY", r"公钥|public[ _-]?key"),
-    ("PRIVATE_KEY", r"私钥|private[ _-]?key"),
-    ("PASSWORD", rf"密码|口令|pgpassword|{_ENV_PREFIX}(?:password|passwd|pwd|(?:db|mysql|postgres|redis)[_-]pass)"),
-    ("API_KEY", rf"密钥|{_ENV_PREFIX}(?:api[ _-]?key|access[ _-]?key|client[ _-]?secret)"),
-    ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})"),
+    (
+        "LOGIN_ACCOUNT",
+        r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account",
+        ("账", "帐", "用户名", "登录名", "user", "login", "account"),
+    ),
+    ("PUBLIC_KEY", r"公钥|public[ _-]?key", ("公钥", "public")),
+    ("PRIVATE_KEY", r"私钥|private[ _-]?key", ("私钥", "private")),
+    (
+        "PASSWORD",
+        rf"密码|口令|pgpassword|{_ENV_PREFIX}(?:password|passwd|pwd|(?:db|mysql|postgres|redis)[_-]pass)",
+        ("密码", "口令", "pass", "pwd"),
+    ),
+    (
+        "API_KEY",
+        rf"密钥|{_ENV_PREFIX}(?:api[ _-]?key|access[ _-]?key|client[ _-]?secret)",
+        ("密钥", "api", "access", "client"),
+    ),
+    ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})", ("token", "secret", "令牌")),
 )
 CREDENTIAL_FIELD_RE: Final = re.compile(
-    "|".join(f"(?P<{kind}>{expr})" for kind, expr in (*_CREDENTIAL_FIELDS, ("OTP", rf"{_ZH_OTP_FIELD}|{_OTP_FIELD}"))),
+    "|".join(
+        f"(?P<{kind}>{expr})" for kind, expr, _ in (*_CREDENTIAL_FIELDS, ("OTP", rf"{_ZH_OTP_FIELD}|{_OTP_FIELD}", ()))
+    ),
     re.I,
 )
 _CREDENTIAL_VALUE: Final = (
@@ -232,8 +248,20 @@ _CREDENTIAL_VALUE: Final = (
     r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
 )
 _PASSWORD_CONTINUATION: Final = re.compile(r"(?:[ \t]+(?![^\s,，;；。:：=]+[ \t]*[:：=])[^\s,，;；。]+)+")
+_OTP_CUES: Final = ("otp", "one", "verification")
+
+
+class _SecretRule(NamedTuple):
+    """Every match must contain at least one cue. Leave cues empty to always run the rule."""
+
+    entity_type: str
+    pattern: re.Pattern[str]
+    group: int
+    cues: tuple[str, ...] = ()
+
+
 _PEM_PATTERNS: Final = tuple(
-    (
+    _SecretRule(
         f"{kind}_KEY",
         re.compile(
             rf"{_PEM_HEADER}(?P<label>(?: [A-Z0-9]+)* {kind} KEY){_PEM_DASHES}"
@@ -241,28 +269,36 @@ _PEM_PATTERNS: Final = tuple(
             re.DOTALL,
         ),
         0,
+        (_PEM_HEADER,),
     )
     for kind in ("PRIVATE", "PUBLIC")
 )
 
-EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] = (
+_SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
     *_PEM_PATTERNS,
     *(
-        (kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_CREDENTIAL_VALUE}", re.I), 1)
-        for kind, expr in _CREDENTIAL_FIELDS
+        _SecretRule(kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_CREDENTIAL_VALUE}", re.I), 1, cues)
+        for kind, expr, cues in _CREDENTIAL_FIELDS
     ),
-    (
+    _SecretRule(
         "PUBLIC_KEY",
         re.compile(r"(?<![\w-])(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-\S+)[ \t]+[A-Za-z0-9+/]{16,}={0,2}"),
         0,
+        ("ssh-", "ecdsa-"),
     ),
-    (
+    _SecretRule(
         "JWT",
         re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"),
         0,
+        ("eyj",),
     ),
-    ("API_KEY", re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"), 0),
-    (
+    _SecretRule(
+        "API_KEY",
+        re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+        0,
+        ("sk-", "rk-", "pk-"),
+    ),
+    _SecretRule(
         "API_KEY",
         re.compile(
             r"(?<![A-Za-z0-9_])(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
@@ -270,10 +306,11 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
             r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{20,})(?![A-Za-z0-9_])"
         ),
         0,
+        ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "aiza", "sk_", "rk_", "npm_"),
     ),
-    ("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0),
-    ("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"), 1),
-    (
+    _SecretRule("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0, ("akia",)),
+    _SecretRule("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"), 1, ("bearer",)),
+    _SecretRule(
         "SECRET",
         re.compile(
             rf"(?i)[?&#](?:{_TOKEN_FIELD}|"
@@ -281,21 +318,24 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
             r"""=([^&#\s<>"']+)"""
         ),
         1,
+        ("?", "&", "#"),
     ),
-    (
+    _SecretRule(
         "OTP",
         re.compile(
             rf"""(?i)(?<![a-z0-9_])(?:{_OTP_FIELD})['"]?[ \t]*[:：=][ \t]*['"“]?"""
             r"([A-Za-z0-9-]{3,16})(?![A-Za-z0-9_-])"
         ),
         1,
+        _OTP_CUES,
     ),
-    (
+    _SecretRule(
         "OTP",
         re.compile(rf"(?i)(?<![a-z0-9_])(?:{_OTP_FIELD})[ \t]+(?:is[ \t]+)?(\d{{4,8}})(?![a-z0-9_-])"),
         1,
+        _OTP_CUES,
     ),
-    (
+    _SecretRule(
         "OTP",
         re.compile(
             rf"""{_ZH_OTP_FIELD}['"]?[^\S\r\n]*(?:[是为][^\S\r\n]*)?(?:[:：=][^\S\r\n]*)?['"“「【(（]?"""
@@ -303,15 +343,19 @@ EXECUTION_SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...]] =
             r"(?![A-Za-z\d_-]|[./]\d|[ \t]*(?:年|月|秒|分钟|小时|毫秒|位数))"
         ),
         1,
+        ("验证码", "动态码", "动态口令"),
     ),
-    ("CVV_CVC", re.compile(r"(?i)\b(?:cvv|cvc)['\"]?[ \t]*[:=][ \t]*['\"]?(\d{3,4})"), 1),
-    ("PIN", re.compile(r"(?i)\bpin['\"]?[ \t]*[:=][ \t]*['\"]?(\d{4,12})"), 1),
-    (
+    _SecretRule("CVV_CVC", re.compile(r"(?i)\b(?:cvv|cvc)['\"]?[ \t]*[:=][ \t]*['\"]?(\d{3,4})"), 1, ("cvv", "cvc")),
+    _SecretRule("PIN", re.compile(r"(?i)\bpin['\"]?[ \t]*[:=][ \t]*['\"]?(\d{4,12})"), 1, ("pin",)),
+    _SecretRule(
         "RECOVERY_CODE",
         re.compile(r"(?i)\b(?:recovery|backup)[ -]?code['\"]?[ \t]*[:=][ \t]*['\"]?([A-Za-z0-9-]{6,32})"),
         1,
+        ("recovery", "backup"),
     ),
 )
+EXECUTION_SECRET_PATTERNS: Final = tuple((rule.entity_type, rule.pattern, rule.group) for rule in _SECRET_RULES)
+
 
 _PASSWORD_SCHEMA_RE: Final = re.compile(r'\{\s*(?:\}|"(?:type|description|title|format|anyOf|oneOf|\$ref)"\s*:)')
 _WECHAT_ID_RE: Final = re.compile(
@@ -391,8 +435,8 @@ _FALLBACK_STRUCTURED_PATTERNS: Final[tuple[tuple[str, re.Pattern[str], int], ...
 )
 _DE_DOCUMENT_ENTITIES: Final[frozenset[str]] = frozenset({"DE_TAX_ID"})
 
-_DE_LANGUAGE_HINTS: Final = re.compile(
-    r"\b(?:der|die|das|den|dem|des|ein|eine|einen|einem|einer|und|oder|aber|ist|sind|"
+_DE_LANGUAGE_HINTS: Final = (
+    r"der|die|das|den|dem|des|ein|eine|einen|einem|einer|und|oder|aber|ist|sind|"
     r"war|waren|für|fur|von|vom|zu|zum|zur|mit|auf|im|aus|bei|nach|vor|über|uber|"
     r"unter|durch|um|an|als|wie|nicht|kein|keine|sich|dass|wird|werden|wurde|"
     r"haben|hat|habe|kann|können|konnen|muss|müssen|mussen|soll|sollte|darf|"
@@ -400,25 +444,23 @@ _DE_LANGUAGE_HINTS: Final = re.compile(
     r"strasse|geburtsdatum|steuer|versicherung|arbeit|gehalt|mitarbeiter|anlage|"
     r"stand|jahr|monat|tag|euro|summe|bezüge|bezuge|abzüge|abzuge|bescheinigung|"
     r"krankenversicherung|rentenversicherung|lohn|steuerklasse|nummer|telefon|"
-    r"adresse|wohnort)\b",
-    re.IGNORECASE,
+    r"adresse|wohnort"
 )
-_EN_LANGUAGE_HINTS: Final = re.compile(
-    r"\b(?:the|and|for|with|is|are|was|were|to|of|in|on|at|by|from|as|that|this|"
+_EN_LANGUAGE_HINTS: Final = (
+    r"the|and|for|with|is|are|was|were|to|of|in|on|at|by|from|as|that|this|"
     r"it|you|we|they|not|have|has|will|can|would|should|please|hello|thanks|"
-    r"name|phone|email|address|dear|mr|mrs|ms)\b",
-    re.IGNORECASE,
+    r"name|phone|email|address|dear|mr|mrs|ms"
 )
-_DE_DOCUMENT_HINTS: Final = re.compile(
-    r"\b(?:steuerklasse|steuer[ -]?id|steueridentifikationsnummer|steuer[ -]?nummer|geburtsdatum|"
+_DE_DOCUMENT_HINTS: Final = (
+    r"steuerklasse|steuer[ -]?id|steueridentifikationsnummer|steuer[ -]?nummer|geburtsdatum|"
     r"krankenkasse|krankenversicherung|rentenversicherung|sozialversicherung|"
     r"versicherungsnummer|arbeitgeber|arbeitnehmer|bruttolohn|nettolohn|"
     r"gehaltsabrechnung|lohnsteuer|personalnummer|mitarbeiter-?nr|pers\.-?nr|"
     r"bezüge|bezuge|abzüge|abzuge|solidaritätszuschlag|kirchensteuer|"
-    r"bezeichnung[ \t]+einheit[ \t]+menge)\b",
-    re.IGNORECASE,
+    r"bezeichnung[ \t]+einheit[ \t]+menge|"
+    rf"(?:{DE_ADDRESS_VERBS})[ \t]+Sie"
 )
-_DE_PERSON_SENTENCE_HINTS: Final = re.compile(rf"\b(?:{DE_ADDRESS_VERBS})[ \t]+Sie\b", re.IGNORECASE)
+
 
 _JSON_STRING_RE: Final = re.compile(r'"(?:[^"\\]|\\.)*"')
 _JSON_KEY_SUFFIX_RE: Final = re.compile(r"\s*:")
@@ -508,28 +550,22 @@ def _catalog_patterns(
 _CATALOG_PATTERNS: Final = tuple(_catalog_patterns(depth) for depth in range(3))
 
 
+@cache
+def _scanner() -> _rust.PresidioScanner:
+    return _rust.PresidioScanner(
+        _DE_LANGUAGE_HINTS.split("|"),
+        _EN_LANGUAGE_HINTS.split("|"),
+        _DE_DOCUMENT_HINTS,
+        tuple(rule.cues for rule in _SECRET_RULES),
+    )
+
+
 def looks_german_document(text: str) -> bool:
-    if not text:
-        return False
-    if re.search(r"[äöüßÄÖÜ]", text) or _DE_DOCUMENT_HINTS.search(text):
-        return True
-    if _DE_PERSON_SENTENCE_HINTS.search(text) or re.search(r"\b(?:Herrn|Herr|Frau)[ \t]+[A-ZÄÖÜ]", text):
-        return True
-    de_hits: Final = len(_DE_LANGUAGE_HINTS.findall(text))
-    return de_hits >= 3 and de_hits > len(_EN_LANGUAGE_HINTS.findall(text))
+    return _scanner().language(text)[1]
 
 
 def detect_language(text: str) -> str:
-    if not text:
-        return "en"
-    if re.search(r"[\u4e00-\u9fff]", text):
-        return "zh"
-    if re.search(r"[äöüßÄÖÜ]", text):
-        return "de"
-    de_hits: Final = len(_DE_LANGUAGE_HINTS.findall(text))
-    if de_hits >= 3 and de_hits > len(_EN_LANGUAGE_HINTS.findall(text)):
-        return "de"
-    return "en"
+    return _scanner().language(text)[0]
 
 
 def language_profile(tag: str) -> LanguageProfile:
@@ -688,11 +724,16 @@ def _looks_like_password(pair: re.Match[str]) -> bool:
 
 
 def iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
+    return _execution_candidates(text, _scanner().credentials(text))
+
+
+def _execution_candidates(text: str, candidates: Sequence[int]) -> Iterator[DetectedEntity]:
     if "@" in text:
         for pair in _EMAIL_PASSWORD_LINE.finditer(text):
             if _looks_like_password(pair):
                 yield DetectedEntity(*pair.span("value"), "PASSWORD", 1.0)
-    for entity_type, pattern, group in EXECUTION_SECRET_PATTERNS:
+    for index in candidates:
+        entity_type, pattern, group = EXECUTION_SECRET_PATTERNS[index]
         for match in pattern.finditer(text):
             raw_start, raw_end = match.span(group)
             if (
@@ -717,7 +758,11 @@ def iter_execution_secret_candidates(text: str) -> Iterator[DetectedEntity]:
 
 
 def find_execution_secrets(text: str) -> tuple[DetectedEntity, ...]:
-    ordered: Final = sorted(iter_execution_secret_candidates(text), key=lambda v: (v.start, -(v.end - v.start)))
+    return _execution_secrets(text, _scanner().credentials(text))
+
+
+def _execution_secrets(text: str, candidates: Sequence[int]) -> tuple[DetectedEntity, ...]:
+    ordered: Final = sorted(_execution_candidates(text, candidates), key=lambda v: (v.start, -(v.end - v.start)))
     selected: Final[list[DetectedEntity]] = []  # mutable-ok: merges overlapping secret spans
     for item in ordered:
         if selected and item.start < selected[-1].end:
@@ -1355,8 +1400,8 @@ def _merge_chunk_entities(tagged: Sequence[tuple[DetectedEntity, bool]]) -> tupl
 def _fallback_languages(text: str, language: str, *, mixed_script: bool) -> tuple[str, ...]:
     if language != "auto":
         return (language,)
-    detected: Final = detect_language(text)
-    eff_lang: Final = "de" if looks_german_document(text) and detected == "en" else detected
+    detected, german_doc = _scanner().language(text)
+    eff_lang: Final = "de" if german_doc and detected == "en" else detected
     primary: Final = analyzer_language(eff_lang)
     if mixed_script and primary == "zh" and bool(LATIN_NAMEISH_RE.search(text)):
         return (primary, "en")
@@ -2290,8 +2335,9 @@ class PiiDetector:
         self, text: str, analysis: OnnxAnalysis | None, *, managed: bool = False
     ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
-        detected_lang: Final = detect_language(text)
-        german_doc: Final = looks_german_document(text)
+        detected_lang, german_doc, addresses, credentials = _scanner().scan(
+            text, address_index() if cfg.detect_address else None
+        )
         lang: Final = "de" if german_doc and detected_lang == "en" else detected_lang
         german_person: Final = german_doc and cfg.detect_de_person
         primary_lang: Final = analyzer_language(lang)
@@ -2379,10 +2425,10 @@ class PiiDetector:
         )
         combined: Final = (
             *adjusted_persons,
-            *find_addresses(text, enabled=cfg.detect_address),
+            *iter_address_matches(text, addresses),
             *find_labeled_us_ssn(text, cfg.entities),
             *wechat_hits,
-            *find_execution_secrets(text),
+            *_execution_secrets(text, credentials),
         )
 
         remote: Final[Mapping[tuple[int, int, str], DetectedEntity]] = onnx.preferred_spans if onnx else {}

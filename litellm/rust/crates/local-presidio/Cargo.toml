@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 fancy-regex.workspace = true
 regex.workspace = true
 serde_json.workspace = true

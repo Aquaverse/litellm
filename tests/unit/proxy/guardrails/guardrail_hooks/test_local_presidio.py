@@ -48,6 +48,9 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
     PiiDetector,
     RegexFallbackAnalyzer,
     RemotePresidioOnnxAnalyzer,
+    detect_language,
+    iter_execution_secret_candidates,
+    looks_german_document,
     normalize_spans,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
@@ -237,6 +240,10 @@ def test_chinese_identifiers_names_addresses_and_false_positive_exclusions(tmp_p
         ("P.O. Box ٣", 0.85),
         ("Lindenstraße ３", 0.85),
         ("12345 Berlin", 0.8),
+        ("12345 am Main", 0.8),
+        ("Rıng 5", 0.85),
+        ("23A\x1fGreen Street", 0.85),
+        ("P.O. Box\x1c３", 0.85),
     ),
 )
 def test_address_detection_preserves_unnumbered_places_and_unicode_house_numbers(address: str, score: float) -> None:
@@ -244,6 +251,49 @@ def test_address_detection_preserves_unnumbered_places_and_unicode_house_numbers
     assert find_addresses(prefix + address) == (
         DetectedEntity(len(prefix), len(prefix + address), "STREET_ADDRESS", score),
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "language", "document"),
+    (
+        ("", "en", False),
+        ("die der das the and for", "en", False),
+        ("der die daſ", "de", True),
+        ("der die das\u0301", "de", True),
+        ("der die das²", "en", False),
+        ("中文 der die das", "zh", True),
+        ("中文 für", "zh", True),
+        ("Steuer-İD", "en", True),
+        ("senden Sie", "en", True),
+        ("Herr A", "en", True),
+        ("herr A", "en", False),
+        ("xSteuer-ID", "en", False),
+        ("\ud800中文", "zh", False),
+    ),
+)
+def test_request_language_and_document_decisions(text: str, language: str, document: bool) -> None:
+    assert (detect_language(text), looks_german_document(text)) == (language, document)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "kind"),
+    (
+        ("Uſername=", "LOGIN_ACCOUNT"),
+        ("PİN=", "PIN"),
+        ("pıN=", "PIN"),
+        ("toKen=", "SECRET"),
+        ("verification code is ", "OTP"),
+        ("验证码为", "OTP"),
+        ("?sig=", "SECRET"),
+        ("DB_PASS=", "PASSWORD"),
+        ("client_secret=", "API_KEY"),
+        ("backup-code=", "RECOVERY_CODE"),
+    ),
+)
+def test_request_candidates_preserve_value_offsets(prefix: str, kind: str) -> None:
+    lead: Final = "🙂 " + prefix
+    text: Final = lead + str(100000 + 23456)
+    assert DetectedEntity(len(lead), len(text), kind, 1.0) in tuple(iter_execution_secret_candidates(text))
 
 
 def test_german_payroll_entities_and_chinese_order_number_isolation() -> None:

@@ -4871,6 +4871,7 @@ dependencies = [
 name = "litellm-local-presidio"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "fancy-regex 0.19.2",
  "indexmap 2.14.2",
  "regex",

@@ -1,4 +1,6 @@
-//! Request-scoped streaming restoration. Protocol decoding and permission checks stay with the caller.
+//! Local request screening and request-scoped streaming restoration.
+mod scanner;
+pub use scanner::{AddressIndex, Scanner};
 mod aliases;
 mod hold;
 mod numbers;
