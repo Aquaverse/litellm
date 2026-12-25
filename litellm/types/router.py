@@ -1078,6 +1078,7 @@ class DeploymentModelListingInfo:
     cost_map_keys: tuple[str, ...]
     max_input_tokens: int | None
     max_output_tokens: int | None
+    capability_overrides: tuple[tuple[str | None, Mapping[str, object]], ...] = ()
 
 
 class RouterErrors(enum.Enum):

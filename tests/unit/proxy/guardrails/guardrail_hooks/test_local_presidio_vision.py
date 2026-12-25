@@ -462,3 +462,55 @@ async def test_notice_tracks_current_image_and_body_separately(
     )
     assert len({r["surrogate"] for r in rows}) == 1
     assert rows[0]["surrogate"] != _NUMBER
+
+
+def test_managed_ocr_credentials_stop_all_pages_even_with_masking(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    scans: Final = iter(("登录账号：demo_reader", "passwo rd=" + "sample", "password=" + "sample"))
+    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: vision_pixels.Scan(next(scans), ()))
+    parts: Final = [
+        {"type": "text", "text": "demo@example.org"},
+        *({"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2, 3)),
+    ]
+    policy: Final = Privacy(rules={"EMAIL": "block", "ACCOUNT": "mask", "SECRET": "off"})
+    with respx.mock as provider, pytest.raises(HTTPException, match="privacy_blocked") as denial:
+        _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, policy)
+    assert not provider.calls
+    failure: Final = proxy_exception_from_http_exception(denial.value, {})
+    assert failure.provider_specific_fields == {
+        "privacy_block": {
+            "reasons": [
+                {"source": "body", "category": "EMAIL"},
+                {"source": "attachment", "category": "ACCOUNT"},
+                {"source": "attachment", "category": "SECRET"},
+            ]
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_split_password_fails_closed_outside_managed_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    scan: Final = vision_pixels.Scan("passwo rd=" + "sample", ())
+    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
+    page: Final = image_url(encode(_image(1)))
+    with respx.mock as provider, pytest.raises(HTTPException, match="attachment_credential"):
+        await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(
+            data={"input": [{"type": "input_image", "image_url": page}]}, call_type="responses"
+        )
+    assert not provider.calls
+
+
+@pytest.mark.parametrize(("text", "reason"), [("   ", "no_image_text"), ("bad\x00text", "invalid_image_text")])
+def test_empty_ocr_is_distinct_from_invalid_output(monkeypatch: pytest.MonkeyPatch, text: str, reason: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
+
+    quad: Final = ((0, 0), (1, 0), (1, 1), (0, 1))
+    rows: Final = ((quad, text, 1.0, (), (), ()),)
+    monkeypatch.setattr(vision_pixels, "_engine", lambda: lambda *_args, **_kwargs: (rows, None))
+    with pytest.raises(HTTPException, match=reason) as denial:
+        recognize(encode(_image(1)), time.monotonic() + 30)
+    assert denial.value.status_code == 422

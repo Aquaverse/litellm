@@ -12448,15 +12448,69 @@ def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | 
     )
 
 
-def _shared_supported_endpoints(declarations: Iterable[tuple[str, ...] | None]) -> tuple[str, ...]:
-    """The endpoints every declared `supported_endpoints` list agrees on, in the first
-    declaration's order, so a listed name never advertises an endpoint that one of its
-    deployments would reject.
-    """
-    declared: Final = tuple(endpoints for endpoints in declarations if endpoints is not None)
+def _shared_declarations(declarations: Iterable[tuple[str, ...] | None]) -> tuple[str, ...]:
+    """Intersect declared values in the first declaration's order."""
+    declared: Final = tuple(values for values in declarations if values is not None)
     if not declared:
         return ()
-    return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
+    return tuple(value for value in declared[0] if all(value in other for other in declared[1:]))
+
+
+_CapabilitySources: TypeAlias = tuple[Mapping[str, object], ...]
+
+
+def _modalities(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, (list, tuple)) or not value:
+        return None
+    items: Final = cast("Sequence[object]", value)  # cast-ok: narrowed to list or tuple
+    names: Final = tuple(item for item in items if isinstance(item, str) and item.strip())
+    return names if len(names) == len(items) else None
+
+
+def _first_flag(sources: _CapabilitySources, field: str) -> bool | None:
+    for row in sources:
+        if isinstance(flag := row.get(field), bool):
+            return flag
+        if field == "supports_vision" and (inputs := _modalities(row.get("supported_modalities"))):
+            return "image" in inputs
+    return None
+
+
+def _shared_flag(flags: Iterable[bool | None]) -> bool | None:
+    values: Final = frozenset(flags)
+    if False in values:
+        return False
+    return True if values == frozenset({True}) else None
+
+
+def _shared_modalities(groups: tuple[_CapabilitySources, ...], field: str) -> tuple[str, ...]:
+    declarations: Final = tuple(
+        next((items for row in sources if (items := _modalities(row.get(field)))), None) for sources in groups
+    )
+    return () if None in declarations else _shared_declarations(declarations)
+
+
+def _capability_sources(candidates: tuple[ModelInfo, ...]) -> _CapabilitySources:
+    # Router registrations can project a sibling deployment's opt-out onto the shared cost row.
+    from litellm.utils import catalog_with_runtime_registrations
+
+    catalog: Final = catalog_with_runtime_registrations()
+    return tuple(catalog.get(key, {}) if (key := info.get("key")) else info for info in candidates)
+
+
+def _with_listing_capabilities(base: ModelInfoResponse, groups: tuple[_CapabilitySources, ...]) -> ModelInfoResponse:
+    vision: Final = _shared_flag(_first_flag(group, "supports_vision") for group in groups)
+    pdf: Final = _shared_flag(_first_flag(group, "supports_pdf_input") for group in groups)
+    inputs: Final = _shared_modalities(groups, "supported_modalities")
+    outputs: Final = _shared_modalities(groups, "supported_output_modalities")
+    with_vision: Final[ModelInfoResponse] = {**base, "supports_vision": vision} if vision is not None else base
+    with_pdf: Final[ModelInfoResponse] = {**with_vision, "supports_pdf_input": pdf} if pdf is not None else with_vision
+    with_inputs: Final[ModelInfoResponse] = (
+        {**with_pdf, "supported_modalities": inputs}
+        if inputs and (vision is None or ("image" in inputs) == vision)
+        else with_pdf
+    )
+    return {**with_inputs, "supported_output_modalities": outputs} if outputs else with_inputs
 
 
 def create_model_info_response(
@@ -12549,13 +12603,22 @@ def create_model_info_response(
         if llm_router is not None
         else ()
     )
-    supported_endpoints: Final = _shared_supported_endpoints(
+    supported_endpoints: Final = _shared_declarations(
         routable_endpoints
         if routable_endpoints
         else (_declared_endpoints(candidates[0]) for candidates in candidate_sets if candidates)
     )
-    listed: Final[ModelInfoResponse] = (
-        {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base
+    by_key: Final = {
+        key: _capability_sources(rows) for key, rows in zip(deployment_models, candidate_sets, strict=True)
+    }
+    configured: Final = listing_info.capability_overrides if listing_info is not None else ()
+    groups: Final[tuple[_CapabilitySources, ...]] = (
+        tuple((overrides, *by_key.get(key, ())) for key, overrides in configured)
+        if configured
+        else tuple(by_key.values())
+    )
+    listed: Final = _with_listing_capabilities(
+        {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base, groups
     )
 
     if not include_metadata:

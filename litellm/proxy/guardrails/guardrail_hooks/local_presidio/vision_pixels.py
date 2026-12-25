@@ -105,10 +105,12 @@ def recognize(png: bytes, deadline: float) -> Scan:
     finally:
         _QUEUE.release()
     remaining(deadline)
-    rows: Final = _ROWS.validate_python(result or ())
+    rows: Final = _ROWS.validate_python(() if result is None else result)
     text: Final = "\n".join(row[1] for row in rows)
-    if not text.strip() or len(text) > 100000 or "\x00" in text:
+    if len(text) > 100000 or "\x00" in text:
         raise HTTPException(422, "invalid_image_text")
+    if not text.strip():
+        raise HTTPException(422, "no_image_text")
 
     def glyphs() -> Iterator[Glyph]:
         offset = 0  # rebind-ok: original offsets include line separators
