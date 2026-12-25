@@ -891,11 +891,18 @@ def normalize_spans(text: str, results: Sequence[RecognizerResultProtocol]) -> t
 
 def resolve_overlaps(spans: Sequence[SpanTuple]) -> tuple[SpanTuple, ...]:
     ordered: Final = sorted(spans, key=lambda s: (-(s[1] - s[0]), -s[3], s[0]))
+    starts: Final[list[int]] = []  # mutable-ok: sorted index of accepted intervals
     chosen: Final[list[SpanTuple]] = []  # mutable-ok: greedy non-overlapping span selector
     for span in ordered:
-        if all(span[1] <= existing[0] or span[0] >= existing[1] for existing in chosen):
-            chosen.append(span)
-    return tuple(sorted(chosen, key=lambda s: s[0]))
+        start, end, _, _ = span
+        pos = bisect_right(starts, start)
+        if pos and chosen[pos - 1][1] > start and chosen[pos - 1][0] < end:
+            continue
+        if pos < len(starts) and starts[pos] < end:
+            continue
+        starts.insert(pos, start)
+        chosen.insert(pos, span)
+    return tuple(chosen)
 
 
 def _dedupe_entities(results: Sequence[DetectedEntity]) -> tuple[DetectedEntity, ...]:

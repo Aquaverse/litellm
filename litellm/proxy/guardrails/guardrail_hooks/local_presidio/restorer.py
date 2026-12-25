@@ -271,7 +271,7 @@ def _is_emphasized_email(match: re.Match[str], left_context: str) -> bool:
     return bool(re.match(r"""(?:\Z|[\s)\]}"'”’」】〉》，、：。？！:;,!?]|\.(?:\s|\Z))""", after))
 
 
-def _restore_text_with_hits(
+def _restore_with_context(
     text: str,
     restore_map: Mapping[str, str],
     *,
@@ -344,6 +344,63 @@ def _restore_text_with_hits(
     return final_text, hits + tail_hits + spoken_hits
 
 
+class TextRestorer:
+    """Share a completed-text matcher across fields with the same authorized mapping."""
+
+    def __init__(self, restore_map: Mapping[str, str]) -> None:
+        self.mapping: Final = restore_map
+        self._kernel: _rust.PresidioStream | None = None
+
+    def _can_skip(self, text: str) -> bool:
+        if "@" in text:
+            return False
+        if all("@" in key for key in self.mapping):
+            return True
+        if len(self.mapping) < 8 or len(self.mapping) * len(text) > 1_048_576:
+            return False
+        # Spoken phones and identifier tails can match without a literal alias.
+        if re.search(r"\d|(?ai:plus)", text):
+            return False
+        return not any(key.strip() in text for key in self.mapping)
+
+    def with_hits(
+        self, text: str, *, protected_ranges: Sequence[tuple[int, int]] = (), left_context: str = ""
+    ) -> tuple[str, int]:
+        if not text or not self.mapping:
+            return text, 0
+        small: Final = len(self.mapping) <= 4 and len(text) < 256
+        needs_context: Final = left_context or protected_ranges
+        if small or needs_context or text.lstrip().startswith(("{", "[")):
+            return _restore_with_context(
+                text, self.mapping, protected_ranges=protected_ranges, left_context=left_context
+            )
+        try:
+            if self._kernel is None:
+                if self._can_skip(text):
+                    return text, 0
+                self._kernel = stream_restorer(self.mapping)
+            restored, _, hits = self._kernel.feed("", text, True)
+        except UnicodeEncodeError:
+            return _restore_with_context(text, self.mapping)
+        return restored, hits
+
+    def restore(
+        self,
+        text: str,
+        *,
+        protected_ranges: Sequence[tuple[int, int]] = (),
+        left_context: str = "",
+        allow_bare_tail: bool = False,
+    ) -> str:
+        whole_reply: Final = not left_context and not protected_ranges
+        if allow_bare_tail and whole_reply and re.fullmatch(r"\s*[0-9]{4}\s*", text):
+            digits: Final = text.strip()
+            original: Final = _derive_tail_map(self.mapping).get(digits)
+            if original:
+                return text.replace(digits, original)
+        return self.with_hits(text, protected_ranges=protected_ranges, left_context=left_context)[0]
+
+
 def restore_sensitive_text(
     text: str,
     restore_map: Mapping[str, str],
@@ -352,25 +409,15 @@ def restore_sensitive_text(
     left_context: str = "",
     allow_bare_tail: bool = False,
 ) -> str:
-    whole_reply: Final = not left_context and not protected_ranges
-    if allow_bare_tail and whole_reply and re.fullmatch(r"\s*[0-9]{4}\s*", text):
-        digits: Final = text.strip()
-        original: Final = _derive_tail_map(restore_map).get(digits)
-        if original:
-            return text.replace(digits, original)
-    restored, _ = _restore_text_with_hits(
-        text,
-        restore_map,
-        protected_ranges=protected_ranges,
-        left_context=left_context,
+    return TextRestorer(restore_map).restore(
+        text, protected_ranges=protected_ranges, left_context=left_context, allow_bare_tail=allow_bare_tail
     )
-    return restored
 
 
 def count_restore_hits(text: object, restore_map: Mapping[str, str], *, left_context: str = "") -> int:
     if not isinstance(text, str) or not text:
         return 0
-    _, hits = _restore_text_with_hits(text, restore_map, left_context=left_context)
+    _, hits = TextRestorer(restore_map).with_hits(text, left_context=left_context)
     return hits
 
 
@@ -433,10 +480,10 @@ def chat_argument_edits(
                 yield function, "arguments", raw
 
 
-def _restore_field(field_name: str, value: str, restore: Mapping[str, str]) -> tuple[str, int]:
+def _restore_field(field_name: str, value: str, restore: TextRestorer) -> tuple[str, int]:
     if field_name == "arguments":
-        return _restore_arguments_with_hits(value, restore)
-    return _restore_text_with_hits(value, restore)
+        return _restore_arguments_with_hits(value, restore.mapping)
+    return restore.with_hits(value)
 
 
 def get_container_field(container: object, field_name: str) -> object:
@@ -510,7 +557,7 @@ def _stream_object_field_names(value: object) -> frozenset[str]:
 
 def _restore_dict_in_place(
     value: dict[str, object],  # mutable-ok: mutates response dict fields in place
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     total_hits = 0  # rebind-ok: sums hits across dict fields
@@ -518,14 +565,14 @@ def _restore_dict_in_place(
     finished = value.get("done") is True or value.get("finish_reason") is not None  # rebind-ok: tracks finish signal
     for key, item in list(value.items()):
         if isinstance(item, str):
-            if _is_unauthorized_tool_argument_field(value, key, restore_map):
+            if _is_unauthorized_tool_argument_field(value, key, restorer.mapping):
                 continue
-            restored, hits = _restore_field(key, item, restore_map)
+            restored, hits = _restore_field(key, item, restorer)
             value[key] = restored  # rebind-ok: mutates response dict field in place
             total_hits += hits
             changed = changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             total_hits += c_hits
             changed = changed or c_changed
             finished = finished or c_fin
@@ -535,7 +582,7 @@ def _restore_dict_in_place(
 def _restore_list_in_place(
     raw_list: object,
     items: Sequence[object],
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     l_hits = 0  # rebind-ok: sums hits across list elements
@@ -543,13 +590,12 @@ def _restore_list_in_place(
     l_finished = False  # rebind-ok: tracks finish signal across list elements
     for idx, item in enumerate(items):
         if isinstance(item, str):
-            hits = count_restore_hits(item, restore_map)
-            restored = restore_sensitive_text(item, restore_map)
+            restored, hits = restorer.with_hits(item)
             set_item(raw_list, idx, restored)
             l_hits += hits
             l_changed = l_changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             l_hits += c_hits
             l_changed = l_changed or c_changed
             l_finished = l_finished or c_fin
@@ -558,7 +604,7 @@ def _restore_list_in_place(
 
 def _restore_attrs_in_place(
     value: object,
-    restore_map: Mapping[str, str],
+    restorer: TextRestorer,
     visited: set[int],  # mutable-ok: cycle guard set
 ) -> tuple[int, bool, bool]:
     o_hits = 0  # rebind-ok: sums hits across object attributes
@@ -569,14 +615,14 @@ def _restore_attrs_in_place(
         if item is _MISSING_ATTR:
             continue
         if isinstance(item, str):
-            if _is_unauthorized_tool_argument_field(value, field_name, restore_map):
+            if _is_unauthorized_tool_argument_field(value, field_name, restorer.mapping):
                 continue
-            restored, hits = _restore_field(field_name, item, restore_map)
+            restored, hits = _restore_field(field_name, item, restorer)
             if set_container_field(value, field_name, restored):
                 o_hits += hits
                 o_changed = o_changed or (restored != item)
         else:
-            c_hits, c_changed, c_fin = restore_object_strings_in_place(item, restore_map, visited)
+            c_hits, c_changed, c_fin = _restore_object_strings_in_place(item, restorer, visited)
             o_hits += c_hits
             o_changed = o_changed or c_changed
             o_finished = o_finished or c_fin
@@ -588,6 +634,14 @@ def restore_object_strings_in_place(
     restore_map: Mapping[str, str],
     seen: set[int] | None = None,  # mutable-ok: cycle guard across nested response graph
 ) -> tuple[int, bool, bool]:
+    return _restore_object_strings_in_place(value, TextRestorer(restore_map), seen)
+
+
+def _restore_object_strings_in_place(
+    value: object,
+    restorer: TextRestorer,
+    seen: set[int] | None = None,  # mutable-ok: cycle guard across nested response graph
+) -> tuple[int, bool, bool]:
     visited: Final[set[int]] = seen if seen is not None else set()  # mutable-ok: cycle guard set
     val_id: Final = id(value)
     if val_id in visited:
@@ -595,12 +649,12 @@ def restore_object_strings_in_place(
     if _is_trackable_container(value):
         visited.add(val_id)
     if is_str_keyed_dict(value):
-        return _restore_dict_in_place(value, restore_map, visited)
+        return _restore_dict_in_place(value, restorer, visited)
     items: Final = as_object_list(value)
     if items is not None:
-        return _restore_list_in_place(value, items, restore_map, visited)
+        return _restore_list_in_place(value, items, restorer, visited)
     if hasattr(value, "__dict__"):
-        return _restore_attrs_in_place(value, restore_map, visited)
+        return _restore_attrs_in_place(value, restorer, visited)
     return 0, False, False
 
 
@@ -655,6 +709,7 @@ def attach_privacy_receipt(response: object, receipt: PrivacyPolicyReceipt) -> N
 
 def restore_response(response: object, restore_map: Mapping[str, str], hook_name: str) -> object:
     choices: Final = object_items(get_container_field(response, "choices"))
+    restorer: Final = TextRestorer(restore_map)
     if choices:
         restored_choices = 0  # rebind-ok: counts modified choices
         total_hits = 0  # rebind-ok: counts total fake->real replacements
@@ -665,7 +720,7 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
             for target, key, replacement in edits:
                 set_container_field(target, key, replacement)
             c_hits, c_changed, _ = (
-                restore_object_strings_in_place(choice, restore_map, {id(calls)})
+                _restore_object_strings_in_place(choice, restorer, {id(calls)})
                 if not isinstance(restore_map, RestoreMap) or restore_map.allow_ui_restore
                 else (0, False, False)
             )
@@ -683,7 +738,7 @@ def restore_response(response: object, restore_map: Mapping[str, str], hook_name
 
     if isinstance(restore_map, RestoreMap) and not restore_map.allow_ui_restore:
         return response
-    hits, changed, _ = restore_object_strings_in_place(response, restore_map)
+    hits, changed, _ = _restore_object_strings_in_place(response, restorer)
     if hits or changed:
         verbose_proxy_logger.info(
             "[LocalPresidio Restore Done] hook=%s | choices=0 | changed=%s | total_hits=%d",

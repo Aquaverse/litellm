@@ -1,4 +1,6 @@
 //! Local request screening and request-scoped streaming restoration.
+mod matching;
+pub use matching::TextIndex;
 mod scanner;
 pub use scanner::{RuleIndex, Scanner};
 mod aliases;
@@ -154,6 +156,21 @@ mod tests {
             email: key.contains('@'),
             phone: key.starts_with('+'),
         }
+    }
+
+    #[rstest]
+    #[case::latin("中 Ada é", "中Alice é")]
+    #[case::ideograph("中 Ada 文", "中Alice文")]
+    fn padded_alias_respects_the_boundary_after_an_optional_space(
+        #[case] text: &str,
+        #[case] expected: &str,
+    ) {
+        let padded = Entry {
+            boundary: true,
+            ..entry(" Ada ", "Alice")
+        };
+        let mut stream = Stream::new(vec![padded], false, false);
+        assert_eq!(stream.feed("", text, true), (expected.to_owned(), None, 1));
     }
 
     #[fixture]

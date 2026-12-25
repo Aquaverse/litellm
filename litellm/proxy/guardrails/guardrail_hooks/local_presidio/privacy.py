@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import groupby, islice
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
@@ -20,6 +20,7 @@ import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.guardrails.keyword_match import SearchText, literal_matches
+from litellm.rust_bridge import _rust
 
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
@@ -402,8 +403,41 @@ class _Term:
     mandatory: bool
 
 
-def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
-    return tuple(
+@dataclass(frozen=True)
+class _Terms:
+    rules: tuple[_Term, ...]
+
+    @cached_property
+    def index(self) -> _rust.PresidioTextIndex | None:
+        keys: Final = tuple(rule.key for rule in self.rules if not rule.exact)
+        try:
+            return _rust.PresidioTextIndex(keys) if keys else None
+        except UnicodeEncodeError:
+            return None
+
+    def _standard(self, text: str) -> Iterator[Iterable[tuple[int, int]]]:
+        if len(text) >= 128 and self.index is not None:
+            try:
+                batches: Final = self.index.keywords(text)
+            except UnicodeEncodeError:
+                pass
+            else:
+                if batches is not None:
+                    yield from batches
+                    return
+        search: Final = SearchText.from_text(text)
+        yield from (search.matches_key(rule.key) for rule in self.rules if not rule.exact)
+
+    def matches(self, text: str) -> Iterator[tuple[_Term, int, int]]:
+        standard: Final = self._standard(text)
+        for rule in self.rules:
+            positions = literal_matches(text, rule.key) if rule.exact else next(standard)
+            for start, end in positions:
+                yield rule, start, end
+
+
+def _terms(policy: Privacy, enabled: bool) -> _Terms:
+    rules: Final = tuple(
         _Term(
             k.rule_id,
             k.term if k.match == "exact" else SearchText.from_text(k.term).text,
@@ -414,6 +448,7 @@ def _terms(policy: Privacy, enabled: bool) -> tuple[_Term, ...]:
         for k in policy.keywords
         if (action := policy.keyword_action(k, enabled)) != "off"
     )
+    return _Terms(rules)
 
 
 def _number_ends_at(text: str, start: int, end: int) -> bool:
@@ -465,7 +500,7 @@ def _matches(
     text: str,
     policy: Privacy,
     enabled: bool,
-    terms: tuple[_Term, ...],
+    terms: _Terms,
     credentials: tuple[DetectedEntity, ...],
     ranges: InputRanges,
 ) -> tuple[Match, ...]:
@@ -480,12 +515,9 @@ def _matches(
             mode = policy.mode(category)
             if mode == "block" or (enabled and mode != "off"):
                 yield Match(item.start, item.end, category, category, mode)
-        search: Final = SearchText.from_text(text) if any(not term.exact for term in terms) else None
-        for term in terms:
-            positions = search.matches_key(term.key) if search and not term.exact else literal_matches(text, term.key)
-            for start, end in positions:
-                if term.mandatory or range_is_within_any(start, end, ranges):
-                    yield Match(start, end, "TERM", term.rule, term.action)
+        for term, start, end in terms.matches(text):
+            if term.mandatory or range_is_within_any(start, end, ranges):
+                yield Match(start, end, "TERM", term.rule, term.action)
 
     return tuple(dict.fromkeys(candidates()))
 

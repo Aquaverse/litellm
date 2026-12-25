@@ -10,6 +10,7 @@ from litellm.rust_bridge import _rust
 
 from .restorer import (
     ChatToolBuffer,
+    TextRestorer,
     chat_argument_edits,
     choice_has_tool_calls,
     get_container_field,
@@ -48,11 +49,12 @@ async def restore_response(
 ) -> None:
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
+    restorer: Final = TextRestorer(restore)
     for choice in choices:
         message = get_container_field(choice, "message")
         content = get_container_field(message, "content")
         if isinstance(content, str) and restore:
-            visible = restore_sensitive_text(content, restore, allow_bare_tail=phone_tail_requested)
+            visible = restorer.restore(content, allow_bare_tail=phone_tail_requested)
             if visible != content:
                 edits.append((message, "content", visible))
         elif restore:
@@ -61,7 +63,7 @@ async def restore_response(
                     continue
                 text = get_container_field(block, "text")
                 if isinstance(text, str):
-                    visible = restore_sensitive_text(text, restore, allow_bare_tail=phone_tail_requested)
+                    visible = restorer.restore(text, allow_bare_tail=phone_tail_requested)
                     if visible != text:
                         edits.append((block, "text", visible))
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))

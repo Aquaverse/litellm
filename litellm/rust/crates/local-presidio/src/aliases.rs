@@ -91,7 +91,12 @@ impl Entry {
         let end = pad + core.len();
         let mut rest = text[end..].chars();
         let next = rest.next();
-        if self.key.ends_with(' ') && next == Some(' ') && rest.next().is_some_and(padded) {
+        if self.key.ends_with(' ')
+            && next == Some(' ')
+            && rest
+                .next()
+                .is_some_and(|c| padded(c) && !(self.boundary && lower(c)))
+        {
             return Some(end + 1);
         }
         if self.boundary

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.rust_bridge import _rust
 
 from .address_rules import (
     USA_CODE,
@@ -1027,6 +1028,8 @@ class ConversationAnonymizer:
         self.legacy_email_tokens: Final[dict[str, str]] = {}  # mutable-ok: restore pre-migration replies
         self._literal_regex: re.Pattern[str] | None = None
         self._literal_regex_size: int = -1
+        self._literal_index: _rust.PresidioTextIndex | None = None
+        self._literal_index_size: int = -1
 
     def register_managed(
         self,
@@ -1234,6 +1237,42 @@ class ConversationAnonymizer:
             else:
                 self.model_retry_pending.discard(original)
 
+    def _fixed_literals(self) -> _rust.PresidioTextIndex | None:
+        if self._literal_index_size == len(self.entity_map):
+            return self._literal_index
+        self._literal_index_size = len(self.entity_map)
+        self._literal_index = None
+        for key in self.entity_map:
+            kind = self.entity_types.get(key)
+            if kind == "ORGANIZATION" and " " in key:
+                return None
+            if kind == "STREET_ADDRESS" and CJK_CHAR_RE.search(key):
+                return None
+        keys: Final = tuple(
+            key for key in self.entity_map if self.entity_types.get(key) != "PASSWORD" or any(c.isalnum() for c in key)
+        )
+        if keys:
+            try:
+                self._literal_index = _rust.PresidioTextIndex(keys)
+            except ValueError:
+                return None
+        return self._literal_index
+
+    def _literal_spans(self, text: str) -> Iterator[tuple[int, int]]:
+        if len(self.entity_map) >= 8 and not redaction_ranges(text):
+            index: Final = self._fixed_literals()
+            if index is not None:
+                try:
+                    matches: Final = index.literals(text)
+                except UnicodeEncodeError:
+                    pass
+                else:
+                    yield from matches
+                    return
+        regex: Final = self._get_literal_regex()
+        if regex is not None:
+            yield from (match.span() for match in self._literal_matches(text, regex))
+
     def _get_literal_regex(self) -> re.Pattern[str] | None:
         if self._literal_regex_size == len(self.entity_map):
             return self._literal_regex
@@ -1290,26 +1329,19 @@ class ConversationAnonymizer:
                 sp[2] in FREEFORM_PII_TYPES and is_non_entity_label(text, sp[0], sp[1], text[sp[0] : sp[1]].lower())
             )
         ]
-        regex: Final = self._get_literal_regex()
-        if regex is not None:
+        if self.entity_map:
             ranges: Final = json_value_ranges(text)
             metadata_ranges: Final = catalog_metadata_ranges(text)
-            for match in self._literal_matches(text, regex):
-                key = self.replacement_key(match.group(0))
+            for left, right in self._literal_spans(text):
+                key = self.replacement_key(text[left:right])
                 entity_type = self.entity_types.get(key)
-                if entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(
-                    match.start(), match.end(), metadata_ranges
-                ):
+                if entity_type not in IRREVERSIBLE_ENTITY_TYPES and overlaps_ranges(left, right, metadata_ranges):
                     continue
-                if entity_type in FREEFORM_PII_TYPES and not freeform_span_in_field(
-                    text, match.start(), match.end(), ranges
-                ):
+                if entity_type in FREEFORM_PII_TYPES and not freeform_span_in_field(text, left, right, ranges):
                     continue
-                if entity_type in FREEFORM_PII_TYPES and is_non_entity_label(
-                    text, match.start(), match.end(), key.lower()
-                ):
+                if entity_type in FREEFORM_PII_TYPES and is_non_entity_label(text, left, right, key.lower()):
                     continue
-                candidates.append((match.start(), match.end(), "LITERAL", 0.0))
+                candidates.append((left, right, "LITERAL", 0.0))
 
         if not candidates:
             return ()

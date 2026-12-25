@@ -155,3 +155,28 @@ impl PresidioScanner {
         })
     }
 }
+
+/// Immutable, request-scoped matcher with no references to Python objects.
+#[pyclass(frozen)]
+pub(crate) struct PresidioTextIndex(litellm_local_presidio::TextIndex);
+
+#[pymethods]
+impl PresidioTextIndex {
+    #[new]
+    fn new(py: Python<'_>, keys: Vec<String>) -> PyResult<Self> {
+        if keys.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err("Empty search key"));
+        }
+        release_gil(py, move || litellm_local_presidio::TextIndex::new(&keys))
+            .map(Self)
+            .map_err(|_| PyValueError::new_err("Search index too large"))
+    }
+
+    fn literals(&self, py: Python<'_>, text: PyBackedStr) -> Vec<(usize, usize)> {
+        release_gil(py, || self.0.literals(&text))
+    }
+
+    fn keywords(&self, py: Python<'_>, text: PyBackedStr) -> Option<Vec<Vec<(usize, usize)>>> {
+        release_gil(py, || self.0.keywords(&text))
+    }
+}

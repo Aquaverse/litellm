@@ -52,6 +52,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import 
     iter_execution_secret_candidates,
     looks_german_document,
     normalize_spans,
+    resolve_overlaps,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.surrogates import (
@@ -4279,3 +4280,39 @@ async def test_stream_tail_cue_uses_only_authorized_output(allow_first: bool, ex
     ]
     assert frames[-1] == "data: [DONE]\n\n"
     assert "".join(json.loads(frame[5:])["choices"][0]["delta"]["content"] for frame in frames[:-1]) == expected
+
+
+def test_overlap_priority_keeps_adjacent_entities_and_stable_ties() -> None:
+    spans: Final = (
+        (2, 7, "PERSON", 0.7),
+        (0, 2, "PERSON", 1.0),
+        (7, 9, "PERSON", 1.0),
+        (1, 5, "ORGANIZATION", 1.0),
+        (2, 7, "STREET_ADDRESS", 0.9),
+        (2, 7, "ORGANIZATION", 0.9),
+    )
+    assert resolve_overlaps(spans) == (spans[1], spans[4], spans[2])
+
+
+def test_large_replay_respects_latin_edges_and_refreshes_after_registration() -> None:
+    session: Final = ConversationAnonymizer()
+    for i in range(12):
+        email = f"user{i}@example.org"
+        session.register(email, ((0, len(email), "EMAIL_ADDRESS", 1.0),), "en")
+    first: Final = "user1@example.org"
+    alias: Final = session.entity_map[first]
+    assert session.replace(f"😀{first} é{first} {first}z") == f"😀{alias} é{first} {first}z"
+    extra: Final = "other@example.org"
+    session.register(extra, ((0, len(extra), "EMAIL_ADDRESS", 1.0),), "en")
+    assert session.replace(f"{first} {extra}") == f"{alias} {session.entity_map[extra]}"
+
+
+def test_large_restore_map_keeps_json_ids_and_field_protection_independent() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_object_strings_in_place
+
+    mapping: Final = {**{f"alias{i}": f"original{i}" for i in range(16)}, " Ada ": "Alice"}
+    fields: Final = ["😀alias11 alias1", '{"id":"alias1","text":"alias2"}', "中 Ada é", "alias1"]
+    hits, changed, _ = restore_object_strings_in_place(fields, mapping)
+    assert changed and hits == 5
+    assert fields == ["😀original11 original1", '{"id":"alias1","text":"original2"}', "中Alice é", "original1"]
+    assert restore_sensitive_text("alias1 alias2", mapping, protected_ranges=((0, 6),)) == "alias1 original2"

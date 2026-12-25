@@ -117,7 +117,9 @@ mod _rust {
     #[pymodule_export]
     use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
     #[pymodule_export]
-    use crate::presidio::{PresidioAddressIndex, PresidioScanner, PresidioStream};
+    use crate::presidio::{
+        PresidioAddressIndex, PresidioScanner, PresidioStream, PresidioTextIndex,
+    };
     #[pymodule_export]
     use crate::redaction::{DiagnosticProcessor, PyTokenRedactor};
     #[pymodule_export]
