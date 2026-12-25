@@ -169,6 +169,7 @@ class Managed:
     tool_restore: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
 
     privacy_notice: Mapping[str, object] | None = field(default=None, repr=False)
+    allow_message_logging: bool = False
 
     @property
     def needs_restoration(self) -> bool:
@@ -182,6 +183,9 @@ class Managed:
         return await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key)
 
     def sanitized(self) -> Mapping[str, object]:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import should_store_prompts_and_responses_in_spend_logs
+
+        log_messages: Final = self.allow_message_logging and should_store_prompts_and_responses_in_spend_logs()
         return {
             "messages": [m.model_dump(mode="json", exclude_none=True) for m in self.messages],
             **(
@@ -191,7 +195,7 @@ class Managed:
             ),
             "disable_fallbacks": True,
             **({"caching": False} if self.legacy_binding or self.needs_restoration else {}),
-            "metadata": {"turn_off_message_logging": True},
+            "metadata": {} if log_messages else {"turn_off_message_logging": True},
         }
 
     async def display(self, text: str, *, left_context: str = "", final: bool = True) -> str:
@@ -381,18 +385,21 @@ def _relocated_session(chat: Chat, sources: tuple[Source, ...]) -> str | None:
     return match[2] if match and len(match[2]) <= 512 else None
 
 
+def _no_retention(meta: Mapping[str, object]) -> bool:
+    requester: Final = as_str_mapping(meta.get("requester_metadata")) or {}
+    policies: Final = (meta, as_str_mapping(meta.get("privacy_policy")), requester)
+    return any(m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in policies)
+
+
 def _analysis_session(
     org: str, chat: Chat, access: _Access, cache: DualCache | None, sources: tuple[Source, ...]
 ) -> ManagedSession:
     # A managed call with no reusable identity still requires fresh, request-only aliases.
     meta: Final = chat.metadata or {}
-    requester: Final = as_str_mapping(meta.get("requester_metadata")) or {}
-    policies: Final = (meta, as_str_mapping(meta.get("privacy_policy")), requester)
     identified: Final = org and access.owner.member_id and access.owner.instance_id
-    if not identified or any(
-        m and (m.get("no_retention") or m.get("retention_policy") == "no_retention") for m in policies
-    ):
+    if not identified or _no_retention(meta):
         return ManagedSession(digest=None)
+    requester: Final = as_str_mapping(meta.get("requester_metadata")) or {}
     ids: Final = (
         meta.get("session_id"),
         meta.get("conversation_id"),
@@ -712,6 +719,7 @@ async def admit(
         if reason == "input_limit":
             raise HTTPException(422, reason)
         raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason)
+    metadata: Final = chat.metadata or {}
     return Managed(
         call_id,
         chat.model,
@@ -722,6 +730,11 @@ async def admit(
         pref_key,
         tools,
         privacy_notice=protected.privacy_notice,
+        allow_message_logging=(
+            protected.allow_message_logging
+            and not metadata.get("turn_off_message_logging")
+            and not _no_retention(metadata)
+        ),
         tool_restore=protected.tool_restore if chat.tools and chat.tool_choice != "none" else {},
         legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
         phone_tail_requested=chat.phone_tail_requested() and protected.can_restore_phone_tail(),
