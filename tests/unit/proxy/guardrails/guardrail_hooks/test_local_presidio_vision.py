@@ -409,3 +409,56 @@ async def test_managed_marker_is_bound_to_server_call_id() -> None:
         with pytest.raises(HTTPException):
             await guard.async_pre_call_hook(data=request)
         assert not provider.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("media", ["image", "mixed", "pdf"])
+async def test_notice_tracks_current_image_and_body_separately(
+    monkeypatch: pytest.MonkeyPatch, managed: bool, media: str
+) -> None:
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    original: Final = image_url(encode(_image(1)))
+    include_body: Final = media == "mixed"
+    attachment: Final = (
+        {"type": "file", "file": {"filename": "sample.pdf", "file_data": _pdf()}}
+        if media == "pdf"
+        else {"type": "image_url", "image_url": {"url": original}}
+    )
+    caption: Final = "Phone " + _NUMBER if include_body else "Read the title"
+    request: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [
+            {"role": "user", "content": "old@example.org"},
+            {"role": "assistant", "content": "Done"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": caption},
+                    attachment,
+                ],
+            },
+        ],
+    }
+    with respx.mock as provider:
+        provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        if managed:
+            checked = _checked(request, Privacy(scope="user"))
+            notice = checked.protected.privacy_notice
+            outgoing = checked.messages[-1].model_dump()["content"]
+        else:
+            await guard.async_pre_call_hook(data=request)
+            response = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "OK"}}])
+            result = await guard.async_post_call_success_hook(request, UserAPIKeyAuth(), response)
+            notice = result.model_dump().get("privacy_notice")
+            outgoing = request["messages"][-1]["content"]
+    assert outgoing[-1]["image_url"]["url"] != original
+    assert notice
+    rows: Final = notice["replacements"]
+    assert [(r["source"], r["original"]) for r in rows] == (
+        [("body", _NUMBER), ("attachment", _NUMBER)] if include_body else [("attachment", _NUMBER)]
+    )
+    assert len({r["surrogate"] for r in rows}) == 1
+    assert rows[0]["surrogate"] != _NUMBER

@@ -499,6 +499,7 @@ def _check(
         privacy,
         prefs,
         recognized,
+        image_positions=tuple(images) if recognized else (),
         visual_spans=tuple(page.spans for page in pages),
         blocked_pages=blocked_pages,
         visual_names=frozenset(images) if vision else frozenset(),

@@ -282,9 +282,7 @@ def _user_inputs(
                     offset += length
 
     latest: Final = latest_direct_user_index(turns, input_ranges=explicit)
-    selected: Final = (
-        frozenset(i for i in groups[latest] if bodies[i][0] == "body") if latest >= 0 else frozenset[int]()
-    )
+    selected: Final = frozenset(groups[latest]) if latest >= 0 else frozenset[int]()
     return MappingProxyType(dict(expanded_ranges())), selected
 
 
@@ -299,6 +297,7 @@ def protect_chat(
     session: ManagedSession | None = None,
     metadata: Mapping[str, object] | None = None,
     message_indexes: tuple[int, ...] = (),
+    image_positions: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
     blocked_pages: tuple[Category, ...] = (),
@@ -371,6 +370,9 @@ def protect_chat(
     detector: Final = policies.gateway_detector()
     input_ranges, notice_users = _user_inputs(messages, bodies, message_indexes, metadata)
     image_start: Final = len(messages) + len(parts) - len(image_texts)
+    notice_images: Final = frozenset(
+        image_start + offset for offset, position in enumerate(image_positions) if position in notice_users
+    )
     context: Final = ScanContext(
         visual={**dict.fromkeys(visual_names, ()), **{image_start + i: spans for i, spans in enumerate(visual_spans)}},
         session=session,
@@ -382,7 +384,7 @@ def protect_chat(
         dialogue=dialogue,
         users=users,
         input_ranges=input_ranges,
-        notice_users=frozenset() if summary else notice_users,
+        notice_users=frozenset() if summary else notice_users | notice_images,
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
         blocked_pages=blocked_pages,

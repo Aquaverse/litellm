@@ -2121,6 +2121,63 @@ def test_openclaw_input_tracks_the_wire_message_across_attachments_and_automatic
     assert all((value in outbound) == (policy.scope != "all") for value in automatic)
 
 
+@pytest.mark.parametrize("show", [True, False])
+def test_notice_excludes_previous_files_and_runtime_text(show: bool) -> None:
+    import base64
+
+    def file_part(text: str) -> Mapping[str, object]:
+        return {"type": "file", "file": {"filename": "note.txt", "file_data": base64.b64encode(text.encode()).decode()}}
+
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": show},
+        "messages": [
+            {"role": "user", "content": [file_part("old@example.org")]},
+            {"role": "assistant", "content": "Done"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "reader@example.org"},
+                    file_part("file@example.org"),
+                ],
+            },
+            {"role": "user", "content": _PROMPT_UPDATE},
+        ],
+    }
+    protected: Final = _checked_wire(Privacy(), body).protected
+    aliases: Final = {original: alias for alias, original in protected.restore.items()}
+    assert "old@example.org" in aliases
+    expected: Final = [
+        {"source": src, "type": "EMAIL", "original": email, "surrogate": aliases[email]}
+        for src, email in (("body", "reader@example.org"), ("attachment", "file@example.org"))
+    ]
+    assert protected.privacy_notice == ({"replacements": expected} if show else None)
+
+
+def test_notice_leaves_room_for_both_sources_under_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector, RegexFallbackAnalyzer
+
+    detector: Final = PiiDetector(LocalPresidioConfig(notice_max_items=2), analyzer=RegexFallbackAnalyzer())
+    monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+    text: Final = 'first@example.org and second@example.org\n<file name="a.txt">file@example.org</file>'
+    request: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [{"role": "user", "content": text}],
+    }
+    result: Final = _checked_wire(Privacy(), request).protected
+    aliases: Final = {value: key for key, value in result.restore.items()}
+    assert result.privacy_notice == {
+        "replacements": [
+            {"source": src, "type": "EMAIL", "original": email, "surrogate": aliases[email]}
+            for src, email in (("body", "first@example.org"), ("attachment", "file@example.org"))
+        ],
+        "omitted": 1,
+    }
+
+
 def test_openclaw_input_authored_update_is_analyzed_and_shown(monkeypatch: pytest.MonkeyPatch) -> None:
     import hashlib
 
@@ -2383,12 +2440,13 @@ async def test_count_only_reply_has_no_replacement_log() -> None:
 async def test_private_replacements_require_opt_in_and_authorization(show: bool, ui: bool, key: str) -> None:
     import json
     from collections.abc import AsyncGenerator
+
     from litellm.types.utils import ModelResponse
 
     email: Final = "reader@example.org"
     managed, alias = _managed_reply(email, key=key, ui=ui, show=show)
     expected: Final = (
-        {"replacements": [{"type": "EMAIL", "original": email, "surrogate": alias}]}
+        {"replacements": [{"source": "body", "type": "EMAIL", "original": email, "surrogate": alias}]}
         if show and ui and key == "active"
         else None
     )

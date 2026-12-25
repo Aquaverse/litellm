@@ -121,8 +121,7 @@ class Job:
         anonymizer: ConversationAnonymizer,
         policy: EffectiveRequestPolicy,
         font: str,
-        emitted: set[str],  # mutable-ok: aliases written to verified images
-    ) -> tuple[bytes, ...]:
+    ) -> tuple[tuple[bytes, tuple[ReplacementEdit, ...]], ...]:
         def edits(seg: TextSegment) -> tuple[ReplacementEdit, ...]:
             if policy.enabled:
                 planned: Final[list[ReplacementEdit]] = []  # mutable-ok: collect tiered policy decisions
@@ -133,32 +132,32 @@ class Job:
                 raise HTTPException(422, "unresolved_attachment_value")
             return replacements
 
-        def render_one(page: Page, seg: TextSegment) -> bytes:
+        def render_one(page: Page, seg: TextSegment) -> tuple[bytes, tuple[ReplacementEdit, ...]]:
             changes: Final = edits(seg)
-            verified: Final = page.render(changes, font)
-            emitted.update(value for _, _, value in changes)
-            return verified
+            return page.render(changes, font), changes
 
         return tuple(render_one(page, seg) for page, seg in zip(self.pages, self.segments, strict=True))
 
 
 def finalize(
     jobs: tuple[Job, ...], anon: ConversationAnonymizer, policy: EffectiveRequestPolicy, font: str
-) -> frozenset[str]:
-    emitted: Final[set[str]] = set()  # mutable-ok: published only after all pages pass
-    verified: Final = tuple(job.render(anon, policy, font, emitted) for job in jobs)
-    for job, images in zip(jobs, verified, strict=True):
+) -> Mapping[str, tuple[ReplacementEdit, ...]]:
+    verified: Final = tuple(job.render(anon, policy, font) for job in jobs)
+    for job, results in zip(jobs, verified, strict=True):
         carrier = job.carrier
         index = next(i for i, item in enumerate(carrier.parts) if item is carrier.part)
+        images = tuple(image for image, _ in results)
         carrier.parts[index : index + 1] = tuple(carrier.blocks(images))
-    return frozenset(emitted)
+    pages: Final = chain.from_iterable(job.segments for job in jobs)
+    return {seg.field_path: edits for seg, (_, edits) in zip(pages, chain.from_iterable(verified), strict=True)}
 
 
 def restoration(
-    anon: ConversationAnonymizer, emitted: frozenset[str] | None, written: tuple[str, ...]
+    anon: ConversationAnonymizer, edits: Mapping[str, tuple[ReplacementEdit, ...]] | None, written: tuple[str, ...]
 ) -> Mapping[str, str]:
-    if emitted is None:
+    if edits is None:
         return anon.restore_map()
+    emitted: Final = frozenset(value for _, _, value in chain.from_iterable(edits.values()))
     visible: Final = "\x00".join(written)
     return {alias: original for alias, original in anon.restore_map().items() if alias in emitted or alias in visible}
 

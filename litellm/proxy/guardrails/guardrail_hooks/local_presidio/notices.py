@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from itertools import chain
+from itertools import chain, islice
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, NamedTuple
 
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
@@ -924,20 +924,39 @@ def user_replacements(
     return "\n".join(pieces), shown
 
 
-def structured_notice(
-    config: LocalPresidioConfig, shown: Mapping[str, str], categories: Mapping[str, str]
-) -> PrivacyNotice | None:
+class NoticeEntry(NamedTuple):
+    source: Literal["body", "attachment"]
+    original: str
+    surrogate: str
+    category: str
+
+
+def structured_notice(config: LocalPresidioConfig, entries: Iterable[NoticeEntry]) -> PrivacyNotice | None:
+    shown: Final[dict[tuple[str, str], NoticeEntry]] = {}  # mutable-ok: first occurrence per source
+    for entry in entries:
+        shown.setdefault((entry.source, entry.original), entry)
     if not shown:
         return None
     limit: Final = min(max(config.notice_max_items, 1), 20)
+    remaining: Final = iter(shown.values())
+    first: Final = tuple(islice(remaining, limit))
+    other: Final = (
+        next((row for row in remaining if row.source != first[0].source), None)
+        if limit > 1 and len(shown) > limit and len({row.source for row in first}) == 1
+        else None
+    )
+    visible: Final = (*first[:-1], other) if other else first
     return {
         "replacements": [
             {
-                "type": categories.get(original, "PII"),
-                "original": mask_for_log(original) if config.show_replacements_original == "masked" else original,
-                "surrogate": alias,
+                "source": row.source,
+                "type": row.category,
+                "original": mask_for_log(row.original)
+                if config.show_replacements_original == "masked"
+                else row.original,
+                "surrogate": row.surrogate,
             }
-            for original, alias in tuple(shown.items())[:limit]
+            for row in visible
         ],
         **({"omitted": len(shown) - limit} if len(shown) > limit else {}),
     }

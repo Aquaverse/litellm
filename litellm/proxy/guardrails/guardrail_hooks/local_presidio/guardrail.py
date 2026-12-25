@@ -4,7 +4,7 @@ import asyncio
 import copy
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -84,10 +84,15 @@ from .models import (
     TextSegment,
 )
 from .notices import (
+    DESKTOP_FILE_RE,
+    NoticeEntry,
     apply_mandatory_request_protection,
     clean_request_history,
+    direct_user_notice_ranges,
     is_openclaw_request,
     latest_direct_user_index,
+    message_input_ranges,
+    range_is_within_any,
     structured_notice,
     turn_notice,
     user_replacements,
@@ -268,6 +273,29 @@ def _populate_image_job_edits(
                 job_edits.append((line, reps))
         job.edits = tuple(job_edits)
     return sum(_job_edit_count(job) for job in image_jobs)
+
+
+def _attachment_edits(
+    messages: Sequence[object],
+    notice_user: int,
+    image_jobs: Sequence[ImageJob],
+    pdf_segments: Sequence[TextSegment],
+    visual: Sequence[vision_inputs.Job],
+    page_edits: Mapping[str, tuple[ReplacementEdit, ...]] | None,
+    anonymizer: ConversationAnonymizer,
+) -> Iterator[tuple[str, tuple[ReplacementEdit, ...]]]:
+    for job in image_jobs:
+        if job.msg_index == notice_user:
+            yield from ((line.text, edits) for line, edits in job.edits)
+    prefix: Final = f"messages[{notice_user}].content["
+    for seg in pdf_segments:
+        if seg.field_path.startswith(prefix):
+            yield seg.text, anonymizer.find_replacements(seg.text, seg.spans)
+    if page_edits:
+        content: Final = (as_str_mapping(messages[notice_user]) or {}).get("content")
+        for visual_job in visual:
+            if visual_job.carrier.parts is content:
+                yield from ((seg.text, page_edits[seg.field_path]) for seg in visual_job.segments)
 
 
 def _collect_high_risk_residuals(new_text: str, anonymizer: ConversationAnonymizer) -> tuple[str, ...]:
@@ -604,32 +632,46 @@ class LocalPresidioGuardrail(CustomGuardrail):
         self,
         anonymizer: ConversationAnonymizer,
         segments: Sequence[TextSegment],
+        attachments: Iterator[tuple[str, tuple[ReplacementEdit, ...]]],
         user_index: int,
         requested: bool,
         restore: Mapping[str, str],
     ) -> tuple[str, PrivacyNotice | None]:
         if user_index < 0:
             return "", None
-        turn_text, shown = user_replacements(
-            (
-                (seg.text, anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ()))
-                for seg in segments
-                if seg.role == "user"
-                and seg.msg_index == user_index
-                and seg.setter is not None
-                and (seg.analyze or self._config.apply_map_to_other_roles)
-            ),
-            anonymizer,
-        )
+
+        def body_segments() -> Iterator[tuple[str, tuple[ReplacementEdit, ...]]]:
+            for seg in segments:
+                if seg.role != "user" or seg.msg_index != user_index or seg.setter is None:
+                    continue
+                if seg.analyze or self._config.apply_map_to_other_roles:
+                    yield seg.text, anonymizer.find_replacements(seg.text, seg.spans if seg.analyze else ())
+
         if not requested:
+            turn_text, shown = user_replacements(body_segments(), anonymizer)
             return turn_notice(self._config, turn_text, shown), None
-        categories: Final[dict[str, str]] = {}  # mutable-ok: index current message spans
-        for segment in segments:
-            if segment.msg_index == user_index:
-                for start, end, category, _ in segment.spans:
-                    categories[anonymizer.replacement_key(segment.text[start:end])] = category
-        reversible: Final = {raw: alias for raw, alias in shown.items() if alias in restore}
-        return "", structured_notice(self._config, reversible, categories)
+
+        def entries() -> Iterator[NoticeEntry]:
+            for text, edits in body_segments():
+                ranges = direct_user_notice_ranges(text)
+                files = tuple(block.span() for block in DESKTOP_FILE_RE.finditer(text))
+                for start, end, alias in edits:
+                    if alias not in restore or not range_is_within_any(start, end, ranges):
+                        continue
+                    raw = anonymizer.replacement_key(text[start:end])
+                    yield NoticeEntry(
+                        "attachment" if range_is_within_any(start, end, files) else "body",
+                        raw,
+                        alias,
+                        anonymizer.entity_types.get(raw, "PII"),
+                    )
+            for text, changes in attachments:
+                for start, end, alias in changes:
+                    if alias in restore:
+                        raw = anonymizer.replacement_key(text[start:end])
+                        yield NoticeEntry("attachment", raw, alias, anonymizer.entity_types.get(raw, "PII"))
+
+        return "", structured_notice(self._config, entries())
 
     async def _write_audit_or_fail(self, record: GuardrailAuditRecord, data: object) -> None:
         try:
@@ -1078,7 +1120,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             and not is_openclaw_request(data)
         )
         notice_user: Final = (
-            latest_direct_user_index(messages)
+            latest_direct_user_index(messages, input_ranges=message_input_ranges(messages, metadata))
             if policy.allow_ui_restore and not is_context_summary and (requested or legacy)
             else -1
         )
@@ -1136,7 +1178,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 image_segments,
                 policy=policy,
             )
-            emitted: Final = (
+            page_edits: Final = (
                 await asyncio.to_thread(vision_inputs.finalize, visual, anonymizer, policy, cfg.image_font)
                 if visual
                 else None
@@ -1172,9 +1214,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         if receipt is not None:
             _store_receipt_in_metadata(data, receipt)
-        restoration: Final = vision_inputs.restoration(anonymizer, emitted, written)
+
+        restoration: Final = vision_inputs.restoration(anonymizer, page_edits, written)
+        attachment_edits: Final = _attachment_edits(
+            messages, notice_user, image_jobs, pdf_segments, visual, page_edits, anonymizer
+        )
         notice, privacy_notice = self._replacement_notice(
-            anonymizer, view.segments, notice_user, requested, restoration
+            anonymizer, view.segments, attachment_edits, notice_user, requested, restoration
         )
         restore_map: Final = RestoreMap(
             restoration,

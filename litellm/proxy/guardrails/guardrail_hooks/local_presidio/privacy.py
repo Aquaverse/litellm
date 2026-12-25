@@ -35,6 +35,7 @@ from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, IRREVERSIBLE_ENTITY_TYPES
 from .models import DetectedEntity, PrivacyNotice, ReplacementEdit, SpanTuple
 from .notices import (
     DESKTOP_FILE_RE,
+    NoticeEntry,
     direct_user_notice_ranges,
     has_openclaw_user_wrapper,
     range_is_within_any,
@@ -1072,25 +1073,44 @@ def _notice(
     if not restore or not (cfg.show_replacements or requested) or not context.notice_users:
         return "", None
 
-    def segments() -> Iterator[tuple[str, tuple[ReplacementEdit, ...], InputRanges | None]]:
+    def entries() -> Iterator[NoticeEntry]:
         for i in sorted(context.notice_users):
-            yield (
+            source, text = parts[i]
+            direct = context.input_ranges.get(i)
+            ranges = direct if direct is not None else direct_user_notice_ranges(text)
+            for match, (start, end, alias) in zip(matches[i], edits[i], strict=True):
+                if alias not in restore:
+                    continue
+                if (
+                    source == "body"
+                    and not (match.embedded and direct is not None)
+                    and not range_is_within_any(start, end, ranges)
+                ):
+                    continue
+                yield NoticeEntry(
+                    "attachment" if match.embedded else source,
+                    engine.replacement_key(text[start:end]),
+                    alias,
+                    match.category,
+                )
+
+    if requested:
+        return "", structured_notice(cfg, entries())
+    text, shown = user_replacements(
+        (
+            (
                 parts[i][1],
                 tuple(
                     edit for m, edit in zip(matches[i], edits[i], strict=True) if not m.embedded and edit[2] in restore
                 ),
                 context.input_ranges.get(i),
             )
-
-    text, shown = user_replacements(segments(), engine)
-    if not requested:
-        return turn_notice(cfg, text, shown), None
-    categories: Final[dict[str, str]] = {}  # mutable-ok: index current message spans
-    for i in context.notice_users:
-        for match in matches[i]:
-            if not match.embedded:
-                categories[engine.replacement_key(parts[i][1][match.start : match.end])] = match.category
-    return "", structured_notice(cfg, shown, categories)
+            for i in sorted(context.notice_users)
+            if parts[i][0] == "body"
+        ),
+        engine,
+    )
+    return turn_notice(cfg, text, shown), None
 
 
 def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
