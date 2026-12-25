@@ -18,6 +18,7 @@ EARLY_FAILURES: Final = (
     "provider_disabled",
     "provider_model_not_approved",
     "provider_credential_unavailable",
+    "privacy_detector_unavailable",
     "invalid_provider_approvals",
     "unknown_provider",
     "output_limit",

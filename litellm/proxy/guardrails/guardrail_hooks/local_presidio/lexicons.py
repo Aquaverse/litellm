@@ -260,6 +260,7 @@ BASE_ZH_PERSON_EXCLUDED_WORDS: Final[frozenset[str]] = frozenset(
         "你们",
         "他们",
         "大家",
+        "任何人",
         "本人",
         "有事",
         "信息",

@@ -1343,6 +1343,13 @@ def _admission_store(
             version: Final = 2 if resource == changed and "lock" in events else 1
             return ({"version": version, "payload": settings[resource]},)
         assert 'INSERT INTO "AskPepio_GatewayCall"' in sql
+        if args[8] == "denied":
+            import json
+
+            assert args[0] == args[6] and args[9] == 0
+            assert json.loads(str(args[11])) == {"reason": "privacy_detector_unavailable"}
+            events.append(f"denied:{args[6]}")
+            return ({"call_id": args[0]},)
         events.append("record")
         assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text="[REDACTED]") + 2 * 10)
         return ({"call_id": args[0]},)
@@ -1356,6 +1363,53 @@ def _admission_store(
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+async def test_detector_timeout_is_traceable_and_retry_keeps_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from fastapi import Request
+
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
+        PiiDetector,
+        RemotePresidioOnnxAnalyzer,
+    )
+
+    events: Final[list[str]] = []  # mutable-ok: capture the order of detection and admission
+    store: Final = _admission_store(None, events, monkeypatch)
+    monkeypatch.setattr(gateway_runtime, "runtime_store", lambda: store)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    auth: Final = UserAPIKeyAuth(org_id="org", api_key="bound", metadata={"askpepio_instance_id": "pc"})
+    raw: Final = b'{"model":"demo","max_tokens":10,"messages":[{"role":"user","content":"mail@example.org"}]}'
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw}
+
+    request: Final = Request({"type": "http", "headers": []}, receive)
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        assert b"mail@example.org" in req.content
+        events.append("scan")
+        if events.count("scan") == 1:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(200, json=[])
+
+    url: Final = "https://analyzer.example.org"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(base_url=url, http_client=HTTPHandler(client=client), max_retries=0)
+        detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=url), analyzer=remote)
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+        with pytest.raises(HTTPException) as error:
+            await gateway_runtime.prepare(request, auth)
+        assert (error.value.status_code, error.value.detail) == (503, "privacy_detector_unavailable")
+        assert error.value.headers and events == ["scan", f"denied:{error.value.headers['X-Request-ID']}"]
+        assert gateway_runtime.current(request) is None
+        admitted: Final = await gateway_runtime.prepare(request, auth)
+        assert admitted and admitted.messages[0].content == "[REDACTED]"
+        assert events.count("scan") == 2 and events.count("record") == 1
 
 
 @pytest.mark.asyncio
@@ -1428,6 +1482,40 @@ def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> 
     aliases: Final = {v: k for k, v in result.restore.items()}
     assert set(aliases) == {email, "王小明"}
     assert result.texts == (text.replace(email, aliases[email]).replace("王小明", aliases["王小明"]),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["user", "all"])
+@pytest.mark.parametrize(
+    ("phone", "mailbox", "quantity"),
+    [("+1 202-555-0147", "packets9m", 58), ("13874260000", "orders7x", 43), ("13800008246", "delivery", 37)],
+)
+async def test_contact_puzzle_protects_model_input_without_rewriting_instructions(
+    scope: str, phone: str, mailbox: str, quantity: int
+) -> None:
+    email: Final = f"{mailbox}@example.invalid"
+    instruction: Final = "不使用工具或联系任何人。"
+    prompt: Final = (
+        f"{instruction}收货电话 {phone}，邮箱 {email}，灯架 {quantity} 套。"
+        "只返回数量、电话中从右数第 5 到 8 位这四个数字按原顺序相加的算式和结果，以及邮箱用户名倒数第 2 个字符。"
+    )
+    body: Final = {
+        "model": "demo",
+        "messages": [{"role": "user", "content": prompt}],
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+    }
+    checked: Final = _checked_wire(Privacy.model_validate({"scope": scope}), body)
+    aliases: Final = {original: alias for alias, original in checked.protected.restore.items()}
+    assert set(aliases) == {phone, email}
+    masked: Final = prompt.replace(phone, aliases[phone]).replace(email, aliases[email])
+    assert phone not in masked and mailbox not in masked
+    managed: Final = gateway_runtime.Managed(
+        "call", "demo", checked.messages, checked.protected.restore, _restoration_store(), "active", None
+    )
+    assert managed.sanitized()["messages"] == [{"role": "user", "content": masked}]
+    digits: Final = re.sub(r"\D", "", aliases[phone])[-8:-4]
+    answer: Final = f"{quantity} 套，{' + '.join(digits)} = {sum(map(int, digits))}，{aliases[email].split('@')[0][-2]}"
+    assert await managed.display(answer) == answer
 
 
 def test_phone_shaped_operands_keep_their_value_without_weakening_mandatory_rules() -> None:
