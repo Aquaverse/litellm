@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
@@ -257,6 +258,33 @@ async def test_managed_block_on_later_page_prevents_all_egress(monkeypatch: pyte
         assert not provider.calls
 
 
+def test_privacy_block_collects_body_and_all_local_pages_before_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    parts: Final = [
+        {"type": "text", "text": "demo@example.org"},
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+        {"type": "file", "file": {"filename": "private.pdf", "file_data": _pdf()}},
+    ]
+    policy: Final = Privacy(
+        rules={"PHONE": "block", "EMAIL": "block"},
+        keywords=[{"term": "Sample 3", "action": "block", "rule_id": "stop"}],
+    )
+    with respx.mock as provider:
+        with pytest.raises(HTTPException, match="privacy_blocked") as denial:
+            _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, policy)
+        failure: Final = proxy_exception_from_http_exception(denial.value, {})
+        assert failure.provider_specific_fields == {
+            "privacy_block": {
+                "reasons": [
+                    {"source": "body", "category": "EMAIL"},
+                    {"source": "attachment", "category": "PHONE"},
+                    {"source": "attachment", "category": "TERM"},
+                ],
+            }
+        }
+        assert not provider.calls
+
+
 @pytest.mark.asyncio
 async def test_streaming_json_restores_values_only_after_authorization() -> None:
     async def events() -> AsyncGenerator[str, None]:
@@ -324,8 +352,12 @@ def test_mandatory_managed_policy_on_image(monkeypatch: pytest.MonkeyPatch, acti
     with respx.mock(assert_all_called=False) as provider:
         route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
         if action == "block":
-            with pytest.raises(HTTPException, match="privacy_blocked"):
+            with pytest.raises(HTTPException, match="privacy_blocked") as denial:
                 _checked(request, policy)
+            failure: Final = proxy_exception_from_http_exception(denial.value, {})
+            assert failure.provider_specific_fields == {
+                "privacy_block": {"reasons": [{"source": "attachment", "category": "PHONE"}]}
+            }
             assert not route.calls
         else:
             checked = _checked(request, policy)
