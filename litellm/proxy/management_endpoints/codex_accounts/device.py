@@ -24,7 +24,7 @@ from litellm.llms.chatgpt.common_utils import (
 )
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
-from litellm.router_utils.pre_call_checks.chatgpt_quota import Store
+from litellm.router_utils.pre_call_checks.chatgpt_store import Store
 
 
 class CodexGroup(BaseModel):

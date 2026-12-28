@@ -1,8 +1,9 @@
-# Enroll subscriptions under Model Management > Connect Codex.
+# Enroll subscriptions under Codex accounts > Connect Codex.
 # Set the same DATABASE_URL, LITELLM_MASTER_KEY, LITELLM_SALT_KEY and Redis settings on every worker.
 model_list: []
 
 router_settings:
+  # Optional. Omit the three Redis entries to share quota, logins and refresh leases via PostgreSQL.
   redis_host: os.environ/REDIS_HOST
   redis_port: os.environ/REDIS_PORT
   redis_password: os.environ/REDIS_PASSWORD

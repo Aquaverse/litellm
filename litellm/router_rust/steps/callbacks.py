@@ -356,9 +356,10 @@ class OptionalChecks:
         if checks is None:
             return
         if "chatgpt_quota" in checks and self.chatgpt_quota is None:
-            from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
+            from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
+            from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 
-            self.chatgpt_quota = ChatGPTQuota(RedisQuotaStore(self._cache))
+            self.chatgpt_quota = ChatGPTQuota(SharedQuotaStore(self._cache))
         self._add_affinity(checks)
         self._add_encrypted_content_affinity("encrypted_content_affinity" in checks)
         for name in checks:

@@ -2743,6 +2743,14 @@ model LiteLLM_ChatUIMessage {
   @@id([conversation_id, seq])
 }
 
+model LiteLLM_CodexState {
+  key        String   @id
+  value      String
+  expires_at DateTime @client.Timestamptz(6)
+
+  @@index([expires_at])
+}
+
 model AskPepio_AdminGrant {
   grant_id        String   @id @default(uuid())
   issuer          String

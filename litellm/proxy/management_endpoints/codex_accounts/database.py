@@ -17,7 +17,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helpe
 from litellm.proxy.management_endpoints.codex_accounts.device import Account, renew
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.router_utils.pre_call_checks.chatgpt_quota import RedisQuotaStore, Store
+from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore, Store
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_UserProviderCredentials as Row
@@ -171,7 +171,7 @@ def accounts() -> Accounts:
 
     if prisma_client is None or llm_router is None:
         raise RuntimeError("Codex storage unavailable")
-    return Accounts(_Repository(prisma_client, use_writer=True).table, RedisQuotaStore(llm_router.health().store))
+    return Accounts(_Repository(prisma_client, use_writer=True).table, SharedQuotaStore(llm_router.health().store))
 
 
 async def resolve(ref: str) -> ChatGPTClientCredential:

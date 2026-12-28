@@ -7,13 +7,12 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import ClassVar, Final, Protocol
+from typing import ClassVar, Final
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_router_logger
-from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
@@ -25,42 +24,9 @@ from litellm.llms.chatgpt.common_utils import (
     get_chatgpt_request_credential,
 )
 from litellm.llms.chatgpt.quota import Limits, fetch_limits, fetch_usage, response_headers
+from litellm.router_utils.pre_call_checks.chatgpt_store import RedisQuotaStore, Store
 
-# Compare the exact value read, so a late refresh or response cannot replace a newer snapshot.
-_ACCESS: Final = """
-local current = redis.call('GET', KEYS[1]) or ''
-if #ARGV == 0 then return current end
-if current ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-return 1
-"""
-
-
-class Store(Protocol):
-    async def read(self, key: str) -> str: ...
-    async def replace(self, key: str, previous: str, value: str, ttl: int) -> bool: ...
-
-
-@dataclass(frozen=True, slots=True)
-class RedisQuotaStore:
-    cache: DualCache
-
-    async def _access(self, key: str, args: Sequence[str | int]) -> object:
-        redis: Final = self.cache.redis_cache
-        if redis is None:
-            raise RuntimeError("ChatGPT quota routing requires router Redis")
-        return await redis.async_register_script(_ACCESS)(keys=[key], args=args)
-
-    async def read(self, key: str) -> str:
-        raw: Final = await self._access(key, ())
-        if isinstance(raw, bytes):
-            return raw.decode()
-        if isinstance(raw, str):
-            return raw
-        raise RuntimeError("ChatGPT quota store unavailable")
-
-    async def replace(self, key: str, previous: str, value: str, ttl: int) -> bool:
-        return await self._access(key, (previous, value, ttl)) == 1
+__all__ = ("ChatGPTQuota", "RedisQuotaStore", "Snapshot", "Store")
 
 
 class Snapshot(BaseModel):
@@ -220,7 +186,7 @@ class ChatGPTQuota:
         if len(excluded) == len(deployments):
             if any(s is None or s.limits is None for s in states.values()):
                 raise ServiceUnavailableError(
-                    "ChatGPT subscription usage unavailable. Check router Redis and login.", "chatgpt", model
+                    "ChatGPT subscription usage unavailable. Check shared storage and login.", "chatgpt", model
                 )
             wait: Final = min(s.check_at for s in states.values() if s is not None) - int(self.clock())
             raise RateLimitError(

@@ -28,12 +28,15 @@ from litellm.proxy.management_endpoints.codex_accounts.management import (
     list_accounts,
     set_paused,
 )
+from litellm.proxy.management_endpoints.codex_accounts.postgres import postgres_store
 from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model, get_db_model
 from litellm.router import Router
-from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
+from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
+from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
 ChatGPTQuota.load_account = staticmethod(resolve)
+SharedQuotaStore.postgres = postgres_store
 
 router: Final = APIRouter(prefix="/codex/accounts", tags=["model management"])
 
@@ -61,10 +64,8 @@ async def _context(response: Response, admin: Annotated[UserAPIKeyAuth, Depends(
     if llm_router is None or not isinstance(checks, list) or "chatgpt_quota" not in checks:
         raise HTTPException(503, "Enable chatgpt_quota in router_settings.optional_pre_call_checks.")
     cache: Final = llm_router.health().store
-    if cache.redis_cache is None:
-        raise HTTPException(503, "Configure router Redis.")
     response.headers["Cache-Control"] = "no-store"  # rebind-ok: FastAPI uses the injected response for the cache policy
-    return _Context(admin, DeviceFlow(RedisQuotaStore(cache), admin.user_id or "master"), llm_router)
+    return _Context(admin, DeviceFlow(SharedQuotaStore(cache), admin.user_id or "master"), llm_router)
 
 
 def _groups(models: Router) -> tuple[CodexGroup, ...]:
@@ -136,7 +137,7 @@ async def start_codex_login(group: CodexGroup, ctx: Annotated[_Context, Depends(
         raise
     except Exception:  # noqa: BLE001  # upstream error bodies may contain device credentials
         raise HTTPException(
-            502, "Cannot start device login. Check Redis and authentication service connectivity."
+            502, "Cannot start device login. Check shared storage and authentication service connectivity."
         ) from None
 
 
