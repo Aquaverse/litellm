@@ -518,10 +518,18 @@ _AUTH_CONTEXT: Final = re.compile(
 )
 
 
-def _workflow_accounts(text: str, credentials: tuple[DetectedEntity, ...]) -> frozenset[tuple[int, int]]:
+def _workflow_accounts(
+    text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
+) -> Iterator[tuple[int, int]]:
     if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials) or _AUTH_CONTEXT.search(text):
-        return frozenset()
-    return frozenset(m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
+        return
+    if enabled:
+        yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
+    # Evaluate the same record boundaries as the attachment scan before a whole-message
+    # credential block can win. Keep the full message for authentication context.
+    for start, end in inline:
+        for match in _WORKFLOW_ACCOUNT.finditer(text[start:end]):
+            yield start + match.start("account"), start + match.end("account")
 
 
 def _matches(
@@ -531,6 +539,7 @@ def _matches(
     terms: _Terms,
     credentials: tuple[DetectedEntity, ...],
     ranges: InputRanges,
+    inline: InputRanges = (),
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
@@ -538,7 +547,7 @@ def _matches(
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
         yield from _pattern_matches(text, policy, enabled, ranges)
-        accounts: Final = _workflow_accounts(text, credentials) if enabled else frozenset[tuple[int, int]]()
+        accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
         for item in credentials:
             if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
                 yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
@@ -854,6 +863,7 @@ def _scan(
     tier: EffectiveRequestPolicy,
     ranges: Mapping[int, InputRanges],
     model_ranges: Mapping[int, InputRanges],
+    inline: Mapping[int, InputRanges] = MappingProxyType({}),
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -866,14 +876,17 @@ def _scan(
         text: ocr_credentials(text) if text in context.ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
+    match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
     matches_by_key: Final = {
-        (text, enabled, windows): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()), windows)
-        for text, enabled, windows in dict.fromkeys(keys)
+        (text, enabled, windows, files): _matches(
+            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files
+        )
+        for text, enabled, windows, files in dict.fromkeys(match_keys)
     }
 
     local: Final = tuple(
         (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
-        for i, key in enumerate(keys)
+        for i, key in enumerate(match_keys)
     )
     if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):
         return local
@@ -1064,7 +1077,12 @@ def _scan_with_files(
             )
         },
     }
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows)
+    inline: Final = {
+        i: tuple(block.span(2) for _, block in group)
+        for i, group in groupby(blocks, key=lambda item: item[0])
+        if scan_files and policy.enabled("attachment", prefs)
+    }
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows, inline)
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(

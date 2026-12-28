@@ -8,7 +8,7 @@ from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.rust_bridge import _rust
 
-from .contact_checks import hide_check_results
+from .contact_checks import ContactCheckFilter, hide_check_results
 from .restorer import (
     ChatToolBuffer,
     TextRestorer,
@@ -136,6 +136,7 @@ async def restore_stream(
 
     # A numeric guess may arrive before the end of its field. Only hold an
     # incomplete line on requests that actually contain protected checks.
+    checks: Final = ContactCheckFilter(hidden_checks)
     fragments: Final[list[str]] = []  # mutable-ok: assemble one line across SSE chunks
 
     async def flush() -> str:
@@ -144,7 +145,7 @@ async def restore_stream(
             return ""
         event: Final = last
         last = {}  # rebind-ok: finish, usage and DONE may all signal the same end
-        tail: Final = hide_check_results("".join(fragments), hidden_checks)
+        tail: Final = checks.apply("".join(fragments))
         fragments.clear()
         return await _finish(
             event,
@@ -178,10 +179,12 @@ async def restore_stream(
             if isinstance(content, str):
                 if hidden_checks:
                     prefix, newline, suffix = content.rpartition("\n")
-                    fragments.append(prefix)
-                    complete = hide_check_results("".join(fragments) + newline, hidden_checks) if newline else ""
                     if newline:
+                        fragments.append(prefix)
+                        complete = checks.apply("".join(fragments) + newline)
                         fragments.clear()
+                    else:
+                        complete = ""
                     fragments.append(suffix)
                 else:
                     complete = content

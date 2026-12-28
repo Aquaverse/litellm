@@ -1531,6 +1531,39 @@ async def test_workflow_account_requires_authorized_restore(attachment: bool, mo
         assert await managed.display(f"{alias} 待复核") == f"{account if key == 'active' else alias} 待复核"
 
 
+@pytest.mark.parametrize("mode", ["block", "mask"])
+@pytest.mark.parametrize("scope", ["all", "attachments"])
+@pytest.mark.parametrize("padding", ["", "\n"])
+def test_inline_workflow_uses_file_boundaries(scope: str, mode: str, padding: str) -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={value}；Status=待复核"
+    text: Final = f'只写账号和状态。\n<file name="note.txt" mime="text/plain">{padding}{record}{padding}</file>'
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"ACCOUNT": mode}})
+    result: Final = protect((("body", text),), policy, Preferences())
+    assert not result.blocked and tuple(result.restore.values()) == (value,)
+    assert result.texts == (text.replace(value, next(iter(result.restore))),)
+    assert [(hit.source, hit.action) for hit in result.hits] == [("attachment", "replace")]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        '登录凭据：<file name="a.txt">{}</file>',
+        '<file name="a.txt">Login: {}</file>',
+        '<file name="a.txt">{}</file>\n密码=<PASSWORD>',
+        "<other>{}。</other>",
+    ],
+)
+def test_inline_workflow_cannot_override_login_context(template: str) -> None:
+    value: Final = "Sample-OPS-42"
+    text: Final = template.format(f"Account={value}；Status=待复核")
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", text),)
+    assert protect(parts, Privacy(scope="all"), Preferences()).blocked
+    policy: Final = Privacy(scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask"})
+    masked: Final = protect(parts, policy, Preferences())
+    assert not masked.restore and value not in masked.texts[0] and "[REDACTED]" in masked.texts[0]
+
+
 @pytest.mark.parametrize(
     "template",
     [
@@ -1634,7 +1667,31 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history", [True, False])
-async def test_protected_checks_hide_guesses_before_streaming_or_restoring(history: bool) -> None:
+@pytest.mark.parametrize(
+    ("guessed", "expected"),
+    [
+        (
+            "数量：13 台\n电话末四位数字之和：19\n邮箱用户名末字母：c",
+            "数量：13 台\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见",
+        ),
+        (
+            "|数量|电话末四位数字之和|邮箱用户名末字母|\n|---|---|---|\n|13 台|19|c|",
+            "|数量|电话末四位数字之和|邮箱用户名末字母|\n|---|---|---|\n|13 台|不可见|不可见|",
+        ),
+        (
+            "邮箱用户名末字母 | 数量 | 电话校验和\r\n:--- | ---: | :---:\r\nc | 13 台 | 19\r\nd | 7 台 | 11\r\n",
+            "邮箱用户名末字母 | 数量 | 电话校验和\r\n:--- | ---: | :---:\r\n不可见 | 13 台 | 不可见\r\n不可见 | 7 台 | 不可见\r\n",
+        ),
+        (
+            "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|19|\n|邮箱末字母|c|",
+            "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|不可见|\n|邮箱末字母|不可见|",
+        ),
+    ],
+    ids=["labeled", "table", "reordered-columns", "vertical"],
+)
+async def test_protected_checks_hide_guesses_before_streaming_or_restoring(
+    history: bool, guessed: str, expected: str
+) -> None:
     import json
     from collections.abc import AsyncGenerator
 
@@ -1655,8 +1712,7 @@ async def test_protected_checks_hide_guesses_before_streaming_or_restoring(histo
     managed: Final = _check_request(checked)
     assert managed.needs_restoration and not managed.restore
     assert "13 台。回访电话 不可见，邮箱 不可见。" in str(managed.messages[0].content)
-    guessed: Final = "数量：13 台\n电话末四位数字之和：19\n邮箱用户名末字母：c"
-    expected: Final = "数量：13 台\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见"
+    assert await managed.display(guessed) == expected
     response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": guessed}}])
     visible: Final = await managed.restored(response)
     assert visible.model_dump()["choices"][0]["message"]["content"] == expected
@@ -1684,6 +1740,9 @@ async def test_only_protected_checks_are_hidden_and_unrelated_quantities_survive
     managed: Final = _check_request(checked)
     assert managed.messages[0].content == "电话 不可见，邮箱 sample@example.invalid。" + question
     assert await managed.display("13 台，19，e") == "13 台，不可见，e"
+    header: Final = "|备注|电话末四位数字之和|邮箱末字母|\n|---|---|---|\n"
+    other: Final = "\n\n|品名|数量|单价|\n|---|---|---|\n|灯|13|19|"
+    assert await managed.display(header + r"|A\|B|19|e|" + other) == header + r"|A\|B|不可见|e|" + other
     assert await managed.display("电话末四位数字之和是19。数量为13台。") == "电话末四位数字之和是不可见。数量为13台。"
     ordinary: Final = text + "计算电话销售和线上销售的订单数量之和。"
     assert not protect((("body", ordinary),), policy, Preferences()).hidden_checks

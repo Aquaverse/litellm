@@ -16,7 +16,7 @@ _CHARACTER: Final = re.compile(
     r"(?:末|最后|倒数|首|第)[^。，、；\n]{0,16}(?:字母|字符|数字)"
 )
 _FIELD: Final = re.compile(
-    rf"(?P<label>(?P<kind>{_PHONE}|{_MAIL})[^:：=，,、；;。\n]{{0,48}}?(?:[:：=]|为|是)[ \t]*)[^，,、；;。\n]*"
+    rf"(?P<label>(?P<kind>{_PHONE}|{_MAIL})[^:：=，,、；;。|\n]{{0,48}}?(?:[:：=]|为|是)[ \t]*)[^，,、；;。|\n]*"
 )
 _COMPACT: Final = re.compile(
     r"(?P<quantity>(?:数量[：: ]*)?\d+(?:\.\d+)?[ \t]*[台套件个箱份]?)"
@@ -28,20 +28,65 @@ def requested_checks(question: str) -> frozenset[str]:
     return frozenset(kind for kind, pattern in (("PHONE", _SUM), ("EMAIL", _CHARACTER)) if pattern.search(question))
 
 
-def hide_check_results(text: str, checks: frozenset[str]) -> str:
-    """Suppress guesses in labeled fields and terse quantity, sum, character answers."""
-    if not checks:
-        return text
+_PIPE: Final = re.compile(r"(?<!\\)\|")
+_ALIGNMENT: Final = re.compile(r":?-+:?")
 
-    def field(match: re.Match[str]) -> str:
+
+class ContactCheckFilter:
+    """Keep Markdown column positions across complete lines of a single reply."""
+
+    def __init__(self, checks: frozenset[str]) -> None:
+        self._checks: Final = checks
+        self._header: tuple[bool, ...] = ()
+        self._columns: tuple[bool, ...] = ()
+
+    def _field(self, match: re.Match[str]) -> str:
         kind: Final = "PHONE" if re.fullmatch(_PHONE, match["kind"]) else "EMAIL"
-        return match["label"] + UNAVAILABLE if kind in checks else match[0]
+        return match["label"] + UNAVAILABLE if kind in self._checks else match[0]
 
-    def line(value: str) -> str:
-        if match := _COMPACT.fullmatch(value.strip()):
-            total: Final = UNAVAILABLE if "PHONE" in checks else match["sum"]
-            char: Final = UNAVAILABLE if "EMAIL" in checks else match["char"]
+    def _table(self, line: str) -> str:
+        cells: Final = _PIPE.split(line)
+        start: Final = int(not cells[0].strip())
+        end: Final = len(cells) - int(not cells[-1].strip())
+        row: Final = cells[start:end]
+        if self._header and len(row) == len(self._header) and all(_ALIGNMENT.fullmatch(c.strip()) for c in row):
+            self._columns = self._header
+            self._header = ()
+            return line
+        if not self._columns:
+            self._header = tuple(bool(requested_checks(cell) & self._checks) for cell in row)
+            return self._field_values(line)
+        # In a two-column field/value table the first cell labels the second.
+        vertical: Final = len(row) == 2 and not any(self._columns) and bool(requested_checks(row[0]) & self._checks)
+        columns: Final = (False, True) if vertical else self._columns
+        return "|".join(
+            re.sub(r"\S(?:.*\S)?", UNAVAILABLE, cell, count=1)
+            if start <= i < min(end, start + len(columns)) and columns[i - start]
+            else cell
+            for i, cell in enumerate(cells)
+        )
+
+    def _field_values(self, line: str) -> str:
+        if match := _COMPACT.fullmatch(line.strip()):
+            total: Final = UNAVAILABLE if "PHONE" in self._checks else match["sum"]
+            char: Final = UNAVAILABLE if "EMAIL" in self._checks else match["char"]
             return match["sep"].join((match["quantity"], total, char))
-        return _FIELD.sub(field, value)
+        return _FIELD.sub(self._field, line)
 
-    return "\n".join(line(value) for value in text.split("\n"))
+    def _line(self, line: str) -> str:
+        if _PIPE.search(line):
+            return self._table(line)
+        self._header = ()
+        self._columns = ()
+        return self._field_values(line)
+
+    def apply(self, text: str) -> str:
+        if not self._checks or not text:
+            return text
+        # A terminal newline completes a row, not an extra blank line between SSE chunks.
+        body: Final = text.removesuffix("\n")
+        return "\n".join(self._line(line) for line in body.split("\n")) + text[len(body) :]
+
+
+def hide_check_results(text: str, checks: frozenset[str]) -> str:
+    return ContactCheckFilter(checks).apply(text)
