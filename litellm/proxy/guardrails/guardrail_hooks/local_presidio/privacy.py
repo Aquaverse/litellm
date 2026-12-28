@@ -507,10 +507,12 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 
 # Only a structured workflow record qualifies for reversible protection. Keep the
 # original credential scan intact so the value is still isolated from remote NER.
+_WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
+_WORKFLOW_STATUS: Final = r"(?:待复核|待处理|已确认)(?=[\s;；。,.，]|$)"
 _WORKFLOW_ACCOUNT: Final = re.compile(
     r"(?:^|[：:；;。\n])[ \t]*(?i:Account)[ \t]*=[ \t]*"
-    r"(?P<account>[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12})"
-    r"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*(?:待复核|待处理|已确认)(?=[\s;；。,.，]|$)",
+    rf"(?P<account>{_WORKFLOW_ID.pattern})"
+    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{_WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
     r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth|token|username",
@@ -546,7 +548,7 @@ def _matches(
             if rule.enabled:
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
-        yield from _pattern_matches(text, policy, enabled, ranges)
+        yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
         accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
         for item in credentials:
             if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
@@ -801,6 +803,53 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
     return False
 
 
+_FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
+_RECORD_STATUS: Final = re.compile(rf"[ \t]+{_WORKFLOW_STATUS}")
+_TEAM_FIELD: Final = re.compile(
+    r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
+)
+
+
+def _storage_label(text: str, item: Match) -> bool:
+    if item.category != "PERSON" or item.action != "replace":
+        return False
+    if text[item.start : item.end] not in {"仓位", "库位", "货位", "工位"}:
+        return False
+    before: Final = text[max(0, item.start - 12) : item.start].rstrip(" \t")
+    after: Final = text[item.end : item.end + 32].lstrip(" \t")
+    return before.endswith("联系") and _FIELD_CODE.match(after) is not None
+
+
+def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
+    if item.category != "ORGANIZATION" or item.action != "replace":
+        return item
+    before: Final = text[max(0, item.start - 16) : item.start].rstrip(" \t:：")
+    if before.endswith(("订单", "工单", "售后单", "运单", "单号")):
+        code: Final = _FIELD_CODE.match(text, item.start)
+        if code and code.end() == item.end:
+            return None
+    if _WORKFLOW_ID.fullmatch(text, item.start, item.end) and _RECORD_STATUS.match(text, item.end):
+        action: Final = policy.mode("TERM")
+        if action != "off" and not _AUTH_CONTEXT.search(before):
+            return Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", action)
+    for field_match in _TEAM_FIELD.finditer(text, max(0, item.start - 41), min(len(text), item.end + 33)):
+        left, right = field_match.span("team")
+        if left <= item.start and item.end <= right:
+            return Match(left, right, item.category, item.rule, item.action, preferred=item.preferred)
+    return item
+
+
+def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
+    for item in extra:
+        candidate = _organization_field(text, item, policy)
+        if candidate is None:
+            continue
+        if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
+            yield item
+        else:
+            yield candidate
+
+
 def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
     starts: Final = frozenset(m.start for m in matches if m.category == "ADDRESS")
     for item in matches:
@@ -942,6 +991,7 @@ def _scan(
         enabled: Final = policy.enabled(src, prefs)
         contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
         ends: Final = frozenset(m.end for m in contacts.values())
+        text: Final = parts[index][1]
         extra: Final = (
             m
             for m in detected(index)
@@ -964,7 +1014,8 @@ def _scan(
                 and policy.mode(m.category) == "replace"
             )
         )
-        return tuple(dict.fromkeys(_address_matches(parts[index][1], (*baseline, *extra))))
+        resolved: Final = _field_matches(text, extra, policy, ranges.get(index))
+        return tuple(dict.fromkeys(_address_matches(text, (*baseline, *resolved))))
 
     return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
