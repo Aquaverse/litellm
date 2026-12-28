@@ -7,7 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import Final, Protocol
+from typing import ClassVar, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -17,8 +17,13 @@ from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.llms.chatgpt.authenticator import get_chatgpt_auth_file
-from litellm.llms.chatgpt.common_utils import get_chatgpt_request_credential
-from litellm.llms.chatgpt.quota import Limits, fetch_limits, response_headers
+from litellm.llms.chatgpt.common_utils import (
+    CHATGPT_API_BASE,
+    ChatGPTClientCredential,
+    get_chatgpt_default_headers,
+    get_chatgpt_request_credential,
+)
+from litellm.llms.chatgpt.quota import Limits, fetch_limits, fetch_usage, response_headers
 
 # Compare the exact value read, so a late refresh or response cannot replace a newer snapshot.
 _ACCESS: Final = """
@@ -93,14 +98,44 @@ def _weight(snapshot: Snapshot | None) -> float:
 
 @dataclass(frozen=True, slots=True)
 class ChatGPTQuota:
+    load_account: ClassVar[Callable[[str], Awaitable[ChatGPTClientCredential]] | None] = None
     store: Store
     fetch: Callable[[str], Awaitable[Limits | None]] = fetch_limits
     clock: Callable[[], float] = time.time
     draw: Callable[[], float] = random.random
 
+    async def _account(self, ref: str) -> ChatGPTClientCredential:
+        load: Final = ChatGPTQuota.load_account
+        if load is None:
+            raise RuntimeError("Database subscriptions require the proxy")
+        return await load(ref)
+
+    async def prepare(self, deployment: Mapping[str, object], kwargs: Mapping[str, object]) -> Mapping[str, object]:
+        ref: Final = _subscription(deployment)
+        if not ref or not ref.startswith("db://codex/") or get_chatgpt_request_credential(kwargs) is not None:
+            return kwargs
+        try:
+            credential: Final = await self._account(ref)
+        except Exception:  # noqa: BLE001  # keep database and token errors private
+            raise ServiceUnavailableError("Subscription unavailable", "chatgpt", str(kwargs.get("model"))) from None
+        safe: Final = {k: v for k, v in kwargs.items() if k != "chatgpt_auth_file"}
+        return {
+            **safe,
+            "api_key": credential.access_token,
+            "api_base": CHATGPT_API_BASE,
+            "custom_llm_provider": "chatgpt",
+        }
+
+    async def _fetch(self, path: str) -> Limits | None:
+        if not path.startswith("db://codex/"):
+            return await self.fetch(path)
+        credential: Final = await self._account(path)
+        headers: Final = get_chatgpt_default_headers(credential.access_token, credential.account_id)
+        return await fetch_usage({**headers, "accept": "application/json"})
+
     async def _query(self, path: str) -> Limits | None:
         try:
-            return await asyncio.wait_for(self.fetch(path), timeout=8)
+            return await asyncio.wait_for(self._fetch(path), timeout=8)
         except Exception as exc:  # noqa: BLE001  # one failed account must not disable the group
             verbose_router_logger.warning("ChatGPT usage query failed (%s)", type(exc).__name__)
             return None

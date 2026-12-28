@@ -21272,6 +21272,27 @@
     }
   },
   "modelsAndEndpoints": {
+    "codex": {
+      "title": "Connect Codex",
+      "summary": "Authorize a ChatGPT subscription for this gateway. Credentials are encrypted in the gateway database.",
+      "instructions": "Open the official sign-in page and enter this code within {{minutes}} minutes. Keep this dialog open.",
+      "saved": "The subscription is connected to {{name}}. Other workers pick it up on their next model sync.",
+      "success": "Account connected",
+      "group": "Model group",
+      "model": "Upstream model",
+      "hint": "Select an existing group or enter a new name. Use the same name to share traffic across subscriptions.",
+      "warning": "Never share the code. Only approve a request you started for this gateway.",
+      "waiting": "Waiting for authorization for {{name}}",
+      "generate": "Generate device code",
+      "copy": "Copy",
+      "copied": "Copied",
+      "copyFailed": "Select the code and copy it manually.",
+      "verify": "Sign in with OpenAI",
+      "cancel": "Cancel",
+      "done": "Done",
+      "failed": "Connection failed. Check your gateway settings and try again.",
+      "expired": "Device code expired. Generate a new code."
+    },
     "autoRouterRows": {
       "types": {
         "llm": "LLM Classifier",

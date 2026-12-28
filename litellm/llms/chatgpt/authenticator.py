@@ -58,7 +58,7 @@ def get_chatgpt_auth_file(
     )
     if not isinstance(value, str) or not value:
         return None
-    return os.path.abspath(os.path.expanduser(value))
+    return value if value.startswith("db://codex/") else os.path.abspath(os.path.expanduser(value))
 
 
 @lru_cache(maxsize=128)

@@ -907,6 +907,7 @@ from litellm.proxy.management_endpoints.cache_settings_endpoints import (
 from litellm.proxy.management_endpoints.callback_management_endpoints import (
     router as callback_management_endpoints_router,
 )
+from litellm.proxy.management_endpoints.codex_accounts.routes import router as codex_accounts_router
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401, RUF100  # legacy module exports
     admin_can_invite_user,
     user_api_key_has_admin_view,
@@ -25273,6 +25274,7 @@ include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_management_router, RouteCategory.MANAGEMENT)
 include_router(app, model_management_router, RouteCategory.MANAGEMENT)
+include_router(app, codex_accounts_router, RouteCategory.MANAGEMENT)
 include_router(app, model_access_group_management_router, RouteCategory.MANAGEMENT)
 include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
 include_router(app, tag_management_router, RouteCategory.MANAGEMENT)

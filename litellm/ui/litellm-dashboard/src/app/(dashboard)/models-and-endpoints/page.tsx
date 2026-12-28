@@ -13,6 +13,7 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { useUrlTab } from "@/hooks/useUrlTab";
+import ConnectCodex from "@/components/codex-accounts/ConnectCodex";
 import { all_admin_roles, internalUserRoles } from "@/utils/roles";
 import { autoRouterCreationScope, canCreateModels } from "@/utils/modelPermissions";
 import BetaBadge from "@/components/BetaBadge";
@@ -208,10 +209,13 @@ export default function ModelsAndEndpointsPage() {
       <PageHeader
         aside={
           !modelId && canCreate ? (
-            <Button onClick={handleAddModel} aria-pressed={activeKey === "add"}>
-              <Plus />
-              {t("modelsAndEndpoints.page.tabs.add")}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <ConnectCodex role={userRole} readOnly={isViewOnly} controlPlane={Boolean(controlPlane)} />
+              <Button onClick={handleAddModel} aria-pressed={activeKey === "add"}>
+                <Plus />
+                {t("modelsAndEndpoints.page.tabs.add")}
+              </Button>
+            </div>
           ) : undefined
         }
       >

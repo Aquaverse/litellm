@@ -6131,7 +6131,9 @@ class _Driver:
                 raise call.refused
             host: Final = self._core._host  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             try:
-                compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
+                prepared_kwargs: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
+                quota: Final = self._core.chatgpt_quota
+                compacted: Final = await quota.prepare(deployment, prepared_kwargs) if quota else prepared_kwargs
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
@@ -6163,7 +6165,6 @@ class _Driver:
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                quota: Final = self._core.chatgpt_quota
                 if quota is not None:
                     await quota.observe(deployment, self._request, answered)
                 stream: Final = self._stream_attempt(

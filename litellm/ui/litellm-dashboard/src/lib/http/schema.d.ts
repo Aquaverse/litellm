@@ -3246,6 +3246,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/codex/accounts/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Codex Groups */
+        get: operations["codex_groups_codex_accounts_groups_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/codex/accounts/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Poll Codex Login */
+        post: operations["poll_codex_login_codex_accounts_poll_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/codex/accounts/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Codex Login */
+        post: operations["start_codex_login_codex_accounts_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/cohere/{endpoint}": {
         parameters: {
             query?: never;
@@ -34251,6 +34302,37 @@ export interface components {
             type: "auto";
         } & {
             [key: string]: unknown;
+        };
+        /** CodexChallenge */
+        CodexChallenge: {
+            /** Expires In */
+            expires_in: number;
+            /** Interval */
+            interval: number;
+            /** Session */
+            session: string;
+            /** User Code */
+            user_code: string;
+        };
+        /** CodexGroup */
+        CodexGroup: {
+            /** Model */
+            model: string;
+            /** Model Name */
+            model_name: string;
+        };
+        /** CodexLogin */
+        CodexLogin: {
+            /** Session */
+            session: string;
+        };
+        /** CodexLoginStatus */
+        CodexLoginStatus: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "connected";
         };
         /** CommentAnchor */
         CommentAnchor: {
@@ -65416,6 +65498,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CloudZeroInitResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    codex_groups_codex_accounts_groups_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexGroup"][];
+                };
+            };
+        };
+    };
+    poll_codex_login_codex_accounts_poll_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexLogin"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexLoginStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_codex_login_codex_accounts_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexGroup"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexChallenge"];
                 };
             };
             /** @description Validation Error */

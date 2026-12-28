@@ -132,6 +132,10 @@ def _usage_headers(auth_file: str) -> Mapping[str, str]:
 
 async def fetch_limits(auth_file: str) -> Limits | None:
     headers: Final = await asyncio.to_thread(_usage_headers, auth_file)
+    return await fetch_usage(headers)
+
+
+async def fetch_usage(headers: Mapping[str, str]) -> Limits | None:
     response: Final = await get_async_httpx_client("chatgpt").get(
         _USAGE_URL, headers=headers, follow_redirects=False, timeout=4.0, max_response_bytes=262144
     )

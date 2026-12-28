@@ -20860,6 +20860,27 @@
     }
   },
   "modelsAndEndpoints": {
+    "codex": {
+      "title": "连接 Codex",
+      "summary": "为网关授权一个 ChatGPT 订阅。凭据将加密保存在网关数据库中。",
+      "instructions": "请在 {{minutes}} 分钟内打开官方登录页并输入设备码，等待授权时保持此窗口打开。",
+      "saved": "订阅已接入 {{name}}。其他 Worker 将在下一次模型同步时自动加载。",
+      "success": "账号连接成功",
+      "group": "模型组名称",
+      "model": "上游模型",
+      "hint": "选择现有模型组或输入新名称。使用相同的模型组名称可在多个订阅间分流。",
+      "warning": "请勿分享设备码。仅批准您为此网关主动发起的登录请求。",
+      "waiting": "正在等待 {{name}} 的登录授权",
+      "generate": "生成设备码",
+      "copy": "复制",
+      "copied": "已复制",
+      "copyFailed": "请选中设备码并手动复制。",
+      "verify": "前往 OpenAI 登录",
+      "cancel": "取消",
+      "done": "完成",
+      "failed": "连接失败，请检查网关配置后重试。",
+      "expired": "设备码已过期，请重新生成。"
+    },
     "autoRouterRows": {
       "types": {
         "llm": "LLM 分类器",

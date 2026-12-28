@@ -1,0 +1,146 @@
+"""Admin-only enrollment for the existing ChatGPT quota router and the database model registry."""
+
+import asyncio
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Annotated, Final, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.chatgpt.authenticator import get_cached_authenticator, get_chatgpt_auth_file
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management_endpoints.codex_accounts.database import accounts, reference, resolve
+from litellm.proxy.management_endpoints.codex_accounts.device import (
+    Account,
+    CodexChallenge,
+    CodexGroup,
+    CodexLogin,
+    DeviceFlow,
+)
+from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model, get_db_model
+from litellm.router import Router
+from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+ChatGPTQuota.load_account = staticmethod(resolve)
+
+router: Final = APIRouter(prefix="/codex/accounts", tags=["model management"])
+
+
+class CodexLoginStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    status: Literal["pending", "connected"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Context:
+    admin: UserAPIKeyAuth
+    flow: DeviceFlow
+    models: Router
+
+
+async def _context(response: Response, admin: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> _Context:
+    from litellm.proxy.proxy_server import llm_router, master_key, prisma_client, proxy_config, store_model_in_db
+
+    if not master_key or admin.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(403, "Proxy administrator required.")
+    if prisma_client is None or not store_model_in_db:
+        raise HTTPException(503, "Set DATABASE_URL and STORE_MODEL_IN_DB=True.")
+    checks: Final = proxy_config.router_settings.resolved().get("optional_pre_call_checks")
+    if llm_router is None or not isinstance(checks, list) or "chatgpt_quota" not in checks:
+        raise HTTPException(503, "Enable chatgpt_quota in router_settings.optional_pre_call_checks.")
+    cache: Final = llm_router.health().store
+    if cache.redis_cache is None:
+        raise HTTPException(503, "Configure router Redis.")
+    response.headers["Cache-Control"] = "no-store"  # rebind-ok: FastAPI uses the injected response for the cache policy
+    return _Context(admin, DeviceFlow(RedisQuotaStore(cache), admin.user_id or "master"), llm_router)
+
+
+def _groups(models: Router) -> tuple[CodexGroup, ...]:
+    def group(d: Mapping[str, object]) -> CodexGroup | None:
+        try:
+            params: Final = as_str_mapping(d.get("litellm_params")) or {}
+            return CodexGroup.model_validate({"model_name": d.get("model_name"), "model": params.get("model")})
+        except ValidationError:
+            return None
+
+    return tuple(dict.fromkeys(g for d in models.registry().deployments() or () if (g := group(d)) is not None))
+
+
+def _member(d: Mapping[str, object], group: CodexGroup) -> str:
+    params: Final = as_str_mapping(d.get("litellm_params")) or {}
+    info: Final = as_str_mapping(d.get("model_info")) or {}
+    path: Final = get_chatgpt_auth_file(params)
+    ordered: Final = params.get("order") is not None or info.get("team_id")
+    if params.get("model") != group.model or not path or ordered:
+        raise HTTPException(409, "Choose a dedicated Codex group without deployment ordering.")
+    return path
+
+
+def _validate(models: Router, group: CodexGroup, account_id: str | None = None) -> None:
+    for d in models.registry().deployments(group.model_name) or ():
+        path = _member(d, group)
+        if (
+            account_id
+            and not path.startswith("db://codex/")
+            and get_cached_authenticator(path).read_account_id() == account_id
+        ):
+            raise HTTPException(409, "This subscription already belongs to the group as a file deployment.")
+
+
+async def _publish(ctx: _Context, group: CodexGroup, account: Account) -> None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        raise HTTPException(503, "Model database unavailable.")
+    await asyncio.to_thread(_validate, ctx.models, group, account.account_id)
+    ref: Final = reference(account)
+    digest: Final = hashlib.sha256(f"{group.model_name}:{ref}".encode()).hexdigest()
+    model_id: Final = f"codex-{digest}"
+    existing: Final = await get_db_model(model_id, prisma_client, from_writer=True)
+    deployment: Final = Deployment(
+        model_name=group.model_name,
+        litellm_params=LiteLLM_Params(model=group.model, chatgpt_auth_file=ref),
+        model_info=ModelInfo(id=model_id, mode="responses"),
+    )
+    if existing and existing.model_name != group.model_name:
+        raise HTTPException(409, "The deployment has moved to another group.")
+    if existing is None:
+        await add_new_model(model_params=deployment, user_api_key_dict=ctx.admin)
+    await accounts().save(account)
+
+
+@router.get("/groups")
+async def codex_groups(ctx: Annotated[_Context, Depends(_context)]) -> tuple[CodexGroup, ...]:
+    return _groups(ctx.models)
+
+
+@router.post("/start")
+async def start_codex_login(group: CodexGroup, ctx: Annotated[_Context, Depends(_context)]) -> CodexChallenge:
+    _validate(ctx.models, group)
+    try:
+        return await ctx.flow.begin(group)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001  # upstream error bodies may contain device credentials
+        raise HTTPException(
+            502, "Cannot start device login. Check Redis and authentication service connectivity."
+        ) from None
+
+
+@router.post("/poll")
+async def poll_codex_login(login: CodexLogin, ctx: Annotated[_Context, Depends(_context)]) -> CodexLoginStatus:
+    try:
+        result: Final = await ctx.flow.poll(login.session)
+        if result is None:
+            return CodexLoginStatus(status="pending")
+        await _publish(ctx, *result)
+        return CodexLoginStatus(status="connected")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001  # never include tokens, validation input or filesystem paths in errors
+        raise HTTPException(502, "Cannot complete login. Check the login service and database.") from None
