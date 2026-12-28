@@ -46,6 +46,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     gateway_detector,
     managed_pages,
 )
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.reply_fields import ReplyFields
 from litellm.types.utils import ModelResponse
 
 from .gateway_api import runtime_store
@@ -171,10 +172,11 @@ class Managed:
     privacy_notice: Mapping[str, object] | None = field(default=None, repr=False)
     allow_message_logging: bool = False
     hidden_checks: frozenset[str] = frozenset()
+    reply_fields: ReplyFields | None = field(default=None, repr=False)
 
     @property
     def needs_restoration(self) -> bool:
-        return bool(self.restore or self.tool_restore or self.hidden_checks)
+        return bool(self.restore or self.tool_restore or self.hidden_checks or self.reply_fields)
 
     @property
     def _tool_names(self) -> frozenset[str]:
@@ -208,6 +210,7 @@ class Managed:
             final=final,
             phone_tail_requested=self.phone_tail_requested,
             hidden_checks=self.hidden_checks,
+            reply_fields=self.reply_fields,
         )
 
     async def restored(self, response: ModelResponse) -> ModelResponse:
@@ -218,6 +221,7 @@ class Managed:
             tool_restore=self.tool_restore,
             phone_tail_requested=self.phone_tail_requested,
             hidden_checks=self.hidden_checks,
+            reply_fields=self.reply_fields,
             allowed=self._allowed,
             tool_names=self._tool_names,
             privacy_notice=self.privacy_notice,
@@ -231,6 +235,7 @@ class Managed:
             tool_restore=self.tool_restore,
             phone_tail_requested=self.phone_tail_requested,
             hidden_checks=self.hidden_checks,
+            reply_fields=self.reply_fields,
             allowed=self._allowed,
             tool_names=self._tool_names,
             privacy_notice=self.privacy_notice,
@@ -736,6 +741,7 @@ async def admit(
         tools,
         privacy_notice=protected.privacy_notice,
         hidden_checks=protected.hidden_checks,
+        reply_fields=protected.reply_fields,
         allow_message_logging=(
             protected.allow_message_logging
             and not metadata.get("turn_off_message_logging")

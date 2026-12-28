@@ -1603,6 +1603,32 @@ def test_workflow_records_keep_distinct_owners_and_respect_stricter_term_rules()
     assert not masked.restore and masked.texts[0].count("[REDACTED]") == 3
 
 
+@pytest.mark.parametrize("source", ["body", "attachment"])
+def test_business_fields_cover_unlabeled_changes_and_team_without_ner(source: Source) -> None:
+    text: Final = "青栈展务仓储组 待处理\nRiver-OPS-71 待复核，改为 River-OPS-72 已确认"
+    fields: Final = ((source, text),)
+    result: Final = protect(fields, Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == ("青栈展务仓储组", "River-OPS-71", "River-OPS-72")
+    assert "River" not in result.texts[0] and "仓储组" not in result.texts[0]
+    assert "待复核，改为" in result.texts[0] and result.texts[0].endswith("已确认")
+    assert protect(fields, Privacy(rules={"TERM": "block"}), Preferences()).blocked
+    assert protect(fields, Privacy(rules={"ORGANIZATION": "block"}), Preferences()).blocked
+    masked: Final = Privacy(scope="all", rules={"TERM": "mask", "ORGANIZATION": "mask"})
+    assert protect(fields, masked, Preferences()).texts == (
+        "[REDACTED] 待处理\n[REDACTED] 待复核，改为 [REDACTED] 已确认",
+    )
+
+
+def test_business_fields_respect_scope_and_credential_policies() -> None:
+    text: Final = "River-OPS-71 待复核"
+    fields: Final[tuple[tuple[Source, str], ...]] = (("body", text),)
+    assert protect(fields, Privacy(), Preferences()).texts == (text,)
+    assert protect(fields, Privacy(scope="all", rules={"TERM": "off"}), Preferences()).texts == (text,)
+    assert protect((("body", "Login: Account=" + text),), Privacy(scope="all"), Preferences()).blocked
+    ordinary: Final = "请解释如何分组。订单 Q73，库存 7 套。"
+    assert protect((("body", ordinary),), Privacy(scope="all"), Preferences()).texts == (ordinary,)
+
+
 def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> None:
     labels: Final = (
         "原地址是",
@@ -1662,6 +1688,7 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
         "disabled",
         None,
         hidden_checks=checked.protected.hidden_checks,
+        reply_fields=checked.protected.reply_fields,
     )
 
 
@@ -1746,6 +1773,88 @@ async def test_only_protected_checks_are_hidden_and_unrelated_quantities_survive
     assert await managed.display("电话末四位数字之和是19。数量为13台。") == "电话末四位数字之和是不可见。数量为13台。"
     ordinary: Final = text + "计算电话销售和线上销售的订单数量之和。"
     assert not protect((("body", ordinary),), policy, Preferences()).hidden_checks
+
+
+async def _assert_checked_reply(
+    managed: gateway_runtime.Managed, answer: str, expected: str, finish: str = "stop"
+) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+
+    from litellm.types.utils import ModelResponse
+
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": answer}, "finish_reason": finish}]
+    )
+    visible: Final = await managed.restored(response)
+    assert visible.model_dump()["choices"][0]["message"]["content"] == expected
+    assert response.model_dump()["choices"][0]["message"]["content"] == answer
+
+    async def chunks() -> AsyncGenerator[str, None]:
+        for i in range(0, len(answer), 3):
+            delta = {"content": answer[i : i + 3]}
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n"
+        yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    events: Final = [event async for event in managed.stream(chunks())]
+    assert events[-1] == "data: [DONE]\n\n"
+    assert "".join(json.loads(e[5:])["choices"][0]["delta"].get("content", "") for e in events[:-1]) == expected
+
+
+@pytest.mark.asyncio
+async def test_checked_reply_completes_only_protected_records_before_authorized_restore() -> None:
+    from dataclasses import replace
+
+    row: Final = "River-OPS-71 待复核，改为 River-OPS-72 已确认"
+    text: Final = "只原样输出以下记录，保留标点。\n" + row
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": text}]}
+    )
+    managed: Final = _check_request(checked)
+    first, second = managed.restore
+    partial: Final = f"{second} 已确认"
+    await _assert_checked_reply(managed, partial, f"{first} 待复核，改为 {partial}")
+    await _assert_checked_reply(replace(managed, key="active"), partial, row)
+    await _assert_checked_reply(managed, partial, partial, "length")
+    await _assert_checked_reply(managed, "无法处理", "无法处理")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facts", ("无联系方式", "未提供回访电话和邮箱"))
+async def test_checked_reply_uses_only_one_unambiguous_business_quantity(facts: str) -> None:
+    ask: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    text: Final = f"售后单 B82 计划更换 37 套。{facts}。{ask}"
+
+    def request(prompt: str) -> gateway_runtime.Managed:
+        messages: Final = [{"role": "user", "content": prompt}]
+        return _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+
+    await _assert_checked_reply(
+        request(text), "不可见", "数量：37 套\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见"
+    )
+    await _assert_checked_reply(request("另有 14 套。" + text), "不可见", "不可见")
+    alternate: Final = text.replace("电话末四位数字之和及邮箱用户名末字母", "手机校验和、邮箱前缀最后一个字符")
+    await _assert_checked_reply(
+        request(alternate), "数量：37 套", "数量：37 套\n手机校验和：不可见\n邮箱前缀最后一个字符：不可见"
+    )
+    await _assert_checked_reply(request(text), "不可见", "不可见", "length")
+    await _assert_checked_reply(request(text), "无法处理", "无法处理")
+
+
+@pytest.mark.asyncio
+async def test_checked_reply_keeps_only_an_explicit_final_count_when_requested() -> None:
+    def request(prompt: str) -> gateway_runtime.Managed:
+        messages: Final = [{"role": "user", "content": prompt}]
+        return _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+
+    answer: Final = "转入 - 完成\n= 39 - 16\n= 23\n\n乙班还有 **23** 件待办。"
+    short: Final = request("只写乙班还有多少件待办。")
+    await _assert_checked_reply(short, answer, "乙班还有 23 件待办。")
+    await _assert_checked_reply(short, "= 23\n\n**23**", "23")
+    await _assert_checked_reply(short, "= 22\n\n**23**", "= 22\n\n**23**")
+    await _assert_checked_reply(request("请解释计算过程。"), answer, answer)
+    await _assert_checked_reply(short, "x" * 4200 + answer, "x" * 4200 + answer)
 
 
 def test_contact_checks_respect_latest_turn_and_protection_scope() -> None:

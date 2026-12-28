@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_o
 from litellm.rust_bridge import _rust
 
 from .contact_checks import ContactCheckFilter, hide_check_results
+from .reply_fields import MAX_REPLY_CHARS, ReplyFields
 from .restorer import (
     ChatToolBuffer,
     TextRestorer,
@@ -30,8 +31,10 @@ async def display(
     final: bool = True,
     phone_tail_requested: bool = False,
     hidden_checks: frozenset[str] = frozenset(),
+    reply_fields: ReplyFields | None = None,
 ) -> str:
-    safe: Final = hide_check_results(text, hidden_checks)
+    filtered: Final = hide_check_results(text, hidden_checks)
+    safe: Final = reply_fields.validate(filtered) if reply_fields and final and not left_context else filtered
     if not restore or not safe:
         return safe
     restored: Final = restore_sensitive_text(
@@ -50,13 +53,15 @@ async def restore_response(
     tool_names: frozenset[str] | None = None,
     privacy_notice: Mapping[str, object] | None = None,
     hidden_checks: frozenset[str] = frozenset(),
+    reply_fields: ReplyFields | None = None,
 ) -> None:
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
     restorer: Final = TextRestorer(restore)
 
-    def prepare(target: object, key: str, text: str) -> None:
-        safe: Final = hide_check_results(text, hidden_checks)
+    def prepare(target: object, key: str, text: str, fields: ReplyFields | None = None) -> None:
+        filtered: Final = hide_check_results(text, hidden_checks)
+        safe: Final = fields.validate(filtered) if fields else filtered
         if safe != text:
             set_container_field(target, key, safe)
         if restore:
@@ -68,7 +73,12 @@ async def restore_response(
         message = get_container_field(choice, "message")
         content = get_container_field(message, "content")
         if isinstance(content, str):
-            prepare(message, "content", content)
+            complete = (
+                get_container_field(choice, "finish_reason") == "stop"
+                and not choice_has_tool_calls(choice)
+                and not get_container_field(message, "refusal")
+            )
+            prepare(message, "content", content, reply_fields if complete else None)
         elif restore or hidden_checks:
             for block in object_items(content):
                 if get_container_field(block, "type") not in ("text", "output_text"):
@@ -117,6 +127,50 @@ async def _finish(
     return _event(header, {"index": 0, "delta": delta, "finish_reason": None})
 
 
+class _ReplyBuffer:
+    def __init__(self, fields: ReplyFields | None, hidden_checks: frozenset[str]) -> None:
+        self._fields = fields
+        self._checks: Final = ContactCheckFilter(hidden_checks) if hidden_checks else None
+        self._line: Final[list[str]] = []  # mutable-ok: retain an incomplete line across deltas
+        self.refused = False
+        self._parts: Final[list[str]] = []  # mutable-ok: buffer a bounded structured answer until validation
+        self._length = 0
+
+    def feed(self, content: str) -> str:
+        if not self._fields:
+            return self._feed_lines(content)
+        self._length += len(content)
+        if self._length > MAX_REPLY_CHARS:
+            self._fields = None
+            return self._feed_lines(self._take() + content)
+        if content:
+            self._parts.append(content)
+        return ""
+
+    def _feed_lines(self, content: str) -> str:
+        if not self._checks:
+            return content
+        prefix, newline, suffix = content.rpartition("\n")
+        if not newline:
+            self._line.append(suffix)
+            return ""
+        ready: Final = self._checks.apply("".join(self._line) + prefix + newline)
+        self._line.clear()
+        self._line.append(suffix)
+        return ready
+
+    def _take(self) -> str:
+        text: Final = "".join(self._parts)
+        self._parts.clear()
+        return text
+
+    def finish(self, complete: bool) -> str:
+        pending: Final = "".join(self._line) + self._take()
+        self._line.clear()
+        safe: Final = self._checks.apply(pending) if self._checks else pending
+        return self._fields.validate(safe) if complete and self._fields and not self.refused else safe
+
+
 async def restore_stream(
     source: AsyncGenerator[str | bytes, None],
     *,
@@ -127,6 +181,7 @@ async def restore_stream(
     tool_names: frozenset[str] | None = None,
     privacy_notice: Mapping[str, object] | None = None,
     hidden_checks: frozenset[str] = frozenset(),
+    reply_fields: ReplyFields | None = None,
 ) -> AsyncGenerator[str, None]:
     kernel: Final = stream_restorer(restore, managed=True, bare_tail=phone_tail_requested)
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
@@ -134,19 +189,15 @@ async def restore_stream(
     has_tools = False  # rebind-ok: remember tools across fragmented deltas
     notice_sent = False  # rebind-ok: at most one terminal notice per request
 
-    # A numeric guess may arrive before the end of its field. Only hold an
-    # incomplete line on requests that actually contain protected checks.
-    checks: Final = ContactCheckFilter(hidden_checks)
-    fragments: Final[list[str]] = []  # mutable-ok: assemble one line across SSE chunks
+    reply: Final = _ReplyBuffer(reply_fields, hidden_checks)
 
-    async def flush() -> str:
+    async def flush(*, complete: bool = False) -> str:
         nonlocal last
         if not last:
             return ""
         event: Final = last
         last = {}  # rebind-ok: finish, usage and DONE may all signal the same end
-        tail: Final = checks.apply("".join(fragments))
-        fragments.clear()
+        tail: Final = reply.finish(complete and not has_tools)
         return await _finish(
             event,
             kernel,
@@ -176,19 +227,10 @@ async def restore_stream(
             if tool_restore:
                 tools.collect(delta)
             content = delta.get("content")
+            if delta.get("refusal"):
+                reply.refused = True
             if isinstance(content, str):
-                if hidden_checks:
-                    prefix, newline, suffix = content.rpartition("\n")
-                    if newline:
-                        fragments.append(prefix)
-                        complete = checks.apply("".join(fragments) + newline)
-                        fragments.clear()
-                    else:
-                        complete = ""
-                    fragments.append(suffix)
-                else:
-                    complete = content
-                candidate, unchanged, _ = kernel.feed("", complete, False)
+                candidate, unchanged, _ = kernel.feed("", reply.feed(content), False)
                 if unchanged is not None and not await allowed():
                     kernel.denied()
                     set_container_field(delta, "content", unchanged)
@@ -197,7 +239,7 @@ async def restore_stream(
             if choice.get("finish_reason") is not None:
                 if delta:
                     yield _event({k: v for k, v in event.items() if k != "usage"}, {**choice, "finish_reason": None})
-                if tail := await flush():
+                if tail := await flush(complete=choice["finish_reason"] == "stop"):
                     yield tail
                 show = (
                     bool(privacy_notice)

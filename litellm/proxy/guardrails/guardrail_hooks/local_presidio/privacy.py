@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -63,6 +63,7 @@ from .recognizers import (
     iter_execution_secret_candidates,
     remote_analysis_budget,
 )
+from .reply_fields import WORKFLOW_STATUS, ReplyFields, requested_fields
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
 from .vision_pixels import compact
@@ -328,6 +329,7 @@ class Protection:
     privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
 
     hidden_checks: frozenset[str] = frozenset()
+    reply_fields: ReplyFields | None = field(default=None, repr=False)
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
 
@@ -508,11 +510,10 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 # Only a structured workflow record qualifies for reversible protection. Keep the
 # original credential scan intact so the value is still isolated from remote NER.
 _WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
-_WORKFLOW_STATUS: Final = r"(?:待复核|待处理|已确认)(?=[\s;；。,.，]|$)"
 _WORKFLOW_ACCOUNT: Final = re.compile(
     r"(?:^|[：:；;。\n])[ \t]*(?i:Account)[ \t]*=[ \t]*"
     rf"(?P<account>{_WORKFLOW_ID.pattern})"
-    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{_WORKFLOW_STATUS}",
+    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
     r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth|token|username",
@@ -549,6 +550,7 @@ def _matches(
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
         yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
+        yield from _business_fields(text, policy, enabled, ranges)
         accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
         for item in credentials:
             if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
@@ -804,10 +806,36 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
 
 
 _FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
-_RECORD_STATUS: Final = re.compile(rf"[ \t]+{_WORKFLOW_STATUS}")
+_RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
 _TEAM_FIELD: Final = re.compile(
     r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
 )
+
+
+_BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?={_RECORD_STATUS.pattern})")
+_TEAM_VALUE: Final = re.compile(r"[ \t]+[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)")
+
+
+def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
+    if not enabled and "block" not in (policy.mode("TERM"), policy.mode("ORGANIZATION"), policy.mode("ACCOUNT")):
+        return
+    if _WORKFLOW_ID.search(text):
+        category: Final = "ACCOUNT" if _AUTH_CONTEXT.search(text) else "TERM"
+        action: Final = policy.mode(category)
+        if action != "off":
+            for record in _BARE_WORKFLOW.finditer(text):
+                if action == "block" or (enabled and range_is_within_any(*record.span(), ranges)):
+                    rule = "BUSINESS_ACCOUNT" if category == "TERM" else "ACCOUNT"
+                    yield Match(*record.span(), category, rule, action)
+    mode: Final = policy.mode("ORGANIZATION")
+    if mode == "off" or (not enabled and mode != "block"):
+        return
+    for team in _TEAM_FIELD.finditer(text):
+        start, end = team.span("team")
+        if not (_RECORD_STATUS.match(text, end) or _TEAM_VALUE.match(text, end)):
+            continue
+        if mode == "block" or range_is_within_any(start, end, ranges):
+            yield Match(start, end, "ORGANIZATION", "ORGANIZATION", mode)
 
 
 def _storage_label(text: str, item: Match) -> bool:
@@ -1345,6 +1373,32 @@ def _hidden_checks(
     return requested_checks("\n".join(questions())) & contacts
 
 
+def _reply_fields(
+    parts: tuple[tuple[Source, str], ...],
+    scan: ScanContext,
+    output: Sequence[str],
+    matches: tuple[tuple[Match, ...], ...],
+    edits: tuple[tuple[ReplacementEdit, ...], ...],
+    hidden: frozenset[str],
+) -> ReplyFields | None:
+    current: Final = scan.notice_users & scan.users
+    if len(current) != 1 or scan.tool_inputs:
+        return None
+    index: Final = next(iter(current))
+    source, text = parts[index]
+    if source != "body" or "<file " in text or index != max(scan.dialogue, default=-1):
+        return None
+    direct: Final = scan.input_ranges.get(index, direct_user_notice_ranges(text))
+    if direct != ((0, len(text)),):
+        return None
+    aliases: Final = tuple(
+        edit[2]
+        for item, edit in zip(matches[index], edits[index], strict=True)
+        if item.rule == "BUSINESS_ACCOUNT" and item.action == "replace" and edit[2] != "[REDACTED]"
+    )
+    return requested_fields(output[index], aliases, hidden)
+
+
 def protect(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1473,6 +1527,7 @@ def protect(
         notice=notice,
         privacy_notice=privacy_notice,
         hidden_checks=hidden,
+        reply_fields=_reply_fields(parts, scan, output, merged, changes_by_part, hidden),
         allow_message_logging=(
             not tier.no_retention
             and policy.enabled("body", prefs)
