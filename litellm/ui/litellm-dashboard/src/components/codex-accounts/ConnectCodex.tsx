@@ -27,6 +27,21 @@ type Challenge = components["schemas"]["CodexChallenge"];
 
 type Target = Pick<components["schemas"]["CodexAccountView"], "id" | "email">;
 
+const DEFAULT_UPSTREAM_MODEL = "chatgpt/gpt-6.3-astra";
+
+function useModelGroup(groups: Group[] | undefined) {
+  const [groupName, setGroupName] = useState("");
+  const [model, setModel] = useState("");
+  const existing = groups?.find((group) => group.model_name === groupName.trim());
+  const group = existing ?? { model_name: groupName.trim(), model };
+
+  function fillDefaultModel() {
+    if (!existing && group.model_name && !model.trim()) setModel(DEFAULT_UPSTREAM_MODEL);
+  }
+
+  return { group, groupName, setGroupName, setModel, locked: Boolean(existing), fillDefaultModel };
+}
+
 function accountLabel(target: Target | undefined, group: Group) {
   return target?.email || target?.id.slice(0, 8) || group.model_name;
 }
@@ -40,7 +55,7 @@ function Enrollment({ target }: { target?: Target }) {
   const query = useQueryClient();
   const targetId = target?.id;
   const [groups, setGroups] = useState<Group[]>();
-  const [group, setGroup] = useState<Group>({ model_name: "", model: "" });
+  const { group, groupName, setGroupName, setModel, locked, fillDefaultModel } = useModelGroup(groups);
   const [challenge, setChallenge] = useState<Challenge>();
   const [error, setError] = useState("");
   const [starting, setStarting] = useState(false);
@@ -55,13 +70,13 @@ function Enrollment({ target }: { target?: Target }) {
       .then(({ data }) => {
         if (!data) return;
         setGroups(data);
-        if (data.length === 1) setGroup(data[0]);
+        if (data.length === 1) setGroupName(data[0].model_name);
       })
       .catch((e: unknown) => {
         if (!controller.signal.aborted) setError(e instanceof ApiError ? e.message : t("failed"));
       });
     return () => controller.abort();
-  }, [t, targetId]);
+  }, [t, targetId, setGroupName]);
 
   useEffect(() => {
     if (!challenge) return;
@@ -185,11 +200,9 @@ function Enrollment({ target }: { target?: Target }) {
               autoComplete="off"
               placeholder="my-codex"
               disabled={starting}
-              value={group.model_name}
-              onChange={(event) => {
-                const name = event.target.value;
-                setGroup(groups.find((g) => g.model_name === name) ?? { model_name: name, model: group.model });
-              }}
+              value={groupName}
+              onChange={(event) => setGroupName(event.target.value)}
+              onBlur={fillDefaultModel}
             />
             <datalist id="codex-groups">
               {groups.map((g) => (
@@ -202,10 +215,10 @@ function Enrollment({ target }: { target?: Target }) {
           <label className="grid gap-1.5 font-medium">
             {t("model")}
             <Input
-              placeholder="chatgpt/gpt-6.3-astra"
+              placeholder={DEFAULT_UPSTREAM_MODEL}
               value={group.model}
-              disabled={starting || groups.some((g) => g.model_name === group.model_name)}
-              onChange={(e) => setGroup({ ...group, model: e.target.value })}
+              disabled={starting || locked}
+              onChange={(event) => setModel(event.target.value)}
             />
           </label>
           <p className="text-muted-foreground">{t("hint")}</p>

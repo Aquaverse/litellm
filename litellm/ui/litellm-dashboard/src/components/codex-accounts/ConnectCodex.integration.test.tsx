@@ -37,6 +37,51 @@ describe("Codex connection", () => {
     expect(requests).toEqual([group, { session: "session" }]);
   });
 
+  it("fills and submits the suggested upstream model when leaving a new group with Tab", async () => {
+    const user = userEvent.setup();
+    const requests: unknown[] = [];
+    vi.stubGlobal("fetch", async (request: Request) => {
+      if (request.method === "GET") return Response.json([]);
+      requests.push(await request.json());
+      return Response.json({ ...challenge, interval: 60 });
+    });
+    renderWithProviders(<ConnectCodex role="Admin" readOnly={false} controlPlane={false} />);
+    await user.click(screen.getByRole("button", { name: "Connect Codex" }));
+    const name = await screen.findByLabelText("Model group");
+    const model = screen.getByLabelText("Upstream model");
+    await user.click(name);
+    fireEvent.change(name, { target: { value: "andrew-codex" } });
+    await user.tab();
+    expect(model).toHaveFocus();
+    expect(model).toHaveValue("chatgpt/gpt-6.3-astra");
+    const generate = screen.getByRole("button", { name: "Generate device code" });
+    expect(generate).toBeEnabled();
+    await user.click(generate);
+    expect(await screen.findByText(challenge.user_code)).toBeInTheDocument();
+    expect(requests).toEqual([{ model_name: "andrew-codex", model: "chatgpt/gpt-6.3-astra" }]);
+  });
+
+  it("keeps custom input separate from the locked model of an existing group", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", async () => Response.json([{ model_name: "existing", model: "chatgpt/existing" }]));
+    renderWithProviders(<ConnectCodex role="Admin" readOnly={false} controlPlane={false} />);
+    await user.click(screen.getByRole("button", { name: "Connect Codex" }));
+    const name = await screen.findByDisplayValue("existing");
+    const model = screen.getByLabelText("Upstream model");
+    await user.click(name);
+    fireEvent.change(name, { target: { value: "new" } });
+    await user.tab();
+    expect(model).toHaveValue("chatgpt/gpt-6.3-astra");
+    fireEvent.change(model, { target: { value: "chatgpt/custom" } });
+    await user.tab({ shift: true });
+    fireEvent.change(name, { target: { value: "existing" } });
+    expect(model).toHaveValue("chatgpt/existing");
+    expect(model).toBeDisabled();
+    fireEvent.change(name, { target: { value: "another" } });
+    await user.tab();
+    expect(model).toHaveValue("chatgpt/custom");
+  });
+
   it("offers a fresh code after an expired device login", async () => {
     const user = userEvent.setup();
     vi.stubGlobal("fetch", async (request: Request) => {
