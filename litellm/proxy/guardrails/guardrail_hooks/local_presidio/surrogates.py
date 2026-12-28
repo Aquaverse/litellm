@@ -52,6 +52,7 @@ from .recognizers import (
     HORIZONTAL_WHITESPACE_RE,
     ORG_EDUCATION_RE,
     ORG_LEGAL_SUFFIX_RE,
+    canonical_email,
     catalog_metadata_ranges,
     freeform_span_in_field,
     is_non_entity_label,
@@ -1041,7 +1042,7 @@ class ConversationAnonymizer:
         factories: Final[dict[str, Callable[[int], str]]] = {}  # mutable-ok: keep factories only for this request
         for text, spans, lang in segments:
             for start, end, kind, _ in spans:
-                value = text[start:end]
+                value = canonical_email(text[start:end]) if kind == "EMAIL_ADDRESS" else text[start:end]
                 if value in factories or kind in IRREVERSIBLE_ENTITY_TYPES:
                     continue
                 factory = (
@@ -1186,7 +1187,7 @@ class ConversationAnonymizer:
 
         for start, end, entity_type, _ in resolved:
             if entity_type != "PERSON":
-                raw_orig = text[start:end]
+                raw_orig = canonical_email(text[start:end]) if entity_type == "EMAIL_ADDRESS" else text[start:end]
                 orig = (
                     normalize_zh_address(raw_orig)
                     if entity_type == "STREET_ADDRESS"
@@ -1296,6 +1297,10 @@ class ConversationAnonymizer:
     def replacement_key(self, value: str) -> str:
         if value in self.entity_map:
             return value
+        if "\n" in value and "@" in value:
+            email: Final = canonical_email(value)
+            if self.entity_types.get(email) == "EMAIL_ADDRESS":
+                return email
         normalized: Final = HORIZONTAL_WHITESPACE_RE.sub(" ", value)
         if self.entity_types.get(normalized) == "ORGANIZATION":
             return normalized

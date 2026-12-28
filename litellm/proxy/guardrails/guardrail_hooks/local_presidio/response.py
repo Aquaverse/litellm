@@ -8,6 +8,7 @@ from litellm.cost.shared.guardrail_cost import object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.rust_bridge import _rust
 
+from .contact_checks import hide_check_results
 from .restorer import (
     ChatToolBuffer,
     TextRestorer,
@@ -28,13 +29,15 @@ async def display(
     left_context: str = "",
     final: bool = True,
     phone_tail_requested: bool = False,
+    hidden_checks: frozenset[str] = frozenset(),
 ) -> str:
-    if not restore or not text:
-        return text
+    safe: Final = hide_check_results(text, hidden_checks)
+    if not restore or not safe:
+        return safe
     restored: Final = restore_sensitive_text(
-        text, restore, left_context=left_context, allow_bare_tail=final and phone_tail_requested
+        safe, restore, left_context=left_context, allow_bare_tail=final and phone_tail_requested
     )
-    return restored if restored != text and await allowed() else text
+    return restored if restored != safe and await allowed() else safe
 
 
 async def restore_response(
@@ -46,26 +49,33 @@ async def restore_response(
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None = None,
     privacy_notice: Mapping[str, object] | None = None,
+    hidden_checks: frozenset[str] = frozenset(),
 ) -> None:
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
     restorer: Final = TextRestorer(restore)
+
+    def prepare(target: object, key: str, text: str) -> None:
+        safe: Final = hide_check_results(text, hidden_checks)
+        if safe != text:
+            set_container_field(target, key, safe)
+        if restore:
+            visible: Final = restorer.restore(safe, allow_bare_tail=phone_tail_requested)
+            if visible != safe:
+                edits.append((target, key, visible))
+
     for choice in choices:
         message = get_container_field(choice, "message")
         content = get_container_field(message, "content")
-        if isinstance(content, str) and restore:
-            visible = restorer.restore(content, allow_bare_tail=phone_tail_requested)
-            if visible != content:
-                edits.append((message, "content", visible))
-        elif restore:
+        if isinstance(content, str):
+            prepare(message, "content", content)
+        elif restore or hidden_checks:
             for block in object_items(content):
                 if get_container_field(block, "type") not in ("text", "output_text"):
                     continue
                 text = get_container_field(block, "text")
                 if isinstance(text, str):
-                    visible = restorer.restore(text, allow_bare_tail=phone_tail_requested)
-                    if visible != text:
-                        edits.append((block, "text", visible))
+                    prepare(block, "text", text)
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))
     show: Final = privacy_notice and len(choices) == 1 and not choice_has_tool_calls(choices[0])
     if (edits or show) and await allowed():
@@ -87,8 +97,9 @@ async def _finish(
     tool_restore: Mapping[str, str],
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None,
+    tail: str,
 ) -> str:
-    visible, unchanged, _ = kernel.feed("", "", True)
+    visible, unchanged, _ = kernel.feed("", tail, True)
     pending: Final = visible if unchanged is None else unchanged
     original, converted = tools.finish(tool_restore, tool_names)
     disclose: Final = visible != pending or original != converted
@@ -115,6 +126,7 @@ async def restore_stream(
     allowed: Callable[[], Awaitable[bool]],
     tool_names: frozenset[str] | None = None,
     privacy_notice: Mapping[str, object] | None = None,
+    hidden_checks: frozenset[str] = frozenset(),
 ) -> AsyncGenerator[str, None]:
     kernel: Final = stream_restorer(restore, managed=True, bare_tail=phone_tail_requested)
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
@@ -122,16 +134,23 @@ async def restore_stream(
     has_tools = False  # rebind-ok: remember tools across fragmented deltas
     notice_sent = False  # rebind-ok: at most one terminal notice per request
 
+    # A numeric guess may arrive before the end of its field. Only hold an
+    # incomplete line on requests that actually contain protected checks.
+    fragments: Final[list[str]] = []  # mutable-ok: assemble one line across SSE chunks
+
     async def flush() -> str:
         nonlocal last
         if not last:
             return ""
         event: Final = last
         last = {}  # rebind-ok: finish, usage and DONE may all signal the same end
+        tail: Final = hide_check_results("".join(fragments), hidden_checks)
+        fragments.clear()
         return await _finish(
             event,
             kernel,
             tools,
+            tail=tail,
             tool_restore=tool_restore,
             allowed=allowed,
             tool_names=tool_names,
@@ -157,7 +176,16 @@ async def restore_stream(
                 tools.collect(delta)
             content = delta.get("content")
             if isinstance(content, str):
-                candidate, unchanged, _ = kernel.feed("", content, False)
+                if hidden_checks:
+                    prefix, newline, suffix = content.rpartition("\n")
+                    fragments.append(prefix)
+                    complete = hide_check_results("".join(fragments) + newline, hidden_checks) if newline else ""
+                    if newline:
+                        fragments.clear()
+                    fragments.append(suffix)
+                else:
+                    complete = content
+                candidate, unchanged, _ = kernel.feed("", complete, False)
                 if unchanged is not None and not await allowed():
                     kernel.denied()
                     set_container_field(delta, "content", unchanged)

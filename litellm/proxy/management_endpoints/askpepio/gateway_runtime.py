@@ -170,10 +170,11 @@ class Managed:
 
     privacy_notice: Mapping[str, object] | None = field(default=None, repr=False)
     allow_message_logging: bool = False
+    hidden_checks: frozenset[str] = frozenset()
 
     @property
     def needs_restoration(self) -> bool:
-        return bool(self.restore or self.tool_restore)
+        return bool(self.restore or self.tool_restore or self.hidden_checks)
 
     @property
     def _tool_names(self) -> frozenset[str]:
@@ -206,6 +207,7 @@ class Managed:
             left_context=left_context,
             final=final,
             phone_tail_requested=self.phone_tail_requested,
+            hidden_checks=self.hidden_checks,
         )
 
     async def restored(self, response: ModelResponse) -> ModelResponse:
@@ -215,6 +217,7 @@ class Managed:
             restore=self.restore,
             tool_restore=self.tool_restore,
             phone_tail_requested=self.phone_tail_requested,
+            hidden_checks=self.hidden_checks,
             allowed=self._allowed,
             tool_names=self._tool_names,
             privacy_notice=self.privacy_notice,
@@ -227,6 +230,7 @@ class Managed:
             restore=self.restore,
             tool_restore=self.tool_restore,
             phone_tail_requested=self.phone_tail_requested,
+            hidden_checks=self.hidden_checks,
             allowed=self._allowed,
             tool_names=self._tool_names,
             privacy_notice=self.privacy_notice,
@@ -731,6 +735,7 @@ async def admit(
         pref_key,
         tools,
         privacy_notice=protected.privacy_notice,
+        hidden_checks=protected.hidden_checks,
         allow_message_logging=(
             protected.allow_message_logging
             and not metadata.get("turn_off_message_logging")
