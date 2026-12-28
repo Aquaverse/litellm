@@ -3332,6 +3332,23 @@ export interface paths {
         patch: operations["pause_codex_codex_accounts__account_id__patch"];
         trace?: never;
     };
+    "/codex/accounts/{account_id}/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add Codex Model */
+        post: operations["add_codex_model_codex_accounts__account_id__groups_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/codex/accounts/{account_id}/reauthorize": {
         parameters: {
             query?: never;
@@ -65738,6 +65755,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CodexPause"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_codex_model_codex_accounts__account_id__groups_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexGroup"];
             };
         };
         responses: {

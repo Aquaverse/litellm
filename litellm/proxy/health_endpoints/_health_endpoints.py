@@ -2673,6 +2673,7 @@ async def test_model_connection(
         dict: A dictionary containing the health check result with either success information or error details.
     """
     from litellm.proxy._types import CommonProxyErrors
+    from litellm.proxy.management_endpoints.codex_accounts.connection import codex_connection
     from litellm.proxy.management_endpoints.model_management_endpoints import (
         ModelManagementAuthChecks,
     )
@@ -2697,8 +2698,7 @@ async def test_model_connection(
         # already resolved before reaching this endpoint; any remaining
         # reference must have come from the request body.
         _reject_os_environ_references(request_litellm_params)
-        if model_info:
-            _reject_os_environ_references(model_info)
+        _reject_os_environ_references(model_info)
         model_name: Final = request_litellm_params.get("model")
 
         # Look up model configuration from router if model name is provided
@@ -2805,6 +2805,14 @@ async def test_model_connection(
             # deployment's api_base is an admin's action, an unmodified probe of it is not.
             incoming_params=request_litellm_params,
         )
+        codex_result: Final = await codex_connection(
+            user_api_key_dict,
+            _OBJECT_MAPPING.validate_python(model_info or {}).get("id"),
+            config_litellm_params,
+            _OBJECT_MAPPING.validate_python(request_litellm_params),
+        )
+        if codex_result is not None:
+            return codex_result
         raw_params_mode: Final[object] = litellm_params.pop("mode", None)
         probe_mode: Final = (
             mode

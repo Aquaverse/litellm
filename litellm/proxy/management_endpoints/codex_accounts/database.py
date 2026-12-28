@@ -111,6 +111,10 @@ class Accounts:
             raise ValueError("Unknown Codex subscription")
         return decode_account(ref, row.credential_b64), row.credential_b64
 
+    async def is_paused(self, ref: str) -> bool:
+        account, _ = await self._stored(ref)
+        return account.paused
+
     async def read(self, ref: str) -> tuple[Account, str]:
         account, stored = await self._stored(ref)
         if account.paused:

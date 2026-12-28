@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, CircleAlert, CirclePause, Clock3, Pause, Play, RefreshCw, Trash2, Users } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import AddCodexModel from "@/components/codex-accounts/AddCodexModel";
 import ConnectCodex, { ReauthorizeCodex } from "@/components/codex-accounts/ConnectCodex";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
@@ -251,6 +252,7 @@ function AccountList({ rows }: { rows: Account[] }) {
                     <p className="break-all text-xs text-muted-foreground">
                       {account.groups.join(" · ") || t("noGroup")}
                     </p>
+                    <AddCodexModel account={account} />
                   </div>
                   <span
                     className={cn(

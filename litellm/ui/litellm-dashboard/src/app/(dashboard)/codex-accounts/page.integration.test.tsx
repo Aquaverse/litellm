@@ -61,6 +61,61 @@ describe("Codex account management", () => {
     ]);
   });
 
+  it("links another upstream to the selected account without a device flow", async () => {
+    const user = userEvent.setup();
+    const writes: unknown[] = [];
+    const groups = [...account.groups];
+    vi.stubGlobal("fetch", async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET" && path.endsWith("/groups")) {
+        return Response.json([{ model_name: "pool", model: "chatgpt/first" }]);
+      }
+      if (request.method === "GET") return Response.json([{ ...account, groups }]);
+      const body = await request.json();
+      writes.push([path, body]);
+      groups.push(body.model_name);
+      return new Response(null, { status: 204 });
+    });
+    renderWithProviders(<CodexAccountsPage />);
+    const row = within(await screen.findByRole("listitem", { name: account.email }));
+    await user.click(row.getByRole("button", { name: "Add model" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/existing login for alice/)).toBeInTheDocument();
+    const name = await dialog.findByLabelText("Model group");
+    const add = dialog.getByRole("button", { name: "Add model" });
+    expect(name).toHaveValue("");
+    await user.type(name, "pool");
+    expect(dialog.getByRole("alert")).toHaveTextContent("already belongs");
+    expect(add).toBeDisabled();
+    await user.clear(name);
+    await user.type(name, "second");
+    await user.tab();
+    const upstream = dialog.getByLabelText("Upstream model");
+    expect(upstream).toHaveValue("chatgpt/gpt-6.3-astra");
+    await user.clear(upstream);
+    await user.type(upstream, "chatgpt/another");
+    await user.click(add);
+    expect(await row.findByText("pool · backup · second")).toBeInTheDocument();
+    expect(writes).toEqual([["/codex/accounts/row-1/groups", { model_name: "second", model: "chatgpt/another" }]]);
+  });
+
+  it("locks the upstream of a shared group and keeps the form open on a conflict", async () => {
+    const user = userEvent.setup();
+    const group = { model_name: "shared", model: "chatgpt/another" };
+    vi.stubGlobal("fetch", async (request: Request) => {
+      if (request.method === "POST") return Response.json({ detail: "Group conflict" }, { status: 409 });
+      return Response.json(new URL(request.url).pathname.endsWith("/groups") ? [group] : [account]);
+    });
+    renderWithProviders(<CodexAccountsPage />);
+    await user.click(await screen.findByRole("button", { name: "Add model" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(await dialog.findByLabelText("Model group"), "shared");
+    expect(dialog.getByDisplayValue(group.model)).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "Add model" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Group conflict");
+    expect(dialog.getByDisplayValue("shared")).toBeInTheDocument();
+  });
+
   it("shows affected groups and waits for confirmation before removing the account", async () => {
     const user = userEvent.setup();
     const deleted: string[] = [];

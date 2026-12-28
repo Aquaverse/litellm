@@ -16,31 +16,16 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { isProxyAdminRole } from "@/utils/roles";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { backgroundFetchClient } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import type { components } from "@/lib/http/schema";
+import { ModelGroupFields, useModelGroup } from "./ModelGroupFields";
 
 type Group = components["schemas"]["CodexGroup"];
 type Challenge = components["schemas"]["CodexChallenge"];
 
 type Target = Pick<components["schemas"]["CodexAccountView"], "id" | "email">;
-
-const DEFAULT_UPSTREAM_MODEL = "chatgpt/gpt-6.3-astra";
-
-function useModelGroup(groups: Group[] | undefined) {
-  const [groupName, setGroupName] = useState("");
-  const [model, setModel] = useState("");
-  const existing = groups?.find((group) => group.model_name === groupName.trim());
-  const group = existing ?? { model_name: groupName.trim(), model };
-
-  function fillDefaultModel() {
-    if (!existing && group.model_name && !model.trim()) setModel(DEFAULT_UPSTREAM_MODEL);
-  }
-
-  return { group, groupName, setGroupName, setModel, locked: Boolean(existing), fillDefaultModel };
-}
 
 function accountLabel(target: Target | undefined, group: Group) {
   return target?.email || target?.id.slice(0, 8) || group.model_name;
@@ -55,7 +40,8 @@ function Enrollment({ target }: { target?: Target }) {
   const query = useQueryClient();
   const targetId = target?.id;
   const [groups, setGroups] = useState<Group[]>();
-  const { group, groupName, setGroupName, setModel, locked, fillDefaultModel } = useModelGroup(groups);
+  const fields = useModelGroup(groups);
+  const { group, setGroupName } = fields;
   const [challenge, setChallenge] = useState<Challenge>();
   const [error, setError] = useState("");
   const [starting, setStarting] = useState(false);
@@ -191,39 +177,7 @@ function Enrollment({ target }: { target?: Target }) {
           </div>
         </div>
       )}
-      {editing && groups && (
-        <div className="grid gap-4">
-          <label className="grid gap-1.5 font-medium">
-            {t("group")}
-            <Input
-              list="codex-groups"
-              autoComplete="off"
-              placeholder="my-codex"
-              disabled={starting}
-              value={groupName}
-              onChange={(event) => setGroupName(event.target.value)}
-              onBlur={fillDefaultModel}
-            />
-            <datalist id="codex-groups">
-              {groups.map((g) => (
-                <option key={g.model_name + g.model} value={g.model_name}>
-                  {g.model}
-                </option>
-              ))}
-            </datalist>
-          </label>
-          <label className="grid gap-1.5 font-medium">
-            {t("model")}
-            <Input
-              placeholder={DEFAULT_UPSTREAM_MODEL}
-              value={group.model}
-              disabled={starting || locked}
-              onChange={(event) => setModel(event.target.value)}
-            />
-          </label>
-          <p className="text-muted-foreground">{t("hint")}</p>
-        </div>
-      )}
+      {editing && groups && <ModelGroupFields fields={fields} groups={groups} disabled={starting} />}
       {!ready && !error && <Spinner />}
       {error && (
         <p role="alert" className="text-destructive">

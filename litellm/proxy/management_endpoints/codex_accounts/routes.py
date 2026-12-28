@@ -13,7 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator, get_chatgpt_auth_file
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.management_endpoints.codex_accounts.database import accounts, reference, resolve
+from litellm.proxy.management_endpoints.codex_accounts.database import accounts, decode_account, reference, resolve
 from litellm.proxy.management_endpoints.codex_accounts.device import (
     Account,
     CodexChallenge,
@@ -27,9 +27,11 @@ from litellm.proxy.management_endpoints.codex_accounts.management import (
     delete_account,
     list_accounts,
     set_paused,
+    stored_param,
 )
 from litellm.proxy.management_endpoints.codex_accounts.postgres import postgres_store
-from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model, get_db_model
+from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+from litellm.repositories.model_repository import ModelRepository
 from litellm.router import Router
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
 from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
@@ -100,25 +102,40 @@ def _validate(models: Router, group: CodexGroup, account_id: str | None = None) 
             raise HTTPException(409, "This subscription already belongs to the group as a file deployment.")
 
 
-async def _publish(ctx: _Context, group: CodexGroup, account: Account) -> None:
+def deployment_for(group: CodexGroup, ref: str) -> Deployment:
+    digest: Final = hashlib.sha256(f"{group.model_name}:{ref}".encode()).hexdigest()
+    return Deployment(
+        model_name=group.model_name,
+        litellm_params=LiteLLM_Params(model=group.model, chatgpt_auth_file=ref),
+        model_info=ModelInfo(id=f"codex-{digest}", mode="responses"),
+    )
+
+
+async def _bind(ctx: _Context, group: CodexGroup, account: Account) -> None:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(503, "Model database unavailable.")
     await asyncio.to_thread(_validate, ctx.models, group, account.account_id)
     ref: Final = reference(account)
-    digest: Final = hashlib.sha256(f"{group.model_name}:{ref}".encode()).hexdigest()
-    model_id: Final = f"codex-{digest}"
-    existing: Final = await get_db_model(model_id, prisma_client, from_writer=True)
-    deployment: Final = Deployment(
-        model_name=group.model_name,
-        litellm_params=LiteLLM_Params(model=group.model, chatgpt_auth_file=ref),
-        model_info=ModelInfo(id=model_id, mode="responses"),
+    deployment: Final = deployment_for(group, ref)
+    model_id: Final = deployment.model_info.id
+    rows: Final = await ModelRepository(prisma_client).writer_table.find_many(
+        where={"OR": [{"model_name": group.model_name}, {"model_id": model_id}]}
     )
-    if existing and existing.model_name != group.model_name:
-        raise HTTPException(409, "The deployment has moved to another group.")
-    if existing is None:
-        await add_new_model(model_params=deployment, user_api_key_dict=ctx.admin)
+    for row in rows:
+        if row.model_name != group.model_name or stored_param(row.litellm_params, "model") != group.model:
+            raise HTTPException(409, "Choose a separate group for each upstream model.")
+        if row.model_id == model_id and stored_param(row.litellm_params, "chatgpt_auth_file") != ref:
+            raise HTTPException(409, "The deployment no longer belongs to this account.")
+    if any(row.model_id == model_id for row in rows):
+        return
+    await add_new_model(model_params=deployment, user_api_key_dict=ctx.admin)
+
+
+async def _publish(ctx: _Context, group: CodexGroup, account: Account) -> None:
+    await _bind(ctx, group, account)
+    ref: Final = reference(account)
     paused: Final = await accounts().save(account)
     await ChatGPTQuota(ctx.flow.store).reset(ref, paused=paused)
 
@@ -170,6 +187,21 @@ class CodexPause(BaseModel):
 @router.get("")
 async def codex_accounts(ctx: Annotated[_Context, Depends(_context)]) -> tuple[CodexAccountView, ...]:
     return await list_accounts(accounts())
+
+
+@router.post("/{account_id}/groups", status_code=204)
+async def add_codex_model(account_id: str, group: CodexGroup, ctx: Annotated[_Context, Depends(_context)]) -> None:
+    row: Final = await accounts().lookup(account_id)
+    try:
+        account: Final = decode_account(row.credential_name, row.credential_b64)
+    except ValueError:
+        raise HTTPException(409, "Reauthorize this Codex account before adding a model.") from None
+    try:
+        await _bind(ctx, group, account)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001  # database exceptions can contain credential parameters
+        raise HTTPException(502, "Cannot add this Codex model. Check the model registry.") from None
 
 
 @router.post("/{account_id}/reauthorize")

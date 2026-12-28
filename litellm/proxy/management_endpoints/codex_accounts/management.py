@@ -49,11 +49,11 @@ class Binding:
     ref: str
 
 
-def _reference(params: object) -> str | None:
-    value: Final = (as_str_mapping(params) or {}).get("chatgpt_auth_file")
+def stored_param(params: object, key: Literal["model", "chatgpt_auth_file"]) -> str | None:
+    value: Final = (as_str_mapping(params) or {}).get(key)
     if not isinstance(value, str):
         return None
-    return decrypt_value_helper(value, "chatgpt_auth_file", exception_type="debug", return_original_value=True)
+    return decrypt_value_helper(value, key, exception_type="debug", return_original_value=True)
 
 
 async def bindings() -> tuple[Binding, ...]:
@@ -65,7 +65,7 @@ async def bindings() -> tuple[Binding, ...]:
     return tuple(
         Binding(row.model_id, row.model_name, ref)
         for row in rows
-        if (ref := _reference(row.litellm_params)) and ref.startswith("db://codex/")
+        if (ref := stored_param(row.litellm_params, "chatgpt_auth_file")) and ref.startswith("db://codex/")
     )
 
 
