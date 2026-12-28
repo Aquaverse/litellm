@@ -5,9 +5,11 @@ import hashlib
 import json
 import ssl
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
+
+from fastapi import HTTPException
 
 from litellm.llms.chatgpt.authenticator import TOKEN_EXPIRY_SKEW_SECONDS
 from litellm.llms.chatgpt.common_utils import ChatGPTClientCredential, decode_jwt_claims
@@ -38,28 +40,82 @@ def _key(ref: str) -> Mapping[str, str]:
     return {"user_id": _OWNER, "credential_name": ref, "provider": "chatgpt"}
 
 
+def decode_account(ref: str, ciphertext: str) -> Account:
+    clear: Final = decrypt_value_helper(ciphertext, "codex", exception_type="debug")
+    account: Final = Account.model_validate_json(clear or "")
+    if reference(account) != ref:
+        raise ValueError("Mismatched Codex subscription")
+    return account
+
+
 @dataclass(frozen=True, slots=True)
 class Accounts:
     table: TableActions["Row"]
     store: Store
 
-    async def save(self, account: Account) -> None:
-        ref: Final = reference(account)
-        encrypted: Final = encrypt_value_helper(account.model_dump_json())
-        await self.table.upsert(
-            where={"user_id_credential_name": {"user_id": _OWNER, "credential_name": ref}},
-            data={"create": {**_key(ref), "credential_b64": encrypted}, "update": {"credential_b64": encrypted}},
+    async def rows(self) -> Sequence["Row"]:
+        return await self.table.find_many(
+            where={"user_id": _OWNER, "provider": "chatgpt", "credential_name": {"startsWith": "db://codex/"}},
+            order={"created_at": "asc"},
         )
 
-    async def read(self, ref: str) -> tuple[Account, str]:
+    async def lookup(self, row_id: str) -> "Row":
+        row: Final = await self.table.find_first(where={"user_id": _OWNER, "provider": "chatgpt", "id": row_id})
+        if row is None or not row.credential_name.startswith("db://codex/"):
+            raise HTTPException(404, "Codex account not found.")
+        return row
+
+    async def change(self, row_id: str, *, login: Account | None = None, paused: bool | None = None) -> bool:
+        row: Final = await self.lookup(row_id)
+        ref: Final = row.credential_name
+        if login is not None and reference(login) != ref:
+            raise HTTPException(409, "Sign in with the original Codex account.")
+        try:
+            current: Final = decode_account(ref, row.credential_b64)
+        except ValueError:
+            raise HTTPException(409, "Stored credentials are unreadable. Check the gateway encryption key.") from None
+        disabled: Final = current.paused if paused is None else paused
+        updated: Final = (login or current).model_copy(update={"paused": disabled})
+        changed: Final = await self.table.update_many(
+            where={**_key(ref), "id": row_id, "credential_b64": row.credential_b64},
+            data={"credential_b64": encrypt_value_helper(updated.model_dump_json())},
+        )
+        if not changed:
+            raise HTTPException(409, "This account changed. Refresh and try again.")
+        return disabled
+
+    async def remove(self, row_id: str, ref: str) -> None:
+        row: Final = await self.lookup(row_id)
+        if not decode_account(ref, row.credential_b64).paused:
+            raise HTTPException(409, "Account was enabled during deletion.")
+        removed: Final = await self.table.delete_many(
+            where={**_key(ref), "id": row_id, "credential_b64": row.credential_b64}
+        )
+        if not removed:
+            raise HTTPException(409, "This account changed. Refresh and try again.")
+
+    async def save(self, account: Account) -> bool:
+        ref: Final = reference(account)
+        encrypted: Final = encrypt_value_helper(account.model_dump_json())
+        row: Final = await self.table.upsert(
+            where={"user_id_credential_name": {"user_id": _OWNER, "credential_name": ref}},
+            data={"create": {**_key(ref), "credential_b64": encrypted}, "update": {}},
+        )
+        if row.credential_b64 == encrypted:
+            return account.paused
+        return await self.change(row.id, login=account)
+
+    async def _stored(self, ref: str) -> tuple[Account, str]:
         row: Final = await self.table.find_first(where=_key(ref))
         if row is None:
             raise ValueError("Unknown Codex subscription")
-        clear: Final = decrypt_value_helper(row.credential_b64, "codex", exception_type="debug")
-        account: Final = Account.model_validate_json(clear or "")
-        if reference(account) != ref:
-            raise ValueError("Mismatched Codex subscription")
-        return account, row.credential_b64
+        return decode_account(ref, row.credential_b64), row.credential_b64
+
+    async def read(self, ref: str) -> tuple[Account, str]:
+        account, stored = await self._stored(ref)
+        if account.paused:
+            raise ValueError("Paused Codex subscription")
+        return account, stored
 
     async def _refresh(self, ref: str) -> Account:
         current, stored = await self.read(ref)
@@ -73,7 +129,20 @@ class Accounts:
             where={**_key(ref), "credential_b64": stored},
             data={"credential_b64": encrypt_value_helper(renewed.model_dump_json())},
         )
-        return renewed if updated else (await self.read(ref))[0]
+        if updated:
+            return renewed
+        # If only the pause flag changed, keep the rotated refresh token without resuming routing.
+        latest, ciphertext = await self._stored(ref)
+        if latest.model_copy(update={"paused": False}) != current:
+            if latest.paused:
+                raise ValueError("Paused Codex subscription")
+            return latest
+        merged: Final = renewed.model_copy(update={"paused": latest.paused})
+        await self.table.update_many(
+            where={**_key(ref), "credential_b64": ciphertext},
+            data={"credential_b64": encrypt_value_helper(merged.model_dump_json())},
+        )
+        return (await self.read(ref))[0]
 
     async def get(self, ref: str) -> Account:
         account, _ = await self.read(ref)

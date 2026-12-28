@@ -5,10 +5,11 @@ from typing import Final
 
 import httpx
 import pytest
+import respx
 
 from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
-from litellm.llms.chatgpt.quota import Limits, Window
+from litellm.llms.chatgpt.quota import Limits, Window, fetch_usage
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
 
 
@@ -149,3 +150,37 @@ async def test_reset_time_alone_does_not_reopen_an_unverified_account() -> None:
     after: Final = ChatGPTQuota(store, second_usage, clock=lambda: 1011)
     assert await before.select("pool", _POOL, {}, None) == (frozenset({"a"}), "b")
     assert await after.select("pool", _POOL, {}, None) == (frozenset({"a"}), "b")
+
+
+@pytest.mark.asyncio
+async def test_manual_pause_excludes_pinned_account_across_workers_and_retains_last_usage() -> None:
+    store: Final = MemoryStore()
+    admin: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000)
+    worker: Final = ChatGPTQuota(store, _balances, clock=lambda: 1002)
+    ref: Final = "/accounts/a.json"
+    assert await worker.select("pool", _POOL, {}, "a") == (frozenset(), "a")
+    await admin.reset(ref, paused=True)
+    await worker.observe(_POOL[0], {}, RateLimitError("late", "chatgpt", "pool"))
+    assert await worker.select("pool", _POOL, {}, "a") == (frozenset({"a"}), "b")
+    cached: Final = await admin.status(ref, cached_only=True)
+    assert cached and cached.limits == await _balances(ref)
+    await admin.reset(ref)
+    assert await worker.select("pool", _POOL, {}, "a") == (frozenset(), "a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "needs_auth"), [(401, True), (403, True), (503, False)])
+async def test_usage_status_distinguishes_login_failures_from_outages(
+    status: int, needs_auth: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+
+    async def probe(path: str) -> Limits | None:
+        return await fetch_usage({})
+
+    quota: Final = ChatGPTQuota(MemoryStore(), probe, clock=lambda: 1000)
+    with respx.mock as upstream:
+        upstream.get("https://chatgpt.com/backend-api/wham/usage").respond(status)
+        snapshot: Final = await quota.status("/accounts/a.json")
+    assert snapshot is not None and snapshot.limits is None
+    assert snapshot.needs_auth is needs_auth

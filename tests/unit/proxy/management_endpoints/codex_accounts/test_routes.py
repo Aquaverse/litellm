@@ -11,7 +11,7 @@ from litellm.proxy.management_endpoints.codex_accounts.routes import router
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-async def test_non_admins_cannot_start_or_poll_logins_or_list_groups(role: LitellmUserRoles) -> None:
+async def test_non_admins_cannot_read_or_manage_codex_accounts(role: LitellmUserRoles) -> None:
     from litellm.proxy import proxy_server
 
     app: Final = FastAPI()
@@ -25,4 +25,9 @@ async def test_non_admins_cannot_start_or_poll_logins_or_list_groups(role: Litel
                 "/codex/accounts/start", json={"model_name": "pool", "model": "chatgpt/model"}
             )
             poll: Final = await client.post("/codex/accounts/poll", json={"session": "0" * 48})
-    assert [listing.status_code, start.status_code, poll.status_code] == [403, 403, 403]
+            rows: Final = await client.get("/codex/accounts")
+            pause: Final = await client.patch("/codex/accounts/test", json={"paused": True})
+            login: Final = await client.post("/codex/accounts/test/reauthorize")
+            delete: Final = await client.delete("/codex/accounts/test")
+    for response in (listing, start, poll, rows, pause, login, delete):
+        assert response.status_code == 403

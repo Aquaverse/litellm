@@ -20,6 +20,13 @@ from litellm.proxy.management_endpoints.codex_accounts.device import (
     CodexGroup,
     CodexLogin,
     DeviceFlow,
+    Reauthorization,
+)
+from litellm.proxy.management_endpoints.codex_accounts.management import (
+    CodexAccountView,
+    delete_account,
+    list_accounts,
+    set_paused,
 )
 from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model, get_db_model
 from litellm.router import Router
@@ -111,7 +118,8 @@ async def _publish(ctx: _Context, group: CodexGroup, account: Account) -> None:
         raise HTTPException(409, "The deployment has moved to another group.")
     if existing is None:
         await add_new_model(model_params=deployment, user_api_key_dict=ctx.admin)
-    await accounts().save(account)
+    paused: Final = await accounts().save(account)
+    await ChatGPTQuota(ctx.flow.store).reset(ref, paused=paused)
 
 
 @router.get("/groups")
@@ -138,9 +146,47 @@ async def poll_codex_login(login: CodexLogin, ctx: Annotated[_Context, Depends(_
         result: Final = await ctx.flow.poll(login.session)
         if result is None:
             return CodexLoginStatus(status="pending")
-        await _publish(ctx, *result)
+        target, account = result
+        if isinstance(target, Reauthorization):
+            if target.ref != reference(account):
+                raise HTTPException(409, "Sign in with the original Codex account.")
+            paused: Final = await accounts().change(target.row_id, login=account)
+            await ChatGPTQuota(ctx.flow.store).reset(target.ref, paused=paused)
+        else:
+            await _publish(ctx, target, account)
         return CodexLoginStatus(status="connected")
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001  # never include tokens, validation input or filesystem paths in errors
         raise HTTPException(502, "Cannot complete login. Check the login service and database.") from None
+
+
+class CodexPause(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    paused: bool
+
+
+@router.get("")
+async def codex_accounts(ctx: Annotated[_Context, Depends(_context)]) -> tuple[CodexAccountView, ...]:
+    return await list_accounts(accounts())
+
+
+@router.post("/{account_id}/reauthorize")
+async def reauthorize_codex(account_id: str, ctx: Annotated[_Context, Depends(_context)]) -> CodexChallenge:
+    row: Final = await accounts().lookup(account_id)
+    try:
+        return await ctx.flow.begin(Reauthorization(row_id=row.id, ref=row.credential_name))
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001  # upstream errors can contain device codes
+        raise HTTPException(502, "Cannot start device login.") from None
+
+
+@router.patch("/{account_id}", status_code=204)
+async def pause_codex(account_id: str, state: CodexPause, ctx: Annotated[_Context, Depends(_context)]) -> None:
+    await set_paused(accounts(), account_id, state.paused)
+
+
+@router.delete("/{account_id}", status_code=204)
+async def delete_codex(account_id: str, ctx: Annotated[_Context, Depends(_context)]) -> None:
+    await delete_account(accounts(), account_id, ctx.admin)

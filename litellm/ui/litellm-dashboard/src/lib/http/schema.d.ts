@@ -3246,6 +3246,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/codex/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Codex Accounts */
+        get: operations["codex_accounts_codex_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/codex/accounts/groups": {
         parameters: {
             query?: never;
@@ -3291,6 +3308,41 @@ export interface paths {
         put?: never;
         /** Start Codex Login */
         post: operations["start_codex_login_codex_accounts_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/codex/accounts/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Codex */
+        delete: operations["delete_codex_codex_accounts__account_id__delete"];
+        options?: never;
+        head?: never;
+        /** Pause Codex */
+        patch: operations["pause_codex_codex_accounts__account_id__patch"];
+        trace?: never;
+    };
+    "/codex/accounts/{account_id}/reauthorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reauthorize Codex */
+        post: operations["reauthorize_codex_codex_accounts__account_id__reauthorize_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -34303,6 +34355,29 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** CodexAccountView */
+        CodexAccountView: {
+            /** Email */
+            email: string | null;
+            five_hour: components["schemas"]["CodexAllowance"] | null;
+            /** Groups */
+            groups: string[];
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "paused" | "exhausted" | "reauthorize" | "unavailable" | "unassigned";
+            weekly: components["schemas"]["CodexAllowance"] | null;
+        };
+        /** CodexAllowance */
+        CodexAllowance: {
+            /** Remaining Percent */
+            remaining_percent: number;
+            /** Resets At */
+            resets_at: number | null;
+        };
         /** CodexChallenge */
         CodexChallenge: {
             /** Expires In */
@@ -34333,6 +34408,11 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "connected";
+        };
+        /** CodexPause */
+        CodexPause: {
+            /** Paused */
+            paused: boolean;
         };
         /** CommentAnchor */
         CommentAnchor: {
@@ -65511,6 +65591,26 @@ export interface operations {
             };
         };
     };
+    codex_accounts_codex_accounts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexAccountView"][];
+                };
+            };
+        };
+    };
     codex_groups_codex_accounts_groups_get: {
         parameters: {
             query?: never;
@@ -65576,6 +65676,99 @@ export interface operations {
                 "application/json": components["schemas"]["CodexGroup"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexChallenge"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_codex_codex_accounts__account_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_codex_codex_accounts__account_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexPause"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reauthorize_codex_codex_accounts__account_id__reauthorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

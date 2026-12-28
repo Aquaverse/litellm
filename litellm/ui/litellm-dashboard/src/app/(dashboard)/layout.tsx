@@ -143,6 +143,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["apps", "default"],
   ["budgets", "fill"],
   ["caching", "default"],
+  ["codex-accounts", "default"],
   ["cost-optimization", "default"],
   ["cost-tracking", "default"],
   ["customers", "default"],

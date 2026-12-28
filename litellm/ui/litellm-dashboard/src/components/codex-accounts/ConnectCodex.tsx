@@ -25,9 +25,20 @@ import type { components } from "@/lib/http/schema";
 type Group = components["schemas"]["CodexGroup"];
 type Challenge = components["schemas"]["CodexChallenge"];
 
-function Enrollment() {
+type Target = Pick<components["schemas"]["CodexAccountView"], "id" | "email">;
+
+function accountLabel(target: Target | undefined, group: Group) {
+  return target?.email || target?.id.slice(0, 8) || group.model_name;
+}
+
+function canStartLogin(target: Target | undefined, group: Group) {
+  return Boolean(target || (group.model_name.trim() && group.model.trim()));
+}
+
+function Enrollment({ target }: { target?: Target }) {
   const { t } = useTranslation(undefined, { keyPrefix: "modelsAndEndpoints.codex" });
   const query = useQueryClient();
+  const targetId = target?.id;
   const [groups, setGroups] = useState<Group[]>();
   const [group, setGroup] = useState<Group>({ model_name: "", model: "" });
   const [challenge, setChallenge] = useState<Challenge>();
@@ -37,6 +48,7 @@ function Enrollment() {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    if (targetId) return;
     const controller = new AbortController();
     backgroundFetchClient
       .GET("/codex/accounts/groups", { signal: controller.signal })
@@ -49,7 +61,7 @@ function Enrollment() {
         if (!controller.signal.aborted) setError(e instanceof ApiError ? e.message : t("failed"));
       });
     return () => controller.abort();
-  }, [t]);
+  }, [t, targetId]);
 
   useEffect(() => {
     if (!challenge) return;
@@ -68,12 +80,17 @@ function Enrollment() {
           setConnected(true);
           setChallenge(undefined);
           void query.invalidateQueries({ queryKey: ["models", "list"] });
+          void query.invalidateQueries({ queryKey: ["codex-accounts"] });
         } else {
           timer = window.setTimeout(poll, interval * 1000);
         }
       } catch (e) {
         if (controller.signal.aborted) return;
         setChallenge(undefined);
+        if (targetId && e instanceof ApiError && e.status === 409) {
+          setError(t("mismatch"));
+          return;
+        }
         const message = e instanceof Error ? e.message : t("failed");
         setError(e instanceof ApiError && e.status === 410 ? t("expired") : message);
       }
@@ -83,14 +100,18 @@ function Enrollment() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [challenge, query, t]);
+  }, [challenge, query, t, targetId]);
 
   const start = async () => {
     setStarting(true);
     setCopied(false);
     setError("");
     try {
-      const { data } = await backgroundFetchClient.POST("/codex/accounts/start", { body: group });
+      const { data } = target
+        ? await backgroundFetchClient.POST("/codex/accounts/{account_id}/reauthorize", {
+            params: { path: { account_id: target.id } },
+          })
+        : await backgroundFetchClient.POST("/codex/accounts/start", { body: group });
       if (data) setChallenge(data);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : t("failed"));
@@ -99,17 +120,19 @@ function Enrollment() {
     }
   };
 
+  const name = accountLabel(target, group);
+  const ready = Boolean(target || groups);
   const editing = !connected && !challenge;
   const description = () => {
-    if (connected) return t("saved", { name: group.model_name });
+    if (connected) return target ? t("renewed", { name }) : t("saved", { name });
     if (challenge) return t("instructions", { minutes: Math.ceil(challenge.expires_in / 60) });
-    return t("summary");
+    return target ? t("sameAccount", { name }) : t("summary");
   };
 
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{t("title")}</DialogTitle>
+        <DialogTitle>{target ? t("renew") : t("title")}</DialogTitle>
         <DialogDescription>{description()}</DialogDescription>
       </DialogHeader>
       {connected && (
@@ -149,7 +172,7 @@ function Enrollment() {
           <p className="text-muted-foreground">{t("warning")}</p>
           <div role="status" className="flex items-center gap-2">
             <Spinner />
-            {t("waiting", { name: group.model_name })}
+            {t("waiting", { name })}
           </div>
         </div>
       )}
@@ -188,7 +211,7 @@ function Enrollment() {
           <p className="text-muted-foreground">{t("hint")}</p>
         </div>
       )}
-      {!groups && !error && <Spinner />}
+      {!ready && !error && <Spinner />}
       {error && (
         <p role="alert" className="text-destructive">
           {error}
@@ -196,8 +219,8 @@ function Enrollment() {
       )}
       <DialogFooter>
         <DialogClose render={<Button variant="outline" />}>{connected ? t("done") : t("cancel")}</DialogClose>
-        {groups && editing && (
-          <Button onClick={start} disabled={starting || !group.model_name.trim() || !group.model.trim()}>
+        {ready && editing && (
+          <Button onClick={start} disabled={starting || !canStartLogin(target, group)}>
             {starting && <Spinner />}
             {t("generate")}
           </Button>
@@ -219,6 +242,20 @@ export default function ConnectCodex({ role, readOnly, controlPlane }: Props) {
         {t("modelsAndEndpoints.codex.title")}
       </DialogTrigger>
       <DialogContent>{open && <Enrollment />}</DialogContent>
+    </Dialog>
+  );
+}
+
+export function ReauthorizeCodex({ target, disabled }: { target: Target; disabled: boolean }) {
+  const { t } = useTranslation(undefined, { keyPrefix: "modelsAndEndpoints.codex" });
+  const [open, setOpen] = useState(false);
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger disabled={disabled} render={<Button variant="ghost" size="sm" />}>
+        <KeyRound />
+        {t("renew")}
+      </DialogTrigger>
+      <DialogContent>{open && <Enrollment target={target} />}</DialogContent>
     </Dialog>
   );
 }

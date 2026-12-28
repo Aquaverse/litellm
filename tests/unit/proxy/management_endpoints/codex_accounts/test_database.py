@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 
 from litellm.llms.chatgpt.common_utils import CHATGPT_OAUTH_TOKEN_URL
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
-from litellm.proxy.management_endpoints.codex_accounts.database import Accounts, reference
+from litellm.proxy.management_endpoints.codex_accounts.database import Accounts, decode_account, reference
 from litellm.proxy.management_endpoints.codex_accounts.device import Account
 
 
@@ -36,6 +37,7 @@ async def test_two_workers_read_the_same_encrypted_account_and_reject_a_substitu
     first: Final = Accounts(table, AsyncMock())
     second: Final = Accounts(table, AsyncMock())
     account: Final = original.model_copy(update={"expires_at": 4102444800})
+    table.upsert.side_effect = lambda *, where, data: SimpleNamespace(**data["create"])
     await first.save(account)
     data: Final = table.upsert.await_args.kwargs["data"]
     assert "old-refresh" not in json.dumps(data)
@@ -96,3 +98,51 @@ def test_different_seats_in_a_workspace_have_distinct_references(original: Accou
         return original.model_copy(update={"access_token": ".".join(("header", claims, "signature"))})
 
     assert reference(seat("alice")) != reference(seat("bob"))
+
+
+@pytest.mark.asyncio
+async def test_reauthorization_rejects_other_subscription_and_preserves_manual_pause(original: Account) -> None:
+    table: Final = AsyncMock()
+    db: Final = Accounts(table, AsyncMock())
+    ref: Final = reference(original)
+    paused: Final = original.model_copy(update={"paused": True})
+    table.find_first.return_value = SimpleNamespace(
+        credential_name=ref, credential_b64=encrypt_value_helper(paused.model_dump_json())
+    )
+    with pytest.raises(HTTPException) as error:
+        await db.change("id", login=original.model_copy(update={"account_id": "other"}))
+    assert error.value.status_code == 409
+    table.update_many.assert_not_awaited()
+    login: Final = original.model_copy(update={"refresh_token": "renewed"})
+    assert await db.change("id", login=login)
+    updated: Final = table.update_many.await_args.kwargs["data"]["credential_b64"]
+    assert decode_account(ref, updated) == login.model_copy(update={"paused": True})
+    table.find_first.return_value = SimpleNamespace(credential_name=ref, credential_b64=updated)
+    with pytest.raises(ValueError, match="Paused"):
+        await db.get(ref)
+    table.update_many.return_value = 0
+    with pytest.raises(HTTPException) as conflict:
+        await db.change("id", paused=False)
+    assert conflict.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_manual_pause_during_refresh_keeps_rotated_token_but_blocks_use(original: Account) -> None:
+    table: Final = AsyncMock()
+    lock: Final = AsyncMock()
+    lock.replace.return_value = True
+    ref: Final = reference(original)
+    paused: Final = original.model_copy(update={"paused": True})
+    old: Final = SimpleNamespace(credential_b64=encrypt_value_helper(original.model_dump_json()))
+    new: Final = SimpleNamespace(credential_b64=encrypt_value_helper(paused.model_dump_json()))
+    table.find_first.side_effect = (old, old, new, new)
+    table.update_many.side_effect = (0, 1)
+    with respx.mock as upstream:
+        upstream.post(CHATGPT_OAUTH_TOKEN_URL).respond(
+            json={"access_token": _access(), "id_token": "identity", "refresh_token": "rotated"}
+        )
+        with pytest.raises(ValueError, match="Paused"):
+            await Accounts(table, lock).get(ref)
+    latest: Final = decode_account(ref, table.update_many.await_args.kwargs["data"]["credential_b64"])
+    assert latest.paused and latest.refresh_token == "rotated"
+    assert table.update_many.await_args.kwargs["where"]["credential_b64"] == new.credential_b64

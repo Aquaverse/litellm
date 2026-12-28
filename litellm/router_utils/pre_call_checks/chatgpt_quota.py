@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 from typing import ClassVar, Final, Protocol
 
+import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import verbose_router_logger
@@ -67,6 +68,8 @@ class Snapshot(BaseModel):
     limits: Limits | None = None
     check_at: int
     refreshing: bool = False
+    manual_pause: bool = False
+    needs_auth: bool = False
 
 
 def _snapshot(raw: str) -> Snapshot | None:
@@ -93,7 +96,7 @@ def _available(limits: Limits | None, now: int) -> bool:
 
 
 def _weight(snapshot: Snapshot | None) -> float:
-    return snapshot.limits.remaining if snapshot and snapshot.limits else 0
+    return snapshot.limits.remaining if snapshot and snapshot.limits and not snapshot.manual_pause else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,20 +136,24 @@ class ChatGPTQuota:
         headers: Final = get_chatgpt_default_headers(credential.access_token, credential.account_id)
         return await fetch_usage({**headers, "accept": "application/json"})
 
-    async def _query(self, path: str) -> Limits | None:
+    async def _query(self, path: str) -> tuple[Limits | None, bool]:
         try:
-            return await asyncio.wait_for(self._fetch(path), timeout=8)
+            return await asyncio.wait_for(self._fetch(path), timeout=8), False
+        except httpx.HTTPStatusError as error:
+            return None, error.response.status_code in (401, 403) or (
+                error.response.status_code == 400 and error.request.url.host == "auth.openai.com"
+            )
         except Exception as exc:  # noqa: BLE001  # one failed account must not disable the group
             verbose_router_logger.warning("ChatGPT usage query failed (%s)", type(exc).__name__)
-            return None
+            return None, False
 
     async def _refresh(self, path: str, key: str, lease: str) -> Snapshot | None:
-        limits: Final = await self._query(path)
+        limits, needs_auth = await self._query(path)
         now: Final = int(self.clock())
         result: Final = (
             Snapshot(limits=limits, check_at=limits.next_check(now))
             if limits is not None and _available(limits, now)
-            else Snapshot(check_at=now + 15)
+            else Snapshot(check_at=now + 15, needs_auth=needs_auth)
         )
         if await self.store.replace(key, lease, result.model_dump_json(), 600):
             return result
@@ -169,12 +176,28 @@ class ChatGPTQuota:
                 return await self._refresh(path, key, lease)
         return None
 
-    async def _safe_read(self, path: str) -> Snapshot | None:
+    async def status(self, path: str, *, cached_only: bool = False) -> Snapshot | None:
         try:
+            if cached_only:
+                return _snapshot(await self.store.read(_key(path)))
             return await self._read(path)
         except Exception as exc:  # noqa: BLE001  # exclude only the subscription with unknown quota
             verbose_router_logger.warning("ChatGPT quota store unavailable (%s)", type(exc).__name__)
             return None
+
+    async def reset(self, ref: str, *, paused: bool = False) -> None:
+        key: Final = _key(ref)
+        for _ in range(4):
+            raw = await self.store.read(key)
+            current = _snapshot(raw)
+            updated = Snapshot(
+                limits=current.limits if paused and current else None,
+                manual_pause=paused,
+                check_at=int(self.clock()) + 600 if paused else 0,
+            )
+            if await self.store.replace(key, raw, updated.model_dump_json(), 600 if paused else 1):
+                return
+        raise RuntimeError("Concurrent Codex quota update")
 
     async def select(
         self,
@@ -191,7 +214,7 @@ class ChatGPTQuota:
         if not paths or get_chatgpt_request_credential(request) is not None:
             return frozenset(), preferred
         unique: Final = tuple(dict.fromkeys(paths.values()))
-        states: Final = dict(zip(unique, await asyncio.gather(*(self._safe_read(p) for p in unique)), strict=True))
+        states: Final = dict(zip(unique, await asyncio.gather(*(self.status(p) for p in unique)), strict=True))
         weights: Final = {name: _weight(states[path]) for name, path in paths.items()}
         excluded: Final = frozenset(name for name, weight in weights.items() if not weight)
         if len(excluded) == len(deployments):
@@ -238,7 +261,7 @@ class ChatGPTQuota:
         for _ in range(3):
             raw = await self.store.read(key)
             state = _snapshot(raw)
-            if state is None or state.limits is None:
+            if state is None or state.limits is None or state.manual_pause:
                 return
             now = int(self.clock())
             limits = state.limits.with_headers(headers, now)

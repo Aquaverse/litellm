@@ -51,9 +51,15 @@ class _DeviceCode(BaseModel):
     interval: int = DEVICE_CODE_POLL_SLEEP_SECONDS
 
 
+class Reauthorization(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    row_id: str
+    ref: str
+
+
 class _Pending(BaseModel):
     model_config = ConfigDict(frozen=True)
-    group: CodexGroup
+    group: CodexGroup | Reauthorization
     code: _DeviceCode
     expires: int
     check_at: int
@@ -73,12 +79,13 @@ class _Tokens(BaseModel):
 
 
 class Account(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
     access_token: str = Field(min_length=1, repr=False)
     id_token: str = Field(min_length=1, repr=False)
     refresh_token: str = Field(min_length=1, repr=False)
     account_id: str
     expires_at: int
+    paused: bool = False
 
 
 async def _exchange(code: _DeviceCode) -> Account | None:
@@ -154,7 +161,7 @@ class DeviceFlow:
     def _key(self, session: str) -> str:
         return "codex-login:v1:" + hashlib.sha256(f"{self.owner}:{session}".encode()).hexdigest()
 
-    async def begin(self, group: CodexGroup) -> CodexChallenge:
+    async def begin(self, group: CodexGroup | Reauthorization) -> CodexChallenge:
         if not await self.store.replace(self._key("start"), "", "busy", DEVICE_CODE_POLL_SLEEP_SECONDS):
             raise HTTPException(429, "Please wait before requesting another device code.")
         response: Final = await get_async_httpx_client("chatgpt").post(
@@ -175,7 +182,7 @@ class DeviceFlow:
             session=session, user_code=code.user_code, interval=interval, expires_in=DEVICE_CODE_TIMEOUT_SECONDS
         )
 
-    async def poll(self, session: str) -> tuple[CodexGroup, Account] | None:
+    async def poll(self, session: str) -> tuple[CodexGroup | Reauthorization, Account] | None:
         key: Final = self._key(session)
         raw: Final = await self.store.read(key)
         if not raw or raw == "used":

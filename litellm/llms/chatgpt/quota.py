@@ -139,6 +139,8 @@ async def fetch_usage(headers: Mapping[str, str]) -> Limits | None:
     response: Final = await get_async_httpx_client("chatgpt").get(
         _USAGE_URL, headers=headers, follow_redirects=False, timeout=4.0, max_response_bytes=262144
     )
+    if response.status_code in (401, 403):
+        response.raise_for_status()
     if response.status_code != 200:
         return None
     limits: Final = _Usage.model_validate_json(response.content).rate_limit
