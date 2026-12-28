@@ -48,13 +48,14 @@ async def test_non_admins_cannot_read_or_manage_codex_accounts(role: LitellmUser
             )
             poll: Final = await client.post("/codex/accounts/poll", json={"session": "0" * 48})
             rows: Final = await client.get("/codex/accounts")
+            stats: Final = await client.get("/codex/accounts/test/concurrency")
             pause: Final = await client.patch("/codex/accounts/test", json={"paused": True})
             login: Final = await client.post("/codex/accounts/test/reauthorize")
             bind: Final = await client.post(
                 "/codex/accounts/test/groups", json={"model_name": "second", "model": "chatgpt/second"}
             )
             delete: Final = await client.delete("/codex/accounts/test")
-    for response in (listing, start, poll, rows, pause, login, bind, delete):
+    for response in (listing, start, poll, rows, stats, pause, login, bind, delete):
         assert response.status_code == 403
 
 

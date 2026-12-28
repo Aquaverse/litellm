@@ -8,6 +8,7 @@ import pytest
 
 from litellm.llms.chatgpt.quota import Limits, Window
 from litellm.proxy.management_endpoints.codex_accounts.postgres import PostgresQuotaStore
+from litellm.router_utils.pre_call_checks.chatgpt_concurrency import ConcurrencyMeter
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, Snapshot
 from tests.integration._support.database import write_rows
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -69,3 +70,22 @@ async def test_postgres_workers_share_quota_probes_and_manual_pause() -> None:
         assert await first.status(path) == snapshots[0]
         assert probes == [path, path]
         await first.reset(path)
+
+
+@pytest.mark.asyncio
+async def test_measurement_uses_the_same_account_across_postgres_connections() -> None:
+    ref: Final = f"db://codex/{uuid4().hex}"
+    async with connected_proxy_prisma() as a, connected_proxy_prisma() as b:
+        first: Final = ConcurrencyMeter(PostgresQuotaStore(lambda: a.writer_db))
+        second: Final = ConcurrencyMeter(PostgresQuotaStore(lambda: b.writer_db))
+        try:
+            one, two = await asyncio.gather(first.start(ref, "a", "one"), second.start(ref, "b", "two"))
+            assert one and two
+            assert (await second.report(ref)).active == 2
+            await asyncio.gather(two.finish(object()), one.finish(TimeoutError()))
+            report: Final = await first.report(ref)
+            assert report.active == 0 and report.peak == 2
+            assert sum(row.timeouts for row in report.levels) == 1
+            assert sum(row.succeeded for row in report.levels) == 1
+        finally:
+            write_rows('DELETE FROM "LiteLLM_CodexState" WHERE key = %s', (first.key(ref),))

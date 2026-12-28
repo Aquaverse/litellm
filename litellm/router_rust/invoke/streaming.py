@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
+    from litellm.router_utils.pre_call_checks.chatgpt_concurrency import MeasuredAttempt
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
     from litellm.types.llms.openai import ResponseAPIUsage, ResponseIncompleteEvent, ResponsesAPIResponse
 
@@ -210,6 +211,24 @@ class StreamAttempt:
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
     _release_slot: Callable[[], None] | None = None
+    _measurement: "MeasuredAttempt | None" = None
+
+    async def track_measurement(self, measurement: "MeasuredAttempt | None", answer: object) -> None:
+        if measurement is None:
+            return
+        cached: Final = is_cached_stream_response(answer)
+        if not cached and measurement.watch_chat_stream(answer):
+            return
+        if self.reports_outcome and not cached:
+            self._measurement = measurement
+        else:
+            await measurement.finish(answer, cached=cached)
+
+    async def finish_measurement(self, result: object) -> None:
+        measurement: Final = self._measurement
+        if measurement is not None:
+            self._measurement = None
+            await measurement.finish(result)
 
     def hold_stream_slot(self, owner: object) -> None:
         if self.slot is not None:
@@ -497,11 +516,13 @@ async def _areported(
                 observe(item)
             yield item
     except Exception as error:
+        await attempt.finish_measurement(error)
         if started or fails_before_first_item:
             attempt.report_failure(error)
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
+    await attempt.finish_measurement(last)
     attempt.report_success(total_tokens(last), last, None if cache_read_tokens is None else cache_read_tokens(last))
 
 
@@ -1647,6 +1668,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             await close_model_response()
         finally:
             slot.close()
+            await attempt.finish_measurement(GeneratorExit())
             await attempt.aclose_pod_lease()
 
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
@@ -2834,6 +2856,7 @@ async def _close_responses_source(attempt: StreamAttempt, source: BaseResponsesA
         except Exception as exc:  # noqa: BLE001  # closing is best-effort
             verbose_router_logger.debug("stream_with_fallbacks(aresponses): error closing source: %s", exc)
         finally:
+            await attempt.finish_measurement(GeneratorExit())
             if not isinstance(source, _OwnsAsyncStreamCleanup):
                 await attempt.release_stream_resources()
 

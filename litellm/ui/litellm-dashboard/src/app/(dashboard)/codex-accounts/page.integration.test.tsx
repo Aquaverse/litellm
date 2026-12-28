@@ -61,6 +61,43 @@ describe("Codex account management", () => {
     ]);
   });
 
+  it("loads concurrency on demand and filters account outcomes by upstream", async () => {
+    const user = userEvent.setup();
+    const requests: (string | null)[] = [];
+    const models = ["chatgpt/first", "chatgpt/second"];
+    const level = {
+      concurrency: 4,
+      succeeded: 8,
+      limited: 2,
+      timeouts: 0,
+      server_errors: 0,
+      other_errors: 0,
+      cancelled: 1,
+      p95_ms: 2450,
+    };
+    vi.stubGlobal("fetch", async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/codex/accounts") return Response.json([account]);
+      if (url.pathname !== "/codex/accounts/row-1/concurrency") return new Response(null, { status: 404 });
+      const model = url.searchParams.get("model");
+      requests.push(model);
+      const report = { active: 2, peak: 4, models, levels: model ? [] : [level] };
+      return Response.json(report);
+    });
+    renderWithProviders(<CodexAccountsPage />);
+    const row = within(await screen.findByRole("listitem", { name: account.email }));
+    expect(requests).toEqual([]);
+    await user.click(row.getByRole("button", { name: "Concurrency" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(await dialog.findByText("Repeated issues at 4 concurrent requests")).toBeInTheDocument();
+    expect(dialog.getByRole("cell", { name: "2.45" })).toBeInTheDocument();
+    expect(dialog.getByRole("cell", { name: "20%" })).toBeInTheDocument();
+    await user.click(dialog.getByRole("combobox", { name: "Upstream model" }));
+    await user.click(await screen.findByRole("option", { name: models[1] }));
+    expect(await dialog.findByText(/No completed attempts yet/)).toBeInTheDocument();
+    expect(requests).toEqual([null, models[1]]);
+  });
+
   it("links another upstream to the selected account without a device flow", async () => {
     const user = userEvent.setup();
     const writes: unknown[] = [];

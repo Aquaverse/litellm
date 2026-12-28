@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -10,6 +12,10 @@ import respx
 
 from litellm import Router
 from litellm.exceptions import RateLimitError
+from litellm.llms.chatgpt.common_utils import ChatGPTClientCredential
+from litellm.router_utils.pre_call_checks.chatgpt_concurrency import ConcurrencyMeter
+from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
+from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 from tests.integration._support.redis_process import OwnedRedis, owned_redis
 
 
@@ -128,3 +134,54 @@ async def test_two_routers_share_usage_probes_and_pause_on_response_headers(
         with pytest.raises(RateLimitError):
             await second.aresponses(model="pool", input=[{"role": "user", "content": "test"}])
         assert (usage.call_count, inference.call_count) == (3, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_managed_attempts_track_stream_lifetime_in_redis(
+    quota_redis: OwnedRedis, monkeypatch: pytest.MonkeyPatch, endpoint: str, cancel: bool
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    ref: Final = f"db://codex/{uuid4().hex}"
+
+    async def load_account(name: str) -> ChatGPTClientCredential:
+        assert name == ref
+        claim: Final = b'{"https://api.openai.com/auth":{"chatgpt_account_id":"ready"}}'
+        token: Final = "mock." + base64.urlsafe_b64encode(claim).decode().rstrip("=") + ".mock"
+        return ChatGPTClientCredential(token, "ready")
+
+    monkeypatch.setattr(ChatGPTQuota, "load_account", load_account)
+    deployment: Final = {
+        "model_name": "pool",
+        "model_info": {"mode": "responses", "id": "ready"},
+        "litellm_params": {"model": "chatgpt/gpt-6.3-astra", "chatgpt_auth_file": ref},
+    }
+    first, second = (
+        Router(
+            model_list=[deployment],
+            redis_host=quota_redis.host,
+            redis_port=quota_redis.port,
+            optional_pre_call_checks=["chatgpt_quota"],
+            num_retries=0,
+        )
+        for _ in range(2)
+    )
+    meter: Final = ConcurrencyMeter(SharedQuotaStore(second.health().store))
+    with respx.mock as http:
+        http.get("https://chatgpt.com/backend-api/wham/usage").mock(side_effect=_usage)
+        http.post("https://chatgpt.com/backend-api/codex/responses").mock(side_effect=_inference)
+        messages: Final = [{"role": "user", "content": "test"}]
+        stream: Final = await (
+            first.aresponses(model="pool", input=messages, stream=True)
+            if endpoint == "responses"
+            else first.acompletion(model="pool", messages=messages, stream=True)
+        )
+        assert (await meter.report(ref)).active == 1
+        if cancel:
+            await stream.aclose()
+        else:
+            assert [chunk async for chunk in stream]
+        report: Final = await meter.report(ref)
+        assert report.active == 0 and report.peak == 1
+        assert (report.levels[0].succeeded, report.levels[0].cancelled) == (int(not cancel), int(cancel))

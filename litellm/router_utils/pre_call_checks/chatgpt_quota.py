@@ -24,6 +24,7 @@ from litellm.llms.chatgpt.common_utils import (
     get_chatgpt_request_credential,
 )
 from litellm.llms.chatgpt.quota import Limits, fetch_limits, fetch_usage, response_headers
+from litellm.router_utils.pre_call_checks.chatgpt_concurrency import ConcurrencyMeter, MeasuredAttempt
 from litellm.router_utils.pre_call_checks.chatgpt_store import RedisQuotaStore, Store
 
 __all__ = ("ChatGPTQuota", "RedisQuotaStore", "Snapshot", "Store")
@@ -94,6 +95,17 @@ class ChatGPTQuota:
             "api_base": CHATGPT_API_BASE,
             "custom_llm_provider": "chatgpt",
         }
+
+    async def measure(
+        self, deployment: Mapping[str, object], request: Mapping[str, object], op: str, ticket: str
+    ) -> MeasuredAttempt | None:
+        if op not in ("acompletion", "aresponses"):
+            return None
+        ref: Final = _subscription(deployment)
+        if not ref or not ref.startswith("db://codex/") or get_chatgpt_request_credential(request) is not None:
+            return None
+        model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        return await ConcurrencyMeter(self.store, self.clock).start(ref, str(model), ticket)
 
     async def _fetch(self, path: str) -> Limits | None:
         if not path.startswith("db://codex/"):

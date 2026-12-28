@@ -3332,6 +3332,23 @@ export interface paths {
         patch: operations["pause_codex_codex_accounts__account_id__patch"];
         trace?: never;
     };
+    "/codex/accounts/{account_id}/concurrency": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Codex Concurrency */
+        get: operations["codex_concurrency_codex_accounts__account_id__concurrency_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/codex/accounts/{account_id}/groups": {
         parameters: {
             query?: never;
@@ -34405,6 +34422,36 @@ export interface components {
             session: string;
             /** User Code */
             user_code: string;
+        };
+        /** CodexConcurrency */
+        CodexConcurrency: {
+            /** Active */
+            active: number;
+            /** Levels */
+            levels: components["schemas"]["CodexConcurrencyLevel"][];
+            /** Models */
+            models: string[];
+            /** Peak */
+            peak: number;
+        };
+        /** CodexConcurrencyLevel */
+        CodexConcurrencyLevel: {
+            /** Cancelled */
+            cancelled: number;
+            /** Concurrency */
+            concurrency: number;
+            /** Limited */
+            limited: number;
+            /** Other Errors */
+            other_errors: number;
+            /** P95 Ms */
+            p95_ms: number | null;
+            /** Server Errors */
+            server_errors: number;
+            /** Succeeded */
+            succeeded: number;
+            /** Timeouts */
+            timeouts: number;
         };
         /** CodexGroup */
         CodexGroup: {
@@ -65764,6 +65811,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    codex_concurrency_codex_accounts__account_id__concurrency_get: {
+        parameters: {
+            query?: {
+                model?: string | null;
+            };
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexConcurrency"];
+                };
             };
             /** @description Validation Error */
             422: {

@@ -33,6 +33,7 @@ from litellm.proxy.management_endpoints.codex_accounts.postgres import postgres_
 from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 from litellm.repositories.model_repository import ModelRepository
 from litellm.router import Router
+from litellm.router_utils.pre_call_checks.chatgpt_concurrency import CodexConcurrency, ConcurrencyMeter
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
 from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -187,6 +188,17 @@ class CodexPause(BaseModel):
 @router.get("")
 async def codex_accounts(ctx: Annotated[_Context, Depends(_context)]) -> tuple[CodexAccountView, ...]:
     return await list_accounts(accounts())
+
+
+@router.get("/{account_id}/concurrency")
+async def codex_concurrency(
+    account_id: str, ctx: Annotated[_Context, Depends(_context)], model: str | None = None
+) -> CodexConcurrency:
+    row: Final = await accounts().lookup(account_id)
+    try:
+        return await ConcurrencyMeter(ctx.flow.store).report(row.credential_name, model)
+    except Exception:  # noqa: BLE001  # keep shared storage details private
+        raise HTTPException(503, "Codex concurrency statistics unavailable.") from None
 
 
 @router.post("/{account_id}/groups", status_code=204)

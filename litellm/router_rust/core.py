@@ -348,6 +348,7 @@ if TYPE_CHECKING:
     from litellm.router_api import UntypedDict
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
+    from litellm.router_utils.pre_call_checks.chatgpt_concurrency import MeasuredAttempt
     from litellm.rust_bridge._rust import (
         AttemptShape,
         RouterCall,
@@ -6107,6 +6108,11 @@ class _Driver:
         reading_stream.report_first_chunk_failure(error)
         return {**failed, "recorded": True}
 
+    @staticmethod
+    async def _finish_measurement(measurement: "MeasuredAttempt | None", error: BaseException) -> None:
+        if measurement is not None:
+            await measurement.finish(error)
+
     async def _routed_attempt(
         self, step: Mapping[str, object], attempt: RoutedAttempt, lease: PodAttemptLease | None
     ) -> Mapping[str, object]:
@@ -6119,6 +6125,7 @@ class _Driver:
         logs_failure: bool = False  # rebind-ok: set around the litellm call
         in_call: bool = False  # rebind-ok: set around the litellm call, whichever attempt logs its failure
         reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
+        measurement: MeasuredAttempt | None = None  # rebind-ok: begins only on admission to the provider
         admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
         refused_call: Final = self._default_call_error(step)
         if refused_call is not None:
@@ -6146,6 +6153,10 @@ class _Driver:
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
+                if quota is not None:
+                    measurement = await quota.measure(  # rebind-ok: admission starts this attempt
+                        deployment, self._request, self._op, attempt.attempt_id
+                    )
                 first_output: Final = first_output_deadline(self._op, self._request, call.kwargs)
                 pending: Final[object] = (
                     self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -6178,12 +6189,14 @@ class _Driver:
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream
                 response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
                 self._track_pod_stream(response, stream)
+                await stream.track_measurement(measurement, answered)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
                 # plain dict fails the attempt.
                 self._core._endpoints.counters.succeeded(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # see above
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
+            await self._finish_measurement(measurement, cancelled)
             try:
                 await self._give_turn_back(admission)
             finally:
@@ -6196,6 +6209,7 @@ class _Driver:
         except TotalTimeoutNotApplicable:
             raise
         except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
+            await self._finish_measurement(measurement, error)
             await self.discard_pending_pod_stream()
             if call is not None:
                 try:
