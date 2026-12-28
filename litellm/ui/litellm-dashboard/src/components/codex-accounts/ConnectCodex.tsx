@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, ExternalLink, KeyRound } from "lucide-react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -31,8 +31,41 @@ function accountLabel(target: Target | undefined, group: Group) {
   return target?.email || target?.id.slice(0, 8) || group.model_name;
 }
 
-function canStartLogin(target: Target | undefined, group: Group) {
-  return Boolean(target || (group.model_name.trim() && group.model.trim()));
+function canStartLogin(target: Target | undefined, group: Group, starting: boolean) {
+  return !starting && Boolean(target || (group.model_name.trim() && group.model.trim()));
+}
+
+function DeviceCodeHelp({ expanded, generate }: { expanded: boolean; generate: string }) {
+  const { t } = useTranslation(undefined, { keyPrefix: "modelsAndEndpoints.codex" });
+  return (
+    <details open={expanded} className="rounded-lg border bg-muted/30 px-3 py-2">
+      <summary className="cursor-pointer font-medium">{t("deviceHelp")}</summary>
+      <ol className="mt-2 list-decimal space-y-2 pl-5 text-muted-foreground">
+        <li>
+          <Trans
+            i18nKey="modelsAndEndpoints.codex.securitySettings"
+            components={{
+              settings: (
+                <a
+                  href="https://chatgpt.com/#settings/Security"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-foreground underline underline-offset-2"
+                />
+              ),
+            }}
+          />
+        </li>
+        <li>
+          <Trans
+            i18nKey="modelsAndEndpoints.codex.enableDeviceCode"
+            components={{ setting: <strong className="font-medium text-foreground" /> }}
+          />
+        </li>
+        <li>{t("retryLogin", { generate, verify: t("verify") })}</li>
+      </ol>
+    </details>
+  );
 }
 
 function Enrollment({ target }: { target?: Target }) {
@@ -65,7 +98,7 @@ function Enrollment({ target }: { target?: Target }) {
   }, [t, targetId, setGroupName]);
 
   useEffect(() => {
-    if (!challenge) return;
+    if (!challenge || starting) return;
     const controller = new AbortController();
     const { session, interval, expires_in } = challenge;
     const deadline = Date.now() + expires_in * 1000;
@@ -101,7 +134,7 @@ function Enrollment({ target }: { target?: Target }) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [challenge, query, t, targetId]);
+  }, [challenge, query, starting, t, targetId]);
 
   const start = async () => {
     setStarting(true);
@@ -124,6 +157,10 @@ function Enrollment({ target }: { target?: Target }) {
   const name = accountLabel(target, group);
   const ready = Boolean(target || groups);
   const editing = !connected && !challenge;
+  const showActions = ready && !connected;
+  const action = challenge
+    ? { label: t("regenerate"), variant: "outline" as const }
+    : { label: t("generate"), variant: "default" as const };
   const description = () => {
     if (connected) return target ? t("renewed", { name }) : t("saved", { name });
     if (challenge) return t("instructions", { minutes: Math.ceil(challenge.expires_in / 60) });
@@ -178,6 +215,7 @@ function Enrollment({ target }: { target?: Target }) {
         </div>
       )}
       {editing && groups && <ModelGroupFields fields={fields} groups={groups} disabled={starting} />}
+      {showActions && <DeviceCodeHelp expanded={Boolean(challenge || error)} generate={action.label} />}
       {!ready && !error && <Spinner />}
       {error && (
         <p role="alert" className="text-destructive">
@@ -186,10 +224,10 @@ function Enrollment({ target }: { target?: Target }) {
       )}
       <DialogFooter>
         <DialogClose render={<Button variant="outline" />}>{connected ? t("done") : t("cancel")}</DialogClose>
-        {ready && editing && (
-          <Button onClick={start} disabled={starting || !canStartLogin(target, group)}>
+        {showActions && (
+          <Button variant={action.variant} onClick={start} disabled={!canStartLogin(target, group, starting)}>
             {starting && <Spinner />}
-            {t("generate")}
+            {action.label}
           </Button>
         )}
       </DialogFooter>
@@ -208,7 +246,7 @@ export default function ConnectCodex({ role, readOnly, controlPlane }: Props) {
         <KeyRound />
         {t("modelsAndEndpoints.codex.title")}
       </DialogTrigger>
-      <DialogContent>{open && <Enrollment />}</DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">{open && <Enrollment />}</DialogContent>
     </Dialog>
   );
 }
@@ -222,7 +260,9 @@ export function ReauthorizeCodex({ target, disabled }: { target: Target; disable
         <KeyRound />
         {t("renew")}
       </DialogTrigger>
-      <DialogContent>{open && <Enrollment target={target} />}</DialogContent>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+        {open && <Enrollment target={target} />}
+      </DialogContent>
     </Dialog>
   );
 }

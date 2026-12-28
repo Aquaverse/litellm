@@ -2,7 +2,7 @@ import { fireEvent, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
-import ConnectCodex from "./ConnectCodex";
+import ConnectCodex, { ReauthorizeCodex } from "./ConnectCodex";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -80,6 +80,51 @@ describe("Codex connection", () => {
     fireEvent.change(name, { target: { value: "another" } });
     await user.tab();
     expect(model).toHaveValue("chatgpt/custom");
+  });
+
+  it.each(["connect", "reauthorize"])("guides users through enabling device codes and retrying %s", async (flow) => {
+    const user = userEvent.setup();
+    const group = { model_name: "shared", model: "chatgpt/model" };
+    const starts: unknown[] = [];
+    vi.stubGlobal("fetch", async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/groups")) return Response.json([group]);
+      if (path.endsWith("/poll")) return Response.json({ status: "pending" });
+      starts.push([path, request.body ? await request.json() : null]);
+      const code = {
+        ...challenge,
+        interval: 60,
+        user_code: "code-" + starts.length,
+        session: "session-" + starts.length,
+      };
+      return Response.json(code);
+    });
+    const renewing = flow === "reauthorize";
+    renderWithProviders(
+      renewing ? (
+        <ReauthorizeCodex target={{ id: "selected", email: "alice@example.com" }} disabled={false} />
+      ) : (
+        <ConnectCodex role="Admin" readOnly={false} controlPlane={false} />
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: renewing ? "Reauthorize" : "Connect Codex" }));
+    await user.click(await screen.findByRole("button", { name: "Generate device code" }));
+    expect(await screen.findByText("code-1")).toBeVisible();
+    const settings = screen.getByRole("link", { name: "ChatGPT Security Settings" });
+    expect(settings).toHaveAttribute("href", "https://chatgpt.com/#settings/Security");
+    expect(settings).toHaveAttribute("target", "_blank");
+    expect(screen.getByText(/same account shown on the authorization page/)).toBeVisible();
+    expect(screen.getByText("Enable device code sign-in for Codex, Excel, PowerPoint, and Word")).toBeVisible();
+    expect(screen.getByText(/Generate a new code.*Sign in with OpenAI.*enter the new code/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Generate a new code" }));
+    expect(await screen.findByText("code-2")).toBeVisible();
+    expect(screen.queryByText("code-1")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Sign in with OpenAI" })).toHaveAttribute(
+      "href",
+      "https://auth.openai.com/codex/device",
+    );
+    const expected = renewing ? ["/codex/accounts/selected/reauthorize", null] : ["/codex/accounts/start", group];
+    expect(starts).toEqual([expected, expected]);
   });
 
   it("offers a fresh code after an expired device login", async () => {
