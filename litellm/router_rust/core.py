@@ -6098,6 +6098,9 @@ class _Driver:
             self._ending_error = terminal
             return {**self._failed(step, deployment, call, terminal), "recorded": True}
         failed: Final = self._failed(step, deployment, call, error)
+        quota: Final = self._core.chatgpt_quota
+        if quota is not None and in_call:
+            await quota.observe(deployment, self._request, error)
         if reading_stream is None or not logs_failure:
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
         # `_dispatch_stream_failure`: the stream logs its failure in a task of its own.
@@ -6160,6 +6163,9 @@ class _Driver:
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
+                quota: Final = self._core.chatgpt_quota
+                if quota is not None:
+                    await quota.observe(deployment, self._request, answered)
                 stream: Final = self._stream_attempt(
                     step,
                     call.kwargs,

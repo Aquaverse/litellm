@@ -525,6 +525,18 @@ You can use LiteLLM through either the Proxy Server or Python SDK. Both give you
 
 Support for more providers. Missing a provider or LLM Platform, raise a [feature request](https://github.com/BerriAI/litellm/issues/new?assignees=&labels=enhancement&projects=&template=feature_request.yml&title=%5BFeature%5D%3A+).
 
+### Route Codex requests by ChatGPT allowance
+
+[Example proxy configuration](chatgpt_quota_config.yaml) exposes three deployments as `my-codex`. Use a dedicated group of subscriptions authorized for the same workload. Keep personal logins separate and restrict access to the group. Follow the [OpenAI terms](https://openai.com/policies/terms-of-use/) on account sharing and usage limits.
+
+For each subscription, complete the [LiteLLM device login](https://docs.litellm.ai/docs/providers/chatgpt) outside the proxy. Set `CHATGPT_TOKEN_DIR` to the mounted directory and `CHATGPT_AUTH_FILE` to a distinct filename for each login. Every worker needs the same writable files at the same absolute paths. Configure router Redis and add `chatgpt_quota` to `router_settings.optional_pre_call_checks`. Preserve existing checks when merging the example. Restrict Redis access and use a separate namespace per environment.
+
+Send requests to the group on `/v1/responses` or `/v1/chat/completions`. The async router weights each deployment by the smaller remaining percentage across its reported windows. A weekly-only plan uses its weekly percentage. Existing session pins take priority among eligible deployments. For weighted selection, leave `order` unset and use only `chatgpt/` deployments with explicit `chatgpt_auth_file` paths. Mixed groups and explicit ordering keep their normal selection after quota filtering. Client-supplied ChatGPT OAuth, direct deployment IDs, and synchronous SDK calls bypass group selection.
+
+The first request checks usage through the [Codex client's backend](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs). This backend can change independently of the public OpenAI API. Response headers update usage between checks. New requests refresh active snapshots after at most 60 seconds and paused ones at the reported reset or within five minutes, whichever comes first. Idle groups send no probes. A paused subscription rejoins only after a successful usage check. Redis holds quota data and refresh leases keyed by a digest of the file path. No login tokens are stored by this check.
+
+If every subscription is exhausted, the group returns HTTP 429. If Redis or usage checks leave no verified subscription, the group returns HTTP 503. Check the router Redis connection, permission to execute Redis scripts, and each login. Explicitly configured fallbacks can still send requests to other groups.
+
 ### Deploy on AWS or GCP with Terraform
 
 Run the LiteLLM proxy as a production-ready componentized stack (gateway, backend, UI on separate services; managed Postgres + Redis + object store) using the published Terraform modules. Both modules are on the [public Terraform Registry](https://registry.terraform.io/namespaces/BerriAI) — no auth needed.

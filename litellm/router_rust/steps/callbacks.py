@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
     from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
 
@@ -149,6 +150,7 @@ class OptionalChecks:
         self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
+        self.chatgpt_quota: ChatGPTQuota | None = None
         self._usage: Final = usage
         self._pins: Final = pins
         self._hosted: Final = hosted
@@ -353,6 +355,10 @@ class OptionalChecks:
         """``add_optional_pre_call_checks``."""
         if checks is None:
             return
+        if "chatgpt_quota" in checks and self.chatgpt_quota is None:
+            from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
+
+            self.chatgpt_quota = ChatGPTQuota(RedisQuotaStore(self._cache))
         self._add_affinity(checks)
         self._add_encrypted_content_affinity("encrypted_content_affinity" in checks)
         for name in checks:
@@ -391,6 +397,8 @@ class OptionalChecks:
             return
         listed: Final[tuple[object, ...]] = tuple(checks) if isinstance(checks, list | tuple) else ()  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # names as given
         requested: Final = frozenset(listed)
+        if "chatgpt_quota" not in requested:
+            self.chatgpt_quota = None
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
             if name in requested:
                 continue
@@ -780,6 +788,10 @@ def filtered_ids(remaining: Iterable[object], candidates: Sequence[str]) -> list
 class RustOptionalChecks:
     """``RustCore`` members for its optional pre-call checks and routing callbacks."""
 
+    @property
+    def chatgpt_quota(self) -> "ChatGPTQuota | None":
+        return self._opt.chatgpt_quota
+
     # RustCore sets these as Final attributes in its constructor.
     @property
     def _opt(self) -> OptionalChecks:
@@ -893,17 +905,28 @@ class RustOptionalChecks:
         from litellm.router_rust.core import attempt_failure
 
         candidates: Final = [str(id) for id in step.get("candidates") or ()]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType, reportUnknownArgumentType]  # the step's id list
-        if not self._opt.has_filters(request):
+        quota: Final = self.chatgpt_quota
+        if quota is None and not self._opt.has_filters(request):
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
         narrowed: Final = request_with_failed_ids(request, step)
         pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
-            remaining, preferred_id = await self._opt.filter_deployments(
+            remaining, preferred = await self._opt.filter_deployments(
                 str(step.get("model_group")),
                 records,  # pyright: ignore[reportUnknownArgumentType]  # see above
                 messages,
                 narrowed,
+            )
+            blocked, preferred_id = (
+                await quota.select(
+                    str(step.get("model_group")),
+                    tuple(d for item in remaining if (d := as_str_mapping(item)) is not None),
+                    narrowed,
+                    preferred,
+                )
+                if quota is not None
+                else (frozenset[str](), preferred)
             )
         except Exception as error:  # noqa: BLE001  # handed to the Rust core as the try's failure
             return attempt_failure(error), error
@@ -913,7 +936,7 @@ class RustOptionalChecks:
         if narrowed is not request and narrowed.get(_ENCRYPTED_PIN) and isinstance(request, dict):
             request[_ENCRYPTED_PIN] = True  # rebind-ok: the request dict the pick goes on to read
         kept: Final = filtered_ids(remaining, candidates)  # pyright: ignore[reportUnknownArgumentType]  # see above
-        return (kept, preferred_id), None
+        return ([key for key in kept if key not in blocked] if blocked else kept, preferred_id), None
 
 
 __all__ = [

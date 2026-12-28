@@ -1,0 +1,31 @@
+# Give each authorized subscription a unique, writable auth file. Mount the same paths on every worker.
+model_list:
+  - model_name: my-codex
+    model_info: {id: codex-a, mode: responses}
+    litellm_params:
+      model: chatgpt/gpt-6.3-astra
+      chatgpt_auth_file: /app/chatgpt/account-a.json
+
+  - model_name: my-codex
+    model_info: {id: codex-b, mode: responses}
+    litellm_params:
+      model: chatgpt/gpt-6.3-astra
+      chatgpt_auth_file: /app/chatgpt/account-b.json
+
+  - model_name: my-codex
+    model_info: {id: codex-c, mode: responses}
+    litellm_params:
+      model: chatgpt/gpt-6.3-astra
+      chatgpt_auth_file: /app/chatgpt/account-c.json
+
+router_settings:
+  redis_host: os.environ/REDIS_HOST
+  redis_port: os.environ/REDIS_PORT
+  redis_password: os.environ/REDIS_PASSWORD
+  optional_pre_call_checks: [chatgpt_quota]
+  model_group_retry_policy:
+    my-codex:
+      RateLimitErrorRetries: 0
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

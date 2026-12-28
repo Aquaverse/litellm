@@ -1,0 +1,215 @@
+"""Shared allowance checks for server-managed ChatGPT deployments on the async router."""
+
+import asyncio
+import hashlib
+import random
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import accumulate
+from typing import Final, Protocol
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from litellm._logging import verbose_router_logger
+from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import RateLimitError, ServiceUnavailableError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
+from litellm.llms.chatgpt.authenticator import get_chatgpt_auth_file
+from litellm.llms.chatgpt.common_utils import get_chatgpt_request_credential
+from litellm.llms.chatgpt.quota import Limits, fetch_limits, response_headers
+
+# Compare the exact value read, so a late refresh or response cannot replace a newer snapshot.
+_ACCESS: Final = """
+local current = redis.call('GET', KEYS[1]) or ''
+if #ARGV == 0 then return current end
+if current ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+"""
+
+
+class Store(Protocol):
+    async def read(self, key: str) -> str: ...
+    async def replace(self, key: str, previous: str, value: str, ttl: int) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RedisQuotaStore:
+    cache: DualCache
+
+    async def _access(self, key: str, args: Sequence[str | int]) -> object:
+        redis: Final = self.cache.redis_cache
+        if redis is None:
+            raise RuntimeError("ChatGPT quota routing requires router Redis")
+        return await redis.async_register_script(_ACCESS)(keys=[key], args=args)
+
+    async def read(self, key: str) -> str:
+        raw: Final = await self._access(key, ())
+        if isinstance(raw, bytes):
+            return raw.decode()
+        if isinstance(raw, str):
+            return raw
+        raise RuntimeError("ChatGPT quota store unavailable")
+
+    async def replace(self, key: str, previous: str, value: str, ttl: int) -> bool:
+        return await self._access(key, (previous, value, ttl)) == 1
+
+
+class Snapshot(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    limits: Limits | None = None
+    check_at: int
+    refreshing: bool = False
+
+
+def _snapshot(raw: str) -> Snapshot | None:
+    try:
+        return Snapshot.model_validate_json(raw) if raw else None
+    except ValidationError:
+        return None
+
+
+def _key(path: str) -> str:
+    return "chatgpt-quota:v1:" + hashlib.sha256(path.encode()).hexdigest()
+
+
+def _subscription(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    if not isinstance(model, str) or not model.startswith("chatgpt/"):
+        return None
+    return get_chatgpt_auth_file(params)
+
+
+def _available(limits: Limits | None, now: int) -> bool:
+    return limits is not None and all(w.reset_at is None or w.reset_at > now for w in limits.windows)
+
+
+def _weight(snapshot: Snapshot | None) -> float:
+    return snapshot.limits.remaining if snapshot and snapshot.limits else 0
+
+
+@dataclass(frozen=True, slots=True)
+class ChatGPTQuota:
+    store: Store
+    fetch: Callable[[str], Awaitable[Limits | None]] = fetch_limits
+    clock: Callable[[], float] = time.time
+    draw: Callable[[], float] = random.random
+
+    async def _query(self, path: str) -> Limits | None:
+        try:
+            return await asyncio.wait_for(self.fetch(path), timeout=8)
+        except Exception as exc:  # noqa: BLE001  # one failed account must not disable the group
+            verbose_router_logger.warning("ChatGPT usage query failed (%s)", type(exc).__name__)
+            return None
+
+    async def _refresh(self, path: str, key: str, lease: str) -> Snapshot | None:
+        limits: Final = await self._query(path)
+        now: Final = int(self.clock())
+        result: Final = (
+            Snapshot(limits=limits, check_at=limits.next_check(now))
+            if limits is not None and _available(limits, now)
+            else Snapshot(check_at=now + 15)
+        )
+        if await self.store.replace(key, lease, result.model_dump_json(), 600):
+            return result
+        return None
+
+    async def _read(self, path: str) -> Snapshot | None:
+        key: Final = _key(path)
+        for delay in (0, 0.05, 0.1, 0.2, 0.4, 0.8, 1.6):
+            if delay:
+                await asyncio.sleep(delay)
+            raw = await self.store.read(key)
+            now = int(self.clock())
+            state = _snapshot(raw)
+            if state and state.check_at > now:
+                if state.refreshing:
+                    continue
+                return state
+            lease = Snapshot(check_at=now + 10, refreshing=True).model_dump_json()
+            if await self.store.replace(key, raw, lease, 10):
+                return await self._refresh(path, key, lease)
+        return None
+
+    async def _safe_read(self, path: str) -> Snapshot | None:
+        try:
+            return await self._read(path)
+        except Exception as exc:  # noqa: BLE001  # exclude only the subscription with unknown quota
+            verbose_router_logger.warning("ChatGPT quota store unavailable (%s)", type(exc).__name__)
+            return None
+
+    async def select(
+        self,
+        model: str,
+        deployments: Sequence[Mapping[str, object]],
+        request: Mapping[str, object],
+        preferred: str | None,
+    ) -> tuple[frozenset[str], str | None]:
+        paths: Final = {
+            str((as_str_mapping(d.get("model_info")) or {}).get("id")): path
+            for d in deployments
+            if (path := _subscription(d)) is not None
+        }
+        if not paths or get_chatgpt_request_credential(request) is not None:
+            return frozenset(), preferred
+        unique: Final = tuple(dict.fromkeys(paths.values()))
+        states: Final = dict(zip(unique, await asyncio.gather(*(self._safe_read(p) for p in unique)), strict=True))
+        weights: Final = {name: _weight(states[path]) for name, path in paths.items()}
+        excluded: Final = frozenset(name for name, weight in weights.items() if not weight)
+        if len(excluded) == len(deployments):
+            if any(s is None or s.limits is None for s in states.values()):
+                raise ServiceUnavailableError(
+                    "ChatGPT subscription usage unavailable. Check router Redis and login.", "chatgpt", model
+                )
+            wait: Final = min(s.check_at for s in states.values() if s is not None) - int(self.clock())
+            raise RateLimitError(
+                "All eligible ChatGPT subscriptions are paused",
+                "chatgpt",
+                model,
+                headers={"retry-after": str(max(1, wait))},
+            )
+        if len(paths) != len(deployments) or (preferred and preferred not in excluded):
+            return excluded, preferred
+        if request.get("_target_order") is not None or any(
+            (as_str_mapping(d.get("litellm_params")) or {}).get("order") is not None for d in deployments
+        ):
+            return excluded, None
+        failed: Final = deployment_ids_failed_in_request(request)
+        return excluded, self._pick({name: weight for name, weight in weights.items() if name not in failed})
+
+    def _pick(self, weights: Mapping[str, float]) -> str | None:
+        ticket: Final = self.draw() * sum(weights.values())
+        return next(
+            (name for name, total in zip(weights, accumulate(weights.values()), strict=True) if ticket < total), None
+        )
+
+    async def observe(self, deployment: Mapping[str, object], request: Mapping[str, object], result: object) -> None:
+        try:
+            path: Final = _subscription(deployment)
+            if path is None or get_chatgpt_request_credential(request) is not None:
+                return
+            headers: Final = response_headers(result)
+            limited: Final = isinstance(result, RateLimitError)
+            if not limited and not any(k.startswith("x-codex-") for k in headers):
+                return
+            await self._record(_key(path), headers, limited)
+        except Exception as exc:  # noqa: BLE001  # accounting cannot turn a served response into a retry
+            verbose_router_logger.warning("ChatGPT quota update failed (%s)", type(exc).__name__)
+
+    async def _record(self, key: str, headers: Mapping[str, object], limited: bool) -> None:
+        for _ in range(3):
+            raw = await self.store.read(key)
+            state = _snapshot(raw)
+            if state is None or state.limits is None:
+                return
+            now = int(self.clock())
+            limits = state.limits.with_headers(headers, now)
+            if limits == state.limits and not limited:
+                return
+            check_at = now if limited and limits.remaining else min(state.check_at, limits.next_check(now))
+            update = Snapshot(limits=limits, check_at=check_at)
+            if await self.store.replace(key, raw, update.model_dump_json(), 600):
+                return
