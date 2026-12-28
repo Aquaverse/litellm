@@ -42,7 +42,13 @@ export interface UseChatHistoryReturn {
   clearMCPEvents: () => void;
 }
 
-export function useChatHistory({ simplified }: { simplified: boolean }): UseChatHistoryReturn {
+export function useChatHistory({
+  simplified,
+  supportsResponseIds = true,
+}: {
+  simplified: boolean;
+  supportsResponseIds?: boolean;
+}): UseChatHistoryReturn {
   const [chatHistory, setChatHistory] = useState<MessageType[]>(() => {
     if (simplified) return [];
     try {
@@ -70,7 +76,8 @@ export function useChatHistory({ simplified }: { simplified: boolean }): UseChat
     return saved ? JSON.parse(saved) : true; // Default to API session management
   });
   const [resendsHistory, setResendsHistory] = useState(false);
-  const previousResponseId = useApiSessionManagement && !resendsHistory ? responsesSessionId : null;
+  const canChain = supportsResponseIds && useApiSessionManagement;
+  const previousResponseId = canChain && !resendsHistory ? responsesSessionId : null;
 
   const persistDebouncer = useDebouncer(
     (history: MessageType[]) => {
@@ -260,7 +267,7 @@ export function useChatHistory({ simplified }: { simplified: boolean }): UseChat
   };
 
   const handleResponseId = (responseId: string) => {
-    if (useApiSessionManagement) {
+    if (canChain) {
       setResponsesSessionId(responseId);
     }
   };

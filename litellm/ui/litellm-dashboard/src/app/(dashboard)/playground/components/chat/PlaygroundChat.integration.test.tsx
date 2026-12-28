@@ -393,6 +393,33 @@ describe("PlaygroundChat", () => {
     expect(screen.queryByText("late reply")).not.toBeInTheDocument();
   });
 
+  it("sends history on the first follow-up to a ChatGPT model group even with gateway sessions enabled", async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchAvailableModels).mockResolvedValue([
+      { model_group: "team/luna", mode: "responses", providers: ["chatgpt"] },
+    ]);
+    responsesRequest.mockImplementation(async (...args: ResponsesArgs) => {
+      args[15]?.("resp-first");
+      args[1]("assistant", "Hi Ada", args[2]);
+    });
+    preload({ endpointType: "responses", selectedModel: "team/luna", useApiSessionManagement: "true" });
+    renderChat();
+    await settled();
+    await send(user, "I am Ada");
+    expect(await screen.findByText("Hi Ada")).toBeInTheDocument();
+    await send(user, "Who am I?");
+
+    await waitFor(() => expect(responsesRequest).toHaveBeenCalledTimes(2));
+    const followUp = responsesRequest.mock.calls[1] as ResponsesArgs;
+    expect(followUp[14]).toBeNull();
+    expect(followUp[0]).toMatchObject([
+      { role: "user", content: "I am Ada" },
+      { role: "assistant", content: "Hi Ada" },
+      { role: "user", content: "Who am I?" },
+    ]);
+    expect(sessionStorage.getItem("useApiSessionManagement")).toBe("true");
+  });
+
   it("resends the answered turns once the session is lost and keeps sending them on later turns", async () => {
     const user = userEvent.setup();
     const resentHistories: unknown[] = [];

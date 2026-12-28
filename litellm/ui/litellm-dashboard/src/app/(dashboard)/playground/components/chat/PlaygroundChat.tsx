@@ -60,6 +60,13 @@ const POLICY_PREFIX = "policy:";
 
 const providerOf = (model: ModelGroup): string => model.providers?.[0] ?? "other";
 
+function modelCapabilities(endpoint: EndpointType, model: ModelGroup | undefined) {
+  const capabilities = capabilitiesFor(endpoint);
+  return capabilities.sessions && model?.providers?.includes("chatgpt")
+    ? { ...capabilities, sessions: false }
+    : capabilities;
+}
+
 const modelGroups = (models: readonly ModelGroup[]): readonly OptionGroup[] =>
   [...new Set(models.map(providerOf))].sort().map((provider) => ({
     label: provider,
@@ -139,15 +146,17 @@ export function PlaygroundChat({
   const apiKey = (stored.keySource === "session" ? accessToken : stored.virtualKey.trim()) || null;
   const mcp = useMcpCatalog(apiKey);
   const settings = withReachableMcp(stored, mcp.isReady ? reachableMcp(mcp.servers, mcp.toolsets) : null);
-  const capabilities = capabilitiesFor(settings.endpoint);
-  const chat = useChatHistory({ simplified: false });
+  const models = usePlaygroundModels(apiKey);
+  const modelList = models.data ?? [];
+  const selected = modelList.find((option) => option.model_group === settings.model);
+  const capabilities = modelCapabilities(settings.endpoint, selected);
+  const chat = useChatHistory({ simplified: false, supportsResponseIds: capabilities.sessions });
   const codeInterpreter = useCodeInterpreter();
   const toolArgsForm = useRef<MCPToolArgumentsFormRef | null>(null);
   const [inspected, setInspected] = useState<number | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const isWide = useIsWide();
 
-  const models = usePlaygroundModels(apiKey);
   const [checkedModels, setCheckedModels] = useState<readonly ModelGroup[] | undefined>(undefined);
   if (models.data && models.data !== checkedModels) {
     setCheckedModels(models.data);
@@ -193,7 +202,6 @@ export function PlaygroundChat({
   const messages = chat.chatHistory;
   const inspectedIndex = inspected ?? lastTracedReply(messages);
   const inspectedMessage = inspectedIndex >= 0 ? messages[inspectedIndex] ?? null : null;
-  const modelList = models.data ?? [];
 
   const selectModel = (model: string) => {
     const info = modelList.find((option) => option.model_group === model);

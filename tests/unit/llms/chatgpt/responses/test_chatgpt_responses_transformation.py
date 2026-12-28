@@ -15,12 +15,14 @@ import httpx
 import pytest
 
 import litellm
+from litellm.exceptions import UnresolvablePreviousResponseError
 from litellm.llms.chatgpt.authenticator import Authenticator
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.main import responses_api_bridge_check
+from litellm.responses.main import provider_stores_the_conversation
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -36,6 +38,51 @@ def local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> Generator[None, Non
 
 
 class TestChatGPTResponsesAPITransformation:
+    def test_mcp_follow_ups_use_the_same_persistence_policy_as_the_codex_request(self) -> None:
+        request: Final = ChatGPTResponsesAPIConfig().transform_responses_api_request(
+            "gpt-6-luna", "hello", {}, GenericLiteLLMParams(), {}
+        )
+        assert provider_stores_the_conversation("gpt-6-luna", "chatgpt", {}) is request["store"]
+
+    def test_chatgpt_replays_history_without_forwarding_the_previous_response_id(self) -> None:
+        config: Final = ChatGPTResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams()
+        request: Final = config.transform_responses_api_request(
+            model="gpt-6-luna",
+            input=[
+                {"role": "user", "content": "I am Ada"},
+                {"role": "assistant", "content": "Hi Ada"},
+                {"role": "user", "content": "Who am I?"},
+            ],
+            response_api_optional_request_params={"previous_response_id": "resp_old"},
+            litellm_params=params,
+            headers={},
+        )
+        assert "previous_response_id" not in request
+        assert request["input"] == [
+            {"role": "user", "content": "I am Ada"},
+            {"role": "assistant", "content": "Hi Ada"},
+            {"role": "user", "content": "Who am I?"},
+        ]
+        extra: Final = config.transform_extra_body(
+            {"previous_response_id": "resp_old", "custom": True}, request, "gpt-6-luna", params
+        )
+        assert extra == {"custom": True}
+
+    @pytest.mark.parametrize("as_extra_body", [False, True])
+    def test_chatgpt_requests_history_instead_of_silently_losing_the_previous_turn(self, as_extra_body: bool) -> None:
+        config: Final = ChatGPTResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams()
+        previous: Final[dict[str, object]] = {"previous_response_id": "resp_old"}
+        if as_extra_body:
+            with pytest.raises(UnresolvablePreviousResponseError) as exc:
+                config.transform_extra_body(previous, {"input": "Who am I?"}, "gpt-6-luna", params)
+        else:
+            with pytest.raises(UnresolvablePreviousResponseError) as exc:
+                config.transform_responses_api_request("gpt-6-luna", "Who am I?", previous, params, {})
+        assert exc.value.param == "previous_response_id"
+        assert exc.value.code == "previous_response_not_found"
+
     @pytest.mark.parametrize(
         ("requested_tier", "expected_tier"),
         [("default", "default"), ("priority", "priority"), ("fast", "priority")],
@@ -241,7 +288,6 @@ class TestChatGPTResponsesAPITransformation:
                 # supported and should be preserved
                 "max_output_tokens": 123,
                 "truncation": "auto",
-                "previous_response_id": "resp_123",
                 "reasoning": {"effort": "medium"},
                 "tools": [{"type": "function", "function": {"name": "hello"}}],
                 "tool_choice": {"type": "function", "function": {"name": "hello"}},
@@ -259,7 +305,6 @@ class TestChatGPTResponsesAPITransformation:
 
         assert request["max_output_tokens"] == 123
         assert request["truncation"] == "auto"
-        assert request["previous_response_id"] == "resp_123"
         assert request["reasoning"] == {"effort": "medium"}
         assert request["tools"] == [{"type": "function", "function": {"name": "hello"}}]
         assert request["tool_choice"] == {

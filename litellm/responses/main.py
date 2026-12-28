@@ -1241,6 +1241,8 @@ def provider_stores_the_conversation(model: str, custom_llm_provider: str | None
         or declared_authenticating_provider(model)
         or litellm.get_llm_provider(model=model, api_base=api_base, litellm_params=litellm_params)[1]
     )
+    if provider == litellm.LlmProviders.CHATGPT.value:
+        return False
     return not will_bridge_to_chat_completions(
         model,
         provider,
