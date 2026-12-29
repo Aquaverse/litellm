@@ -1,6 +1,13 @@
 import { expect, it } from "vitest";
 import type { AutoRouterDeployment } from "@/app/(dashboard)/hooks/models/useModels";
-import { editableDeploymentIds, groupPrice, samePricingGroup, tokenPricePatch } from "./groupPricing";
+import {
+  baseModelPlan,
+  editableDeploymentIds,
+  groupPrice,
+  pricedBaseModels,
+  samePricingGroup,
+  tokenPricePatch,
+} from "./groupPricing";
 
 const pool = (...deployments: AutoRouterDeployment[]) => ({ key: "chat", name: "chat", teamId: null, deployments });
 const first = {
@@ -25,6 +32,38 @@ it("distinguishes inconsistent base models from inconsistent prices", () => {
     hasOverrides: false,
   };
   expect(groupPrice(pool(first, second))).toMatchObject(expected);
+});
+
+it("matches each subscription upstream independently and never strips an unrelated provider prefix", () => {
+  const rates = { input_cost_per_token: 0, output_cost_per_token: 1e-6 };
+  const entries = {
+    first: rates,
+    second: rates,
+    "chatgpt/first": { mode: "responses" },
+    "vendor/alias": rates,
+    incomplete: { input_cost_per_token: 0 },
+    image: { ...rates, mode: "image_generation" },
+  };
+  const catalog = pricedBaseModels(entries);
+  expect([...catalog.keys()]).toEqual(["first", "second", "vendor/alias"]);
+  const group = pool(
+    { ...first, litellm_params: { model: "chatgpt/first" } },
+    { ...second, litellm_params: { model: "chatgpt/second" } },
+  );
+  const plan = baseModelPlan(group, catalog, new Map(), false);
+  expect(plan.updates.map((item) => item.patch.model_info?.base_model)).toEqual(["first", "second"]);
+  const alias = pool({ ...second, litellm_params: { model: "vendor/first" } });
+  expect(baseModelPlan(alias, catalog, new Map(), false).updates).toEqual([]);
+  expect(baseModelPlan(group, catalog, new Map([["chatgpt/first", "incomplete"]]), true).updates).toEqual([]);
+});
+
+it("can remove just the existing token overrides when the base already matches", () => {
+  const catalog = pricedBaseModels({ upstream: { input_cost_per_token: 0, output_cost_per_token: 0 } });
+  const group = pool({ ...first, litellm_params: { model: "chatgpt/upstream", output_cost_per_token: 0 } });
+  expect(baseModelPlan(group, catalog, new Map(), false).updates).toEqual([]);
+  expect(baseModelPlan(group, catalog, new Map(), true).updates).toEqual([
+    { id: "first", patch: { litellm_params_to_remove: ["input_cost_per_token", "output_cost_per_token"] } },
+  ]);
 });
 
 it("uses actual billed prices, keeping free, missing, and partially overridden prices distinct", () => {

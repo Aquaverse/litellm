@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
 import { modelKeys } from "@/app/(dashboard)/hooks/models/useModels";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { modelPatchUpdateCall, type Team } from "@/components/networking";
+import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -18,9 +20,17 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/lib/toast";
 import { canModifyModel } from "@/utils/modelPermissions";
-import { editableDeploymentIds, groupPrice, samePricingGroup, tokenPricePatch } from "./groupPricing";
+import {
+  baseModelPlan,
+  editableDeploymentIds,
+  groupPrice,
+  pricedBaseModels,
+  samePricingGroup,
+  tokenPricePatch,
+} from "./groupPricing";
 import type { ModelGroup } from "./modelGroups";
 
 const money = (amount: number | null) => (amount == null ? "–" : "$" + amount);
@@ -136,6 +146,86 @@ function PricingHeader({ group, teams }: Pick<Props, "group" | "teams">) {
   );
 }
 
+function useBaseModelEditor(group: ModelGroup, enabled: boolean) {
+  const [choices, setChoices] = useState(new Map<string, string>());
+  const [useBaseRates, setUseBaseRates] = useState(false);
+  const costMap = useModelCostMap(enabled, true);
+  const catalog = useMemo(() => pricedBaseModels(costMap.data), [costMap.data]);
+  const plan = baseModelPlan(group, catalog, choices, useBaseRates);
+  const onSelect = (key: string, value: string) => setChoices((previous) => new Map(previous).set(key, value));
+  return { costMap, catalog, plan, onSelect, useBaseRates, setUseBaseRates };
+}
+
+function BaseModelFields({
+  editor,
+  disabled,
+  hasOverrides,
+}: {
+  editor: ReturnType<typeof useBaseModelEditor>;
+  disabled: boolean;
+  hasOverrides: boolean;
+}) {
+  const { t } = useTranslation();
+  const { costMap, catalog, plan, onSelect, useBaseRates, setUseBaseRates } = editor;
+  const options = useMemo(() => Array.from(catalog.keys(), (name) => ({ label: name, value: name })), [catalog]);
+  if (costMap.isPending) return <p role="status">{t("controlPlane.loading")}</p>;
+  if (!catalog.size) {
+    return (
+      <div role="alert" className="flex items-center justify-between gap-3">
+        {t("modelsAndEndpoints.groups.pricing.noCatalog")}
+        <Button variant="outline" disabled={costMap.isFetching} onClick={() => void costMap.refetch()}>
+          {t("controlPlane.retry")}
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">{t("modelsAndEndpoints.groups.pricing.baseScope")}</p>
+      {Array.from(plan.selected, ([upstream, base]) => {
+        const rate = catalog.get(base);
+        const label = upstream
+          ? t("modelsAndEndpoints.groups.pricing.baseFor", { model: upstream })
+          : t("modelsAndEndpoints.groups.pricing.base");
+        return (
+          <div className="space-y-1.5" key={upstream}>
+            <div className="flex flex-wrap items-baseline justify-between gap-1">
+              <span className="break-all font-medium">{label}</span>
+              {rate && (
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {t("modelsAndEndpoints.groups.pricing.catalogRates", {
+                    input: money(rate.input),
+                    output: money(rate.output),
+                  })}
+                </span>
+              )}
+            </div>
+            <SearchSelect
+              aria-label={label}
+              options={options}
+              value={base}
+              onValueChange={(value) => onSelect(upstream, value ?? "")}
+              disabled={disabled}
+              placeholder={t("modelsAndEndpoints.groups.pricing.chooseBase")}
+            />
+          </div>
+        );
+      })}
+      {(hasOverrides || useBaseRates) && (
+        <Label>
+          <Checkbox checked={useBaseRates} onCheckedChange={setUseBaseRates} disabled={disabled} />
+          {t("modelsAndEndpoints.groups.pricing.useBaseRates")}
+        </Label>
+      )}
+      {plan.ready && !plan.updates.length && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {t("modelsAndEndpoints.groups.pricing.basesMatch")}
+        </p>
+      )}
+    </>
+  );
+}
+
 export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose }: Props) {
   const { t } = useTranslation();
   const { userId, userRole, isViewOnly, accessToken } = useAuthorized();
@@ -144,8 +234,11 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
   const [input, setInput] = useState(String(price.input ?? ""));
   const [output, setOutput] = useState(String(price.output ?? ""));
   const [reset, setReset] = useState(false);
+  const [editingBase, setEditingBase] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string[]>([]);
+  const [attempted, setAttempted] = useState(0);
+  const locked = saving || failed.length > 0;
   const ids = editableDeploymentIds(group);
   const canEdit = canModifyModel({ userID: userId, userRole, isViewOnly }, teams, {
     teamId: group.teamId,
@@ -153,14 +246,21 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
   });
   const patch = tokenPricePatch(input, output, reset);
   const invalidPrices = !patch && Boolean(input && output);
-  const targets = failed.length ? ids.filter((id) => failed.includes(id)) : ids;
+  const disableInputs = reset || locked;
+  const baseEditor = useBaseModelEditor(group, canEdit && editingBase);
+  const prices = patch ? ids.map((id) => ({ id, patch })) : [];
+  const updates = editingBase ? baseEditor.plan.updates : prices;
+  const targets = failed.length ? updates.filter(({ id }) => failed.includes(id)) : updates;
 
-  const applyLabel = failed.length
-    ? t("modelsAndEndpoints.groups.pricing.retry")
-    : t("modelsAndEndpoints.groups.pricing.apply", { count: targets.length });
+  function actionLabel() {
+    if (saving) return t("modelsAndEndpoints.groups.pricing.saving");
+    if (failed.length) return t("modelsAndEndpoints.groups.pricing.retry");
+    if (editingBase && !targets.length) return t("modelsAndEndpoints.groups.pricing.setBase");
+    return t("modelsAndEndpoints.groups.pricing.apply", { count: editingBase ? targets.length : ids.length });
+  }
 
   async function save() {
-    if (!accessToken || !canEdit || !patch) return;
+    if (!accessToken || !canEdit) return;
     if (saving || !targets.length) return;
     setSaving(true);
     try {
@@ -170,7 +270,7 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
         return;
       }
       const errors: string[] = [];
-      for (const id of targets) {
+      for (const { id, patch } of targets) {
         try {
           await modelPatchUpdateCall(accessToken, patch, id);
         } catch {
@@ -178,9 +278,14 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
         }
       }
       await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+      setAttempted(targets.length);
       setFailed(errors);
       if (errors.length === 0) {
-        toast.success(t("modelsAndEndpoints.groups.pricing.saved", { name: group.name }));
+        toast.success(
+          editingBase
+            ? t("modelsAndEndpoints.groups.pricing.baseSaved", { name: group.name })
+            : t("modelsAndEndpoints.groups.pricing.saved", { name: group.name }),
+        );
         onClose();
       }
     } finally {
@@ -199,53 +304,65 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
         <PricingHeader group={group} teams={teams} />
         <DeploymentPrices group={group} labels={labels} price={price} failed={failed} />
         {canEdit ? (
-          <fieldset className="space-y-3" disabled={saving || failed.length > 0}>
-            <legend className="mb-1 font-medium">{t("modelsAndEndpoints.groups.pricing.set")}</legend>
-            <p className="text-xs text-muted-foreground">{t("modelsAndEndpoints.groups.pricing.scope")}</p>
-            <div className="grid grid-cols-2 gap-3">
-              <Label className="grid gap-2">
-                {t("modelInfoEditForm.fields.inputCost.label")}
-                <Input
-                  type="number"
-                  min="0"
-                  step="any"
-                  required
-                  disabled={reset}
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                />
-              </Label>
-              <Label className="grid gap-2">
-                {t("modelInfoEditForm.fields.outputCost.label")}
-                <Input
-                  type="number"
-                  min="0"
-                  step="any"
-                  required
-                  disabled={reset}
-                  value={output}
-                  onChange={(e) => setOutput(e.target.value)}
-                />
-              </Label>
-            </div>
-            {invalidPrices && (
-              <p role="alert" className="text-destructive">
-                {t("modelInfoEditForm.validation.priceNonNegative")}
-              </p>
-            )}
-            {(price.hasOverrides || reset) && (
-              <Label>
-                <Checkbox checked={reset} onCheckedChange={setReset} disabled={saving || failed.length > 0} />
-                {t("modelsAndEndpoints.groups.pricing.reset")}
-              </Label>
-            )}
-          </fieldset>
+          <Tabs value={editingBase ? "base" : "prices"} onValueChange={(value) => setEditingBase(value === "base")}>
+            <TabsList>
+              <TabsTrigger value="prices" disabled={locked}>
+                {t("modelsAndEndpoints.groups.pricing.set")}
+              </TabsTrigger>
+              <TabsTrigger value="base" disabled={locked}>
+                {t("modelsAndEndpoints.groups.pricing.setBase")}
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="prices" className="space-y-3">
+              <p className="text-xs text-muted-foreground">{t("modelsAndEndpoints.groups.pricing.scope")}</p>
+              <div className="grid grid-cols-2 gap-3">
+                <Label className="grid gap-2">
+                  {t("modelInfoEditForm.fields.inputCost.label")}
+                  <Input
+                    type="number"
+                    min="0"
+                    step="any"
+                    required
+                    disabled={disableInputs}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                  />
+                </Label>
+                <Label className="grid gap-2">
+                  {t("modelInfoEditForm.fields.outputCost.label")}
+                  <Input
+                    type="number"
+                    min="0"
+                    step="any"
+                    required
+                    disabled={disableInputs}
+                    value={output}
+                    onChange={(e) => setOutput(e.target.value)}
+                  />
+                </Label>
+              </div>
+              {invalidPrices && (
+                <p role="alert" className="text-destructive">
+                  {t("modelInfoEditForm.validation.priceNonNegative")}
+                </p>
+              )}
+              {(price.hasOverrides || reset) && (
+                <Label>
+                  <Checkbox checked={reset} onCheckedChange={setReset} disabled={locked} />
+                  {t("modelsAndEndpoints.groups.pricing.reset")}
+                </Label>
+              )}
+            </TabsContent>
+            <TabsContent value="base" className="space-y-3">
+              <BaseModelFields editor={baseEditor} disabled={locked} hasOverrides={price.hasOverrides} />
+            </TabsContent>
+          </Tabs>
         ) : (
           <p className="text-muted-foreground">{t("modelsAndEndpoints.groups.pricing.readonly")}</p>
         )}
         {failed.length > 0 && (
           <p role="alert" className="text-destructive">
-            {t("modelsAndEndpoints.groups.pricing.failure", { failed: failed.length, total: group.deployments.length })}
+            {t("modelsAndEndpoints.groups.pricing.failure", { failed: failed.length, total: attempted })}
           </p>
         )}
         <DialogFooter>
@@ -253,8 +370,8 @@ export function GroupPricingDialog({ group, teams, labels, refreshGroup, onClose
             {t("ui.dialog.footerClose")}
           </Button>
           {canEdit && (
-            <Button disabled={saving || !patch || !targets.length} onClick={save}>
-              {saving ? t("modelsAndEndpoints.groups.pricing.saving") : applyLabel}
+            <Button disabled={saving || !targets.length} onClick={save}>
+              {actionLabel()}
             </Button>
           )}
         </DialogFooter>

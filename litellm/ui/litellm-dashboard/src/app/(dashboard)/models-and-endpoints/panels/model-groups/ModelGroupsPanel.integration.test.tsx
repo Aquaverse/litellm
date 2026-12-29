@@ -22,6 +22,7 @@ function mockGateway({
   failOnce = "",
   patches = [] as [string, unknown][],
   prices = new Map<string, Record<string, number>>(),
+  bases = new Map<string, string>(),
 } = {}) {
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (request: Request | string, init?: RequestInit) => {
@@ -33,8 +34,16 @@ function mockGateway({
       const firstAttempt = !patches.some(([path]) => path === url.pathname);
       patches.push([url.pathname, body]);
       if (failOnce === id && firstAttempt) return Response.json({ detail: "Busy" }, { status: 409 });
-      prices.set(id, body.litellm_params ?? {});
+      if (body.model_info) bases.set(id, body.model_info.base_model);
+      if (body.litellm_params) prices.set(id, body.litellm_params);
+      if (body.litellm_params_to_remove) prices.delete(id);
       return Response.json({});
+    }
+    if (url.pathname === "/public/litellm_model_cost_map" && url.searchParams.get("catalog_only") === "true") {
+      return Response.json({
+        "upstream-1": { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 },
+        "another-model": { input_cost_per_token: 0, output_cost_per_token: 4e-6 },
+      });
     }
     if (url.pathname === "/team/list") return Response.json([{ team_id: "ops", team_alias: "Operations" }]);
     if (url.pathname === "/v2/model/info") {
@@ -50,7 +59,7 @@ function mockGateway({
             db_model: true,
             mode: "responses",
             blocked: page === 2,
-            base_model: page === 1 ? "upstream-" + i : null,
+            base_model: bases.get(id) ?? (page === 1 ? "upstream-" + i : null),
             input_cost_per_token: 8e-6,
             output_cost_per_token: 4e-5,
           },
@@ -135,7 +144,71 @@ it("keeps deployment details usable without requesting or showing account data f
   await user.click(screen.getByRole("button", { name: "Pricing for pool/large" }));
   expect(screen.getByRole("dialog")).toHaveTextContent("Automatic");
   expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+  expect(screen.queryByRole("tab", { name: "Set base model" })).not.toBeInTheDocument();
+  expect(requests).not.toContain("/public/litellm_model_cost_map");
   expect(screen.queryByRole("button", { name: /Apply to/ })).not.toBeInTheDocument();
+});
+
+it("fills only missing base models, keeps custom prices and retries just the failed deployment", async () => {
+  const patches: [string, unknown][] = [];
+  const prices = new Map(
+    seats.map((seat) => [`codex-${seat}-1`, { input_cost_per_token: 3e-6, output_cost_per_token: 7e-6 }]),
+  );
+  mockGateway({ patches, prices, failOnce: "codex-beth-1" });
+  const user = userEvent.setup();
+  renderWithProviders(<ModelGroupsPanel />);
+  await user.click(await screen.findByRole("button", { name: "Pricing for pool/large" }));
+  await user.click(screen.getByRole("tab", { name: "Set base model" }));
+  const field = await screen.findByRole("combobox", { name: "Base model for chatgpt/upstream-1" });
+  expect(field).toHaveValue("upstream-1");
+  expect(screen.getByText("Catalog input $1 / output $2")).toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: /Remove input and output overrides/ })).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: "Apply to 2 deployments" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("1 of 2 deployments failed");
+  await user.click(screen.getByRole("button", { name: "Retry failed deployments" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(patches).toEqual(
+    ["codex-beth-1", "codex-carol-1", "codex-beth-1"].map((id) => [
+      `/model/${id}/update`,
+      { model_info: { id, db_model: true, base_model: "upstream-1" } },
+    ]),
+  );
+  await user.click(screen.getByRole("button", { name: "Pricing for pool/large" }));
+  expect(screen.getAllByText("upstream-1")).toHaveLength(3);
+  expect(screen.getAllByText("Custom pricing")).toHaveLength(3);
+  await user.click(screen.getByRole("tab", { name: "Set base model" }));
+  expect(screen.getByText("All deployments already use the selected base models.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Set base model" })).toBeDisabled();
+});
+
+it("requires a priced catalog selection for an unknown upstream and only clears overrides on request", async () => {
+  const patches: [string, unknown][] = [];
+  const prices = new Map([["codex-alice-0", { input_cost_per_token: 0 }]]);
+  mockGateway({ patches, prices });
+  const user = userEvent.setup();
+  renderWithProviders(<ModelGroupsPanel />);
+  await user.click(await screen.findByRole("button", { name: "Pricing for pool/small" }));
+  await user.click(screen.getByRole("tab", { name: "Set base model" }));
+  const field = await screen.findByRole("combobox", { name: "Base model for chatgpt/upstream-0" });
+  expect(field).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Set base model" })).toBeDisabled();
+  await user.click(field);
+  await user.click(await screen.findByRole("option", { name: "another-model" }));
+  await user.click(screen.getByRole("checkbox", { name: /use the selected base model prices/ }));
+  await user.click(screen.getByRole("button", { name: "Apply to 3 deployments" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(patches).toEqual(
+    seats.map((seat, index) => {
+      const id = "codex-" + seat + "-0";
+      return [
+        `/model/${id}/update`,
+        {
+          model_info: { id, db_model: true, base_model: "another-model" },
+          ...(index === 0 && { litellm_params_to_remove: ["input_cost_per_token", "output_cost_per_token"] }),
+        },
+      ];
+    }),
+  );
 });
 
 it("still opens deployments when the account service is unavailable", async () => {

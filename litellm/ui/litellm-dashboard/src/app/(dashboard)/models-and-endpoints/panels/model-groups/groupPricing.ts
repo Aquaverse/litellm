@@ -4,6 +4,11 @@ import { perMillionToPerToken } from "@/components/model-edit/schema";
 import type { ModelGroup } from "./modelGroups";
 
 const tokenFields = [BASE_PRICING_PARAMS.input_cost, BASE_PRICING_PARAMS.output_cost] as const;
+const tokenModes = new Set(["chat", "responses", "completion", "anthropic_messages"]);
+
+function perMillion(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? Number((value * 1_000_000).toPrecision(12)) : null;
+}
 
 function tokenPrice(deployment: AutoRouterDeployment, field: (typeof tokenFields)[number]) {
   const pricing = deployment.runtime_pricing;
@@ -14,10 +19,7 @@ function tokenPrice(deployment: AutoRouterDeployment, field: (typeof tokenFields
     ? price.source !== "cost_map"
     : configured != null || Boolean(deployment.model_info?.pricing_overrides?.includes(field));
   return {
-    amount:
-      typeof value === "number" && Number.isFinite(value) && !pricing?.ptu?.bills_flat_cost
-        ? Number((value * 1_000_000).toPrecision(12))
-        : null,
+    amount: pricing?.ptu?.bills_flat_cost ? null : perMillion(value),
     custom,
   };
 }
@@ -65,10 +67,59 @@ export function editableDeploymentIds(group: ModelGroup) {
   const ids = group.deployments.flatMap((d) => {
     const info = d.model_info;
     if (!info?.db_model || !info.id || d.runtime_pricing?.ptu?.bills_flat_cost) return [];
-    if (info.mode && !["chat", "responses", "completion", "anthropic_messages"].includes(info.mode)) return [];
+    if (info.mode && !tokenModes.has(info.mode)) return [];
     return [info.id];
   });
   return new Set(ids).size === group.deployments.length ? ids : [];
+}
+
+type CatalogEntry = { mode?: string; input_cost_per_token?: number; output_cost_per_token?: number };
+
+export function pricedBaseModels(catalog: Record<string, CatalogEntry> = {}) {
+  const models = new Map<string, { input: number; output: number }>();
+  for (const [name, entry] of Object.entries(catalog)) {
+    if (!entry || !name || name.includes("*")) continue;
+    if (entry.mode && !tokenModes.has(entry.mode)) continue;
+    const input = perMillion(entry.input_cost_per_token);
+    const output = perMillion(entry.output_cost_per_token);
+    if (input === null || output === null) continue;
+    if (input >= 0 && output >= 0) models.set(name, { input, output });
+  }
+  return models;
+}
+
+export function baseModelPlan(
+  group: ModelGroup,
+  catalog: ReturnType<typeof pricedBaseModels>,
+  choices: ReadonlyMap<string, string>,
+  clearOverrides: boolean,
+) {
+  const selected = new Map<string, string>();
+  const upstreams = group.deployments.map((d) => d.litellm_params?.model ?? "");
+  for (const upstream of new Set(upstreams)) {
+    const apiModel = upstream.replace(/^(chatgpt|openai)\//, "");
+    const candidate = choices.get(upstream) ?? (catalog.has(apiModel) ? apiModel : upstream);
+    selected.set(upstream, catalog.has(candidate) ? candidate : "");
+  }
+  const ready = [...selected.values()].every(Boolean);
+  const updates = ready
+    ? editableDeploymentIds(group).flatMap((id, i) => {
+        const row = deploymentPrice(group.deployments[i]);
+        const base = selected.get(upstreams[i]);
+        const remove = clearOverrides && row.source !== "default";
+        if (base === row.base && !remove) return [];
+        return [
+          {
+            id,
+            patch: {
+              ...(base !== row.base && { model_info: { id, db_model: true, base_model: base } }),
+              ...(remove && { litellm_params_to_remove: [...tokenFields] }),
+            },
+          },
+        ];
+      })
+    : [];
+  return { selected, ready, updates };
 }
 
 export function samePricingGroup(group: ModelGroup, refreshed: ModelGroup | undefined) {
