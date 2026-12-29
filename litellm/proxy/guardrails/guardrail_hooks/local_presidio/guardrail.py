@@ -1053,6 +1053,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
             recipient_id=policy.recipient_id,
         )
 
+    def handles_pre_call(self, data: Mapping[str, object]) -> bool:
+        return self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
+            data=data, event_type=GuardrailEventHooks.pre_call
+        )
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth | None = None,
@@ -1062,9 +1067,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
     ) -> Exception | str | dict[str, object] | None:  # mutable-ok: matches CustomLogger return signature
         if data is None:
             return None
-        if not self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base method uses untyped data
-            data=data, event_type=GuardrailEventHooks.pre_call
-        ):
+        if not self.handles_pre_call(data):
             return data
 
         try:
@@ -1111,7 +1114,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
         protected_only: Final = not managed and (
             not cfg.retain_business_payload_in_logs or cfg.attachment_vision is not None
         )
-        if protected_only and bypass:
+        if not managed and bypass:
+            # A bypass has no protected provider copy, even when business payload logging is enabled.
+            if not (is_internal_call or constraints.no_retention or constraints.allowed_raw_entities):
+                from .spend_masking import configure_spend_masking
+
+                configure_spend_masking(data, self._detector)
             _ensure_no_payload_logging_controls(data)
         if (managed and cfg.attachment_vision) or bypass:
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()

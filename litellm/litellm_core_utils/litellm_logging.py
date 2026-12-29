@@ -233,7 +233,9 @@ from litellm.litellm_core_utils.redact_messages import (
     with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
+    MASKED_SPEND_TEXTS_KEY,
     SERVED_OUTPUT_TEXTS_KEY,
+    MaskedSpendTexts,
     overlay_served_output_texts,
     with_served_output_texts,
 )
@@ -1810,6 +1812,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
+        self.mask_spend_text: Callable[[object], MaskedSpendTexts] | None = None
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -6254,6 +6257,16 @@ class Logging(LiteLLMLoggingBaseClass):
             streaming_chunks=self.streaming_chunks,
         )
         is_pass_through_call: Final = self._is_pass_through_call()
+
+        if self.mask_spend_text is not None and (not self.stream or complete_streaming_response is not None):
+            try:
+                self.model_call_details[MASKED_SPEND_TEXTS_KEY] = await asyncio.to_thread(
+                    self.mask_spend_text, complete_streaming_response if self.stream else result
+                )
+            except Exception:  # noqa: BLE001  # A failed scan must leave the log empty without losing usage.
+                verbose_logger.warning("Spend log text omitted because masking failed")
+            finally:
+                self.mask_spend_text = None
 
         if complete_streaming_response is not None:
             print_verbose("Async success callbacks: Got a complete streaming response")

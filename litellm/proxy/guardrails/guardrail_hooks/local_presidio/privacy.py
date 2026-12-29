@@ -60,6 +60,7 @@ from .recognizers import (
     iter_execution_secret_candidates,
     remote_analysis_budget,
 )
+from .restorer import stream_restorer
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
 from .vision_pixels import compact
@@ -325,6 +326,7 @@ class Protection:
 
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
+    mask_logs_separately: bool = False
 
     def block_error(self) -> HTTPException:
         reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
@@ -1159,6 +1161,31 @@ def managed_tier(cfg: LocalPresidioConfig, metadata: Mapping[str, object] | None
     return evaluate_policy_intersection({"metadata": restrictions}, cfg)
 
 
+def mask_spend_texts(texts: tuple[str, ...], policy: Privacy, detector: PiiDetector) -> tuple[str, ...]:
+    categories: Final[tuple[Category, ...]] = (*_ENTITIES, "SECRET", *_CREDENTIALS.values())
+    masking: Final = Privacy(
+        scope="all",
+        rules={category: "mask" for category in categories},
+        keywords=policy.keywords,
+        identifiers=policy.identifiers,
+    )
+    checked: Final = protect(tuple(("body", text) for text in texts), masking, Preferences(), detector=detector)
+    if checked.blocked or not checked.allow_message_logging:
+        return ()
+    if not checked.hits:
+        return checked.texts
+
+    # A reply may repeat a name or credential without the label that identified it in the request.
+    def values() -> Iterator[str]:
+        for text, edits in zip(texts, checked.edits, strict=True):
+            if edits:
+                yield from (text[start:end] for start, end, _ in edits)
+                yield from (text[hit.start : hit.end] for hit in iter_execution_secret_candidates(text))
+
+    matcher: Final = stream_restorer(dict.fromkeys(values(), "[REDACTED]"))
+    return tuple(matcher.feed("", text, True)[0] for text in checked.texts)
+
+
 def vision_categories(kinds: tuple[str, ...]) -> Mapping[str, str]:
     return {c: k for c, k in _ENTITIES.items() if c not in ("TERM", "OTHER_IP") and k in kinds}
 
@@ -1363,6 +1390,9 @@ def protect(
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
         notice=notice,
         privacy_notice=privacy_notice,
+        mask_logs_separately=(
+            not tier.no_retention and not policy.enabled("body", prefs) and not policy.enabled("attachment", prefs)
+        ),
         allow_message_logging=(
             not tier.no_retention
             and policy.enabled("body", prefs)

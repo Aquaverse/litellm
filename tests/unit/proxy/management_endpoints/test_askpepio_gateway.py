@@ -1399,7 +1399,11 @@ async def test_managed_image_reaches_the_model_with_only_the_required_ocr_passes
 
 
 def _admission_store(
-    changed: str | None, events: MutableSequence[str], monkeypatch: pytest.MonkeyPatch
+    changed: str | None,
+    events: MutableSequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    optional_privacy: bool = False,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -1418,7 +1422,7 @@ def _admission_store(
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment]))
     monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "1")
     settings: Final[Mapping[str, object]] = {
-        "privacy": {"scope": "all", "rules": {"EMAIL": "mask"}},
+        "privacy": {"scope": "user" if optional_privacy else "all", "rules": {"EMAIL": "mask"}},
         "preferences": {},
         "models": {
             "default": "demo",
@@ -1465,7 +1469,8 @@ def _admission_store(
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
-        assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text="[REDACTED]") + 2 * 10)
+        expected: Final = "mail@example.org" if optional_privacy else "[REDACTED]"
+        assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text=expected) + 2 * 10)
         return ({"call_id": args[0]},)
 
     @asynccontextmanager
@@ -2624,6 +2629,74 @@ async def test_managed_admission_respects_stricter_request_privacy(
     )
     params: Final = initialize_standard_callback_dynamic_params(dict(managed.sanitized()))
     assert should_redact_message_logging({"standard_callback_dynamic_params": params}) is redact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "team_flag", "keep"),
+    [
+        ({}, None, True),
+        ({}, "True", False),
+        ({"pii_replace_body": False, "pii_replace_attachment": False}, "False", True),
+        ({"no_retention": True}, None, False),
+        ({"turn_off_message_logging": True}, None, False),
+        ({"request_privacy_policy": {"no_retention": True}}, None, False),
+    ],
+)
+async def test_managed_chat_without_user_masking_only_stores_scanned_text(
+    monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, object], team_flag: str | None, keep: bool
+) -> None:
+    import json
+    from datetime import datetime, timezone
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import configure_proxy_spend_masking
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelResponse
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    email: Final = "mail@example.org"
+    messages: Final = [{"role": "user", "content": email}]
+    chat: Final = Chat.model_validate({"model": "demo", "messages": messages, "metadata": metadata, "max_tokens": 10})
+    managed: Final = await gateway_runtime.admit(
+        _admission_store(None, [], monkeypatch, optional_privacy=True), "org", "bound", chat, "context"
+    )
+    body: Final = managed.sanitized()
+    assert body["messages"] == messages
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = Logging(
+        model="demo",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=now,
+        litellm_call_id=managed.call_id,
+        function_id="test",
+        kwargs=dict(body),
+    )
+    trusted: Final = {"turn_off_message_logging": team_flag} if team_flag is not None else {}
+    configure_proxy_spend_masking(
+        {**body, "litellm_logging_obj": logger, TRUSTED_CALLBACK_VARS_FIELD: trusted}, managed
+    )
+    logger.update_environment_variables(
+        optional_params={},
+        custom_llm_provider="openai",
+        litellm_params={"proxy_server_request": {"body": body}, "metadata": body["metadata"]},
+    )
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": f"Send to {email}"}}])
+    await logger.async_success_handler(result=response, start_time=now, end_time=now)
+    row: Final = get_logging_payload(logger.model_call_details, response, now, now)
+    assert email not in str(row)
+    assert response.choices[0].message.content == f"Send to {email}"
+    assert json.loads(row["proxy_server_request"])["messages"][0]["content"] == (
+        "[REDACTED]" if keep else "redacted-by-litellm"
+    )
+    choices: Final = json.loads(row["response"])["choices"]
+    if team_flag == "True":
+        assert choices == []
+    else:
+        assert choices[0]["message"]["content"] == ("Send to [REDACTED]" if keep else "redacted-by-litellm")
 
 
 @pytest.mark.asyncio

@@ -37,9 +37,16 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import find_font_path
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RecognizerResultProtocol
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import Preferences, Privacy, protect
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
+    Keyword,
+    Preferences,
+    Privacy,
+    mask_spend_texts,
+    protect,
+)
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import configure_proxy_spend_masking
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.vision_pixels import encode, recognize
 from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
@@ -180,6 +187,107 @@ def _spend_logger(messages: Sequence[object], stream: bool, metadata: Mapping[st
         function_id="private",
         kwargs={"metadata": dict(metadata)},
     )
+
+
+def test_spend_copy_masks_enterprise_terms_and_unlabelled_echoes() -> None:
+    detector: Final = _guard(LocalPresidioConfig(), _TextAnalyzer()).managed_detector
+    policy: Final = Privacy(keywords=(Keyword(rule_id="project", term="Dolphin"),))
+    value: Final = "sample" + "Value" + str(900)
+    texts: Final = ("姓名：张三", f"密码：{value}", f"Dolphin, 张三, {value}", "Public text")
+    result: Final = mask_spend_texts(texts, policy, detector)
+    assert result[-2:] == ("[REDACTED], [REDACTED], [REDACTED]", "Public text")
+    assert value not in str(result) and "张三" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger", [False, True])
+@pytest.mark.parametrize("path", ["inactive", "bypass", "retain"])
+async def test_disabled_replacement_preserves_client_text_and_masks_both_spend_columns(
+    monkeypatch: pytest.MonkeyPatch, ledger: bool, path: str
+) -> None:
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"store_prompts_in_spend_logs": True, "use_spend_logs_ledger": ledger}
+    )
+    original: Final = "qa@example.org"
+    output_only: Final = "reply@example.org"
+    messages: Final = [{"role": "user", "content": f"Contact {original}"}]
+    metadata: Final = {"pii_replace": False, "note": original}
+    guard: Final = LocalPresidioGuardrail(
+        default_on=path != "inactive",
+        config=LocalPresidioConfig(pii_replace_enable="metadata", retain_business_payload_in_logs=path == "retain"),
+        dependencies=LocalPresidioDependencies(analyzer=_TextAnalyzer()),
+    )
+    litellm.logging_callback_manager.add_litellm_callback(guard)
+    try:
+        body: Final = {"metadata": metadata, "messages": messages}
+        logger: Final = _spend_logger(messages, False, metadata)
+        request: Final[dict[str, object]] = {**body, "litellm_logging_obj": logger}
+        configure_proxy_spend_masking(request, None)
+        if path != "inactive":
+            await guard.async_pre_call_hook(data=request)
+        assert request["messages"] == [{"role": "user", "content": f"Contact {original}"}]
+        logger.update_environment_variables(
+            optional_params={},
+            custom_llm_provider="openai",
+            litellm_params={"proxy_server_request": {"body": body}, "metadata": request["metadata"]},
+        )
+        reply: Final = f"To {original} from {output_only}"
+        response: Final = litellm.ModelResponse(
+            model="test", choices=[{"message": {"role": "assistant", "content": reply}}]
+        )
+        await logger.async_success_handler(result=response, start_time=logger.start_time, end_time=logger.start_time)
+        row: Final = get_logging_payload(logger.model_call_details, response, logger.start_time, logger.start_time)
+        assert response.choices[0].message.content == reply
+        assert original not in str(row) and output_only not in str(row)
+        assert json.loads(row["proxy_server_request"])["messages"] == [
+            {"role": "user", "content": "Contact [REDACTED]"}
+        ]
+        assert json.loads(row["response"])["choices"][0]["message"]["content"] == "To [REDACTED] from [REDACTED]"
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(guard)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "store"),
+    [
+        ({}, False),
+        ({"turn_off_message_logging": True}, True),
+        ({"privacy_policy": {"retention_policy": "no_retention"}}, True),
+        ({"user_api_key_metadata": {"store_prompts_in_spend_logs": False}}, True),
+        ({"headers": {"x-litellm-enable-message-redaction": "true"}}, True),
+        ({}, True),
+    ],
+)
+async def test_spend_masking_never_falls_back_to_original_text_on_denial_or_scan_failure(
+    monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, object], store: bool
+) -> None:
+    monkeypatch.delenv("STORE_PROMPTS_IN_SPEND_LOGS", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": store})
+    source: Final = "private@example.org"
+    messages: Final = [{"role": "user", "content": f"Private note {source}"}]
+    logger: Final = _spend_logger(messages, False, metadata)
+    request: Final = {"messages": messages, "metadata": dict(metadata), "litellm_logging_obj": logger}
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="false", analyzer_config_path="/missing/test-analyzer-config"),
+        dependencies=LocalPresidioDependencies(analyzer=_TextAnalyzer() if metadata or not store else None),
+    )
+    await guard.async_pre_call_hook(data=request)
+    logger.update_environment_variables(
+        optional_params={},
+        custom_llm_provider="openai",
+        litellm_params={"proxy_server_request": {"body": {"messages": messages}}, "metadata": request["metadata"]},
+    )
+    response: Final = litellm.ModelResponse(
+        model="test",
+        choices=[{"message": {"role": "assistant", "content": "Private reply " + source}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    await logger.async_success_handler(result=response, start_time=logger.start_time, end_time=logger.start_time)
+    row: Final = get_logging_payload(logger.model_call_details, response, logger.start_time, logger.start_time)
+    assert row["total_tokens"] == 8
+    assert source not in str(row) and "Private note" not in str(row) and "Private reply" not in str(row)
+    assert response.choices[0].message.content == "Private reply " + source
 
 
 @pytest.mark.asyncio

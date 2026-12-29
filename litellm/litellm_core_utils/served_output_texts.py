@@ -4,6 +4,7 @@ post-call guardrail rewrote rather than the provider response the proxy assemble
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from itertools import chain
 from typing import Final, Literal, NamedTuple
@@ -15,11 +16,18 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
+MASKED_SPEND_TEXTS_KEY: Final = "_masked_spend_texts"
 _KEEP_PROVIDER_TEXT: Final = "_keep_provider_text_for_logging"
 
 
 class _OutputSource(str, Enum):
     PROVIDER = "provider"
+
+
+@dataclass(frozen=True, slots=True)
+class MaskedSpendTexts:
+    messages: tuple[tuple[str, str], ...] = ()
+    outputs: tuple[str, ...] = ()
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])

@@ -4387,6 +4387,13 @@ class ProxyBaseLLMRequestProcessing:
         )
         from litellm.proxy.guardrails.gateway_placeholders import gateway_placeholders
 
+        if route_type in ("acompletion", "aresponses", "anthropic_messages"):
+            from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import (
+                configure_proxy_spend_masking,
+            )
+
+            configure_proxy_spend_masking(_REQUEST_FIELDS.validate_python(getattr(self, "data", None)), admission)
+
         retain_uploads: Final = archive_enabled() and route_type in ("acompletion", "aresponses", "anthropic_messages")
         try:
             with gateway_placeholders((), managed_call=admission.call_id if admission is not None else None):

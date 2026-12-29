@@ -65,7 +65,11 @@ from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.litellm_core_utils.served_output_texts import keeps_provider_text_for_logging
+from litellm.litellm_core_utils.served_output_texts import (
+    MASKED_SPEND_TEXTS_KEY,
+    MaskedSpendTexts,
+    keeps_provider_text_for_logging,
+)
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -708,6 +712,29 @@ def _protected_spend_params(params: Mapping[str, object]) -> Mapping[str, object
     return {**params, "proxy_server_request": {**request, "body": protected}}
 
 
+def _spend_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    masked: Final = kwargs.get(MASKED_SPEND_TEXTS_KEY)
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    if not isinstance(masked, MaskedSpendTexts):
+        if params and keeps_provider_text_for_logging(kwargs):
+            return {**kwargs, "litellm_params": _protected_spend_params(params)}
+        return kwargs
+
+    # The proxy keeps generic callbacks redacted. Only the isolated, scanned text goes to the row builders.
+    standard: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+    dynamic: Final = as_str_mapping(kwargs.get("standard_callback_dynamic_params")) or {}
+    messages: Final = [{"role": role, "content": text} for role, text in masked.messages]
+    choices: Final = [
+        {"index": i, "message": {"role": "assistant", "content": text}} for i, text in enumerate(masked.outputs)
+    ]
+    return {
+        **kwargs,
+        "litellm_params": {**params, "proxy_server_request": {"body": {"messages": messages}}},
+        "standard_logging_object": {**standard, "messages": messages, "response": {"choices": choices}},
+        "standard_callback_dynamic_params": {**dynamic, "turn_off_message_logging": not messages},
+    }
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -715,12 +742,7 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    params: Final = (
-        as_str_mapping(kwargs.get("litellm_params")) if kwargs and keeps_provider_text_for_logging(kwargs) else None
-    )
-    call_kwargs: Final = (
-        {**kwargs, "litellm_params": _protected_spend_params(params)} if kwargs and params else kwargs or {}
-    )
+    call_kwargs: Final = dict(_spend_kwargs(kwargs or {}))
 
     if uses_spend_logs_ledger():
         return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
