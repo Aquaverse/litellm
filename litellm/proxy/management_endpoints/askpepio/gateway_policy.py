@@ -124,9 +124,14 @@ class Budgets(Contract):
         return self
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class Rate(Contract):
     version: Identifier
     provider: str = Field(min_length=1, max_length=180)
+    source: Literal["openai_api"] | None = Field(default=None, exclude_if=_is_none)
     input_price: Decimal = Field(ge=0, le=1000000, decimal_places=6)
     output_price: Decimal = Field(ge=0, le=1000000, decimal_places=6)
     input_limit: int | None = Field(gt=0)

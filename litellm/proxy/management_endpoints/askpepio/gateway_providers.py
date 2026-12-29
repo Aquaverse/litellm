@@ -119,22 +119,12 @@ class Providers(Contract):
         )
 
 
-class ReferenceRate(Contract):
-    input_price: Decimal
-    output_price: Decimal
-
-
-def _is_none(value: object) -> bool:
-    return value is None
-
-
 class RouterModel(Contract):
     model: str
     providers: tuple[str, ...] = ()
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     rate: Rate | None = None
-    reference_rate: ReferenceRate | None = Field(default=None, exclude_if=_is_none)
     variable_price: bool = False
 
 
@@ -143,31 +133,21 @@ def _per_million(cost: float, fx: Decimal) -> Decimal:
 
 
 async def router_models(names: tuple[str, ...], fx: Decimal) -> tuple[RouterModel, ...]:
-    return await run_model_listing(lambda: tuple(_catalog_model(name, fx) for name in names))
+    return await run_model_listing(lambda: tuple(router_model(name, fx) for name in names))
 
 
-def _catalog_model(name: str, fx: Decimal) -> RouterModel:
-    model: Final = router_model(name, fx)
-    if model.rate is not None or model.providers != ("chatgpt",):
-        return model
-    router: Final = live_router()
-    if not router:
-        return model
-    upstreams: Final = frozenset(router.registry().resolve(name, kind="upstreams"))
+def _subscription_costs(upstreams: frozenset[tuple[str, str | None]]) -> tuple[float, float] | None:
     if len(upstreams) != 1:
-        return model
+        return None
     upstream, provider = next(iter(upstreams))
     if provider != "chatgpt":
-        return model
+        return None
     api_model: Final = GetModelCostMap.loaded_model_cost_map().get(upstream.removeprefix("chatgpt/"))
     if not api_model or api_model.get("litellm_provider") != "openai":
-        return model
+        return None
     prompt: Final = finite_cost(api_model.get("input_cost_per_token"))
     completion: Final = finite_cost(api_model.get("output_cost_per_token"))
-    if prompt is None or completion is None or min(prompt, completion) < 0:
-        return model
-    reference: Final = ReferenceRate(input_price=_per_million(prompt, fx), output_price=_per_million(completion, fx))
-    return model.model_copy(update={"reference_rate": reference})
+    return (prompt, completion) if prompt is not None and completion is not None else None
 
 
 def router_model(name: str, fx: Decimal) -> RouterModel:
@@ -188,6 +168,10 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
     provider, separator, _ = name.partition("/")
     if not deployments and not (separator and f"{provider}/*" in registry.names(kind="groups")):
         return model
+    if model.providers == ("chatgpt",) and not info.deployment_pricing:
+        costs: Final = _subscription_costs(frozenset(registry.resolve(name, kind="upstreams")))
+        if costs is not None:
+            return _priced_model(model, fx, frozenset((costs,)), source="openai_api")
     if any(
         not entry or entry.get("input_cost_per_token") is None or entry.get("output_cost_per_token") is None
         for entry in deployments
@@ -200,6 +184,16 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
     prices: Final = frozenset(
         (p.costs["input_cost_per_token"], p.costs["output_cost_per_token"]) for p in info.deployment_pricing
     )
+    return _priced_model(model, fx, prices)
+
+
+def _priced_model(
+    model: RouterModel,
+    fx: Decimal,
+    prices: frozenset[tuple[float, float]],
+    *,
+    source: Literal["openai_api"] | None = None,
+) -> RouterModel:
     if not prices or any(min(pair) < 0 for pair in prices):
         return model
     # The deployment is selected after admission. Reserve the highest base price and settle from the receipt.
@@ -207,10 +201,19 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
     completion: Final = _per_million(max(pair[1] for pair in prices), fx)
     if max(prompt, completion) > 1_000_000:
         return model
-    identity: Final = (name, fx, prompt, completion, model.providers, model.max_input_tokens, model.max_output_tokens)
+    identity: Final = (
+        model.model,
+        fx,
+        prompt,
+        completion,
+        model.providers,
+        model.max_input_tokens,
+        model.max_output_tokens,
+    )
     rate: Final = Rate(
-        version="litellm-" + hashlib.sha256(repr(identity).encode()).hexdigest()[:24],
+        version=(source or "litellm") + "-" + hashlib.sha256(repr(identity).encode()).hexdigest()[:24],
         provider=", ".join(model.providers)[:180] or "LiteLLM",
+        source=source,
         input_price=prompt,
         output_price=completion,
         input_limit=model.max_input_tokens,

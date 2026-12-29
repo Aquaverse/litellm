@@ -190,7 +190,7 @@ def test_router_group_prices_distinguish_free_missing_and_multiple_deployments(m
 
 
 @pytest.mark.asyncio
-async def test_subscription_catalog_uses_upstream_api_prices_without_pricing_requests(
+async def test_subscription_catalog_and_admission_share_the_matching_api_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from decimal import Decimal
@@ -221,12 +221,15 @@ async def test_subscription_catalog_uses_upstream_api_prices_without_pricing_req
     subscription, api, unknown, pool, mixed, free = await router_models(
         ("subscription", "api", f"custom/{model}", "pool", "mixed", "free"), fx
     )
-    reference: Final = subscription.reference_rate
-    assert reference is not None and api.rate is not None
-    assert (reference.input_price, reference.output_price) == (api.rate.input_price, api.rate.output_price)
-    assert subscription.rate is None and router_model("subscription", fx).rate is None
-    assert all(item.reference_rate is None for item in (api, unknown, pool, mixed, free))
-    assert free.rate is not None and free.rate.price(100, 100) == 0
+    rate: Final = subscription.rate
+    assert rate is not None and api.rate is not None
+    assert (rate.input_price, rate.output_price) == (api.rate.input_price, api.rate.output_price)
+    assert rate.provider == "chatgpt" and rate.source == "openai_api"
+    assert rate == router_model("subscription", fx).rate
+    assert rate.price(400, 180) == api.rate.price(400, 180) > 0
+    assert api.rate.source is None
+    assert all(item.rate is None for item in (unknown, pool, mixed))
+    assert free.rate is not None and free.rate.source is None and free.rate.price(100, 100) == 0
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity", "invalid", "0.0000001"])
