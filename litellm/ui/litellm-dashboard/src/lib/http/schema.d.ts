@@ -34391,6 +34391,11 @@ export interface components {
         };
         /** CodexAccountView */
         CodexAccountView: {
+            /**
+             * Deployment Ids
+             * @default []
+             */
+            deployment_ids: string[];
             /** Email */
             email: string | null;
             five_hour: components["schemas"]["CodexAllowance"] | null;

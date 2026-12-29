@@ -37,6 +37,7 @@ class CodexAccountView(BaseModel):
     id: str
     email: str | None
     groups: tuple[str, ...]
+    deployment_ids: tuple[str, ...] = ()
     five_hour: CodexAllowance | None
     weekly: CodexAllowance | None
     status: Status
@@ -104,13 +105,16 @@ def _status(paused: bool, assigned: bool, snapshot: Snapshot | None) -> Status:
     return "active" if snapshot.limits.remaining else "exhausted"
 
 
-def view(row_id: str, account: Account, groups: tuple[str, ...], snapshot: Snapshot | None) -> CodexAccountView:
+def view(
+    row_id: str, account: Account | None, links: tuple[Binding, ...], snapshot: Snapshot | None
+) -> CodexAccountView:
     limits: Final = snapshot.limits if snapshot else None
     return CodexAccountView(
         id=row_id,
-        email=_email(account),
-        groups=groups,
-        status=_status(account.paused, bool(groups), snapshot),
+        email=_email(account) if account else None,
+        groups=tuple(sorted({link.group for link in links})),
+        deployment_ids=tuple(sorted(link.model_id for link in links)),
+        status=_status(account.paused, bool(links), snapshot) if account else "unavailable",
         five_hour=_window(limits, 18000),
         weekly=_window(limits, 604800),
     )
@@ -123,16 +127,14 @@ async def list_accounts(db: Accounts) -> tuple[CodexAccountView, ...]:
 
     async def describe(row: "Row") -> CodexAccountView:
         ref: Final = row.credential_name
-        groups: Final = tuple(sorted({link.group for link in links if link.ref == ref}))
+        assigned: Final = tuple(link for link in links if link.ref == ref)
         try:
             account: Final = decode_account(ref, row.credential_b64)
         except ValueError:
-            return CodexAccountView(
-                id=row.id, email=None, groups=groups, status="unavailable", five_hour=None, weekly=None
-            )
+            return view(row.id, None, assigned, None)
         async with slots:
-            snapshot: Final = await quota.status(ref, cached_only=account.paused or not groups)
-        return view(row.id, account, groups, snapshot)
+            snapshot: Final = await quota.status(ref, cached_only=account.paused or not assigned)
+        return view(row.id, account, assigned, snapshot)
 
     return tuple(await asyncio.gather(*(describe(row) for row in rows)))
 

@@ -11,6 +11,7 @@ vi.mock("@/lib/telemetry/uiEvents", () => ({ recordUiEvent: vi.fn(() => Promise.
 vi.mock("next/navigation", () => ({ usePathname: () => "/ui/models-and-endpoints" }));
 
 vi.mock("./panels/AllModelsPanel", () => ({ default: () => <div data-testid="panel-all-models" /> }));
+vi.mock("./panels/model-groups/ModelGroupsPanel", () => ({ default: () => <div data-testid="panel-model-groups" /> }));
 vi.mock("./panels/AddModelPanel", () => ({ default: () => <div data-testid="panel-add" /> }));
 vi.mock("./panels/AutoRoutersTabPanel", () => ({ default: () => <div data-testid="panel-auto-routers" /> }));
 vi.mock("./panels/LlmCredentialsPanel", () => ({ default: () => <div data-testid="panel-credentials" /> }));
@@ -154,6 +155,7 @@ describe("ModelsAndEndpointsPage", () => {
     renderPage();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Deployed Models",
+      "Model Groups",
       "Auto-Routers",
       "LLM Credentials",
       "Pass-Through Endpoints",
@@ -196,12 +198,13 @@ describe("ModelsAndEndpointsPage", () => {
   // Auto-routers are excluded from the Deployed Models table, so this tab is their home: the only
   // place in the product to list, create, edit or delete one.
   describe("Auto-Routers tab", () => {
-    it("sits after Deployed Models", () => {
+    it("sits after the two deployed model views", () => {
       renderPage();
 
       const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
       expect(tabs[0]).toContain("Deployed Models");
-      expect(tabs[1]).toBe("Auto-Routers");
+      expect(tabs[1]).toBe("Model Groups");
+      expect(tabs[2]).toBe("Auto-Routers");
     });
 
     it("renders its panel when selected", async () => {
@@ -221,6 +224,13 @@ describe("ModelsAndEndpointsPage", () => {
   });
 
   describe("tab from the URL", () => {
+    it("opens the grouped view independently of the deployed models list", () => {
+      renderPage({ searchParams: "?tab=model-groups" });
+
+      expect(screen.getByTestId("panel-model-groups")).toBeInTheDocument();
+      expect(screen.queryByTestId("panel-all-models")).not.toBeInTheDocument();
+    });
+
     it("opens a settings deep link and keeps its name visible", () => {
       renderPage({ searchParams: "?tab=retry-settings" });
 

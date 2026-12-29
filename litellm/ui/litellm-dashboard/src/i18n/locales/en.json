@@ -21339,6 +21339,15 @@
     "reauthorize": "Sign-in required"
   },
   "modelsAndEndpoints": {
+    "groups": {
+      "name": "Model group",
+      "deployments": "Deployments",
+      "enabled": "Enabled",
+      "account": "Account or credential",
+      "deploymentId": "Deployment ID",
+      "search": "Search model groups…",
+      "empty": "No matching model groups"
+    },
     "codex": {
       "renew": "Reauthorize",
       "sameAccount": "Sign in as {{name}}. The current model groups and pause setting will be kept.",
@@ -21427,6 +21436,7 @@
       "lastRefreshed": "Last Refreshed: {{time}}",
       "refreshModels": "Refresh models",
       "tabs": {
+        "modelGroups": "Model Groups",
         "deployedModels": "Deployed Models",
         "yourModels": "Your Models",
         "add": "Add Model",

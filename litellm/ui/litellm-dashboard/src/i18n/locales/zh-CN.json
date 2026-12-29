@@ -20927,6 +20927,15 @@
     "reauthorize": "需重新授权"
   },
   "modelsAndEndpoints": {
+    "groups": {
+      "name": "模型组",
+      "deployments": "部署数",
+      "enabled": "已启用",
+      "account": "账号或凭据",
+      "deploymentId": "部署 ID",
+      "search": "搜索模型组…",
+      "empty": "没有匹配的模型组"
+    },
     "codex": {
       "renew": "重新授权",
       "sameAccount": "请使用 {{name}} 对应的原账号登录。授权后保留模型组与手动暂停设置。",
@@ -21015,6 +21024,7 @@
       "lastRefreshed": "上次刷新：{{time}}",
       "refreshModels": "刷新模型",
       "tabs": {
+        "modelGroups": "模型组",
         "deployedModels": "已部署模型",
         "yourModels": "您的模型",
         "add": "添加模型",

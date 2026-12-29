@@ -116,6 +116,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     model?: string | null;
     base_model?: string | null;
     custom_llm_provider?: string | null;
+    litellm_credential_name?: string | null;
     switchyard_router_config?: unknown;
     complexity_router_config?: unknown;
     complexity_router_default_model?: string | null;
@@ -137,6 +138,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     created_at?: string | null;
     updated_at?: string | null;
     team_id?: string | null;
+    team_public_model_name?: string | null;
     created_by?: string | null;
     access_groups?: string[] | null;
   } | null;
@@ -264,7 +266,7 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
 
 export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
 
-const useDeployments = <TSelected>(
+export const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();

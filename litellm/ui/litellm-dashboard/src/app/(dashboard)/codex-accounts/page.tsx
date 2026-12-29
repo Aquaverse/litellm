@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, CircleAlert, CirclePause, Clock3, Pause, Play, RefreshCw, Trash2, Users } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -27,7 +27,7 @@ import { cn } from "@/lib/cva.config";
 import { backgroundFetchClient } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import type { components } from "@/lib/http/schema";
-import { isProxyAdminRole } from "@/utils/roles";
+import { useCodexAccounts } from "@/components/codex-accounts/useCodexAccounts";
 
 type Account = components["schemas"]["CodexAccountView"];
 type Allowance = components["schemas"]["CodexAllowance"];
@@ -283,26 +283,11 @@ function AccountList({ rows }: { rows: Account[] }) {
   );
 }
 
-const accountQuery = {
-  queryFn: async ({ signal }: { signal: AbortSignal }) => {
-    const result = await backgroundFetchClient.GET("/codex/accounts", { signal });
-    return result.data ?? [];
-  },
-  retry: false,
-  refetchInterval: 30000,
-  gcTime: 0,
-};
-
 export default function CodexAccountsPage() {
   const { t, i18n } = useLabels();
-  const { userRole, isViewOnly, userId, accessToken } = useAuthorized();
+  const { userRole, isViewOnly } = useAuthorized();
   const controlPlane = useControlPlane();
-  const allowed = !controlPlane && !isViewOnly && isProxyAdminRole(userRole);
-  const accounts = useQuery({
-    ...accountQuery,
-    queryKey: ["codex-accounts", userId],
-    enabled: allowed && Boolean(accessToken),
-  });
+  const { accounts, allowed } = useCodexAccounts();
   if (!allowed)
     return (
       <PageContent>
