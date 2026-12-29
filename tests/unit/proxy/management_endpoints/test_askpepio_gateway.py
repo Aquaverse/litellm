@@ -232,6 +232,49 @@ async def test_subscription_catalog_and_admission_share_the_matching_api_rate(
     assert free.rate is not None and free.rate.source is None and free.rate.price(100, 100) == 0
 
 
+@pytest.mark.asyncio
+async def test_subscription_pools_fill_missing_rates_only_when_deployments_agree_with_the_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import router_model, router_models
+
+    model: Final = "gpt-6.3-astra"
+    pools: Final = {
+        "cache-only": {"cache_read_input_token_cost": 1e-7},
+        "api-base": {"base_model": model},
+        "free-override": {"input_cost_per_token": 0, "output_cost_per_token": 0},
+        "custom-override": {"input_cost_per_token": 2e-6, "output_cost_per_token": 3e-6},
+    }
+    router: Final = Router(
+        model_list=[
+            {"model_name": "api", "litellm_params": {"model": f"openai/{model}"}},
+            *(
+                {
+                    "model_name": group,
+                    "litellm_params": {"model": f"chatgpt/{model}"},
+                    "model_info": {"id": f"{group}-{index}", **(override if index == 0 else {})},
+                }
+                for group, override in pools.items()
+                for index in range(3)
+            ),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    fx: Final = Decimal("7.2")
+    api, cache, base, free, custom = await router_models(("api", *pools), fx)
+    assert api.rate is not None
+    for group in (cache, base):
+        rate: Final = group.rate
+        assert rate is not None and rate.source == "openai_api"
+        assert (rate.input_price, rate.output_price) == (api.rate.input_price, api.rate.output_price)
+        assert rate == router_model(group.model, fx).rate
+    assert free.rate is None and custom.rate is None
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity", "invalid", "0.0000001"])
 def test_invalid_conversion_is_not_silently_applied(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.management_endpoints.askpepio.gateway_providers import usd_cny_rate

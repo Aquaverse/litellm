@@ -168,23 +168,25 @@ def router_model(name: str, fx: Decimal) -> RouterModel:
     provider, separator, _ = name.partition("/")
     if not deployments and not (separator and f"{provider}/*" in registry.names(kind="groups")):
         return model
-    if model.providers == ("chatgpt",) and not info.deployment_pricing:
-        costs: Final = _subscription_costs(frozenset(registry.resolve(name, kind="upstreams")))
-        if costs is not None:
-            return _priced_model(model, fx, frozenset((costs,)), source="openai_api")
-    if any(
-        not entry or entry.get("input_cost_per_token") is None or entry.get("output_cost_per_token") is None
-        for entry in deployments
+    pricing: Final = tuple(p.costs for p in info.deployment_pricing)
+    entries: Final = (*deployments, *pricing)
+    if pricing and all(
+        entry and entry.get("input_cost_per_token") is not None and entry.get("output_cost_per_token") is not None
+        for entry in entries
+    ):
+        prices: Final = frozenset((p["input_cost_per_token"], p["output_cost_per_token"]) for p in pricing)
+        return _priced_model(model, fx, prices)
+    if model.providers != ("chatgpt",):
+        return model
+    costs: Final = _subscription_costs(frozenset(registry.resolve(name, kind="upstreams")))
+    if costs is None or any(
+        entry.get("input_cost_per_token") not in (None, costs[0])
+        or entry.get("output_cost_per_token") not in (None, costs[1])
+        for entry in entries
+        if entry
     ):
         return model
-    if any(
-        "input_cost_per_token" not in p.costs or "output_cost_per_token" not in p.costs for p in info.deployment_pricing
-    ):
-        return model
-    prices: Final = frozenset(
-        (p.costs["input_cost_per_token"], p.costs["output_cost_per_token"]) for p in info.deployment_pricing
-    )
-    return _priced_model(model, fx, prices)
+    return _priced_model(model, fx, frozenset((costs,)), source="openai_api")
 
 
 def _priced_model(
