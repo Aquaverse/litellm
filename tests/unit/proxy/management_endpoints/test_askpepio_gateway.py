@@ -1899,6 +1899,39 @@ async def test_only_unique_notification_role_can_complete_a_short_answer(target:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_desktop_tool_definitions_allow_only_the_current_user_fields(explicit: bool) -> None:
+    import hashlib
+
+    prefix: Final = (
+        "Context: contact@example.invalid, 66 箱\n"
+        if explicit
+        else '[Tue 2026-12-29 14:41 GMT+8] Conversation info: ⟦openclaw:ctx⟧\n```json\n{"sender":{"id":"gateway-owner"}}\n```\n\n'
+    )
+    prompt: Final = (
+        "送货：ship@example.invalid；验收：accept@example.invalid。如改期通知 accept@example.invalid。只输出岗位。"
+    )
+    text: Final = prefix + prompt + "\n\nRuntime: agent=main | session=agent:main:test | host=test"
+    entry: Final = {
+        "index": 0,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "ranges": [[len(prefix), len(prefix + prompt)]],
+    }
+    runtime: Final = "OpenClaw runtime context: 送货：其他；验收：其他。"
+    synthetic: Final = {"index": 1, "sha256": hashlib.sha256(runtime.encode()).hexdigest(), "ranges": []}
+    messages: Final = [{"role": "user", "content": text}]
+    request: Final = {
+        "model": "demo",
+        "messages": [*messages, {"role": "user", "content": runtime}] if explicit else messages,
+        "tools": [{"type": "function", "function": {"name": "lookup", "description": "通知送货"}}],
+        "metadata": {"openclaw_input": {"version": 1, "messages": [entry, synthetic]}} if explicit else {},
+    }
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), request))
+    await _assert_checked_reply(managed, "送货、验收", "验收")
+    await _assert_checked_reply(managed, "送货、验收", "送货、验收", "tool_calls")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("label", ["批次", "标记"])
 async def test_only_labeled_batch_can_complete_the_box_count(label: str, attachment: bool) -> None:

@@ -1382,24 +1382,49 @@ def _reply_fields(
     hidden: frozenset[str],
 ) -> ReplyFields | None:
     current: Final = scan.notice_users & scan.users
-    if len(current) != 1 or scan.tool_inputs:
+    # Tool definitions authorize argument restoration, not a tool turn. Actual tool
+    # calls are excluded by the response handlers, including fragmented deltas.
+    if len(current) != 1:
         return None
     index: Final = next(iter(current))
     source, text = parts[index]
-    if source != "body" or "<file " in text or index != max(scan.dialogue, default=-1):
+    if source != "body" or "<file " in text:
         return None
-    direct: Final = scan.input_ranges.get(index, direct_user_notice_ranges(text))
-    if direct != ((0, len(text)),):
+    # Desktop may append another user-role runtime envelope. Only skip trailing
+    # messages whose validated provenance explicitly contains no user text.
+    if any(i > index and (i not in scan.users or scan.input_ranges.get(i) != ()) for i in scan.dialogue):
         return None
-    if "批次" in output[index] and "箱数" in output[index]:
+    explicit: Final = scan.input_ranges.get(index)
+    direct: Final = explicit if explicit is not None else direct_user_notice_ranges(text)
+    if len(direct) != 1:
+        return None
+    start, end = direct[0]
+
+    # Input offsets refer to the original wire message. Project both boundaries
+    # into the sanitized text without slicing through a replacement.
+    def projected(offset: int) -> int | None:
+        shift = 0  # rebind-ok: accumulate length differences before this boundary
+        for left, right, replacement in edits[index]:
+            if left >= offset:
+                break
+            if right > offset:
+                return None
+            shift += len(replacement) - (right - left)
+        return offset + shift
+
+    first, last = projected(start), projected(end)
+    if first is None or last is None:
+        return None
+    question: Final = output[index][first:last].strip()
+    if "批次" in question and "箱数" in question:
         files: Final = scan.notice_users - current
         if len(files) > 1:
             return None
         record: Final = next(iter(files), index)
         if files and (parts[record][0] != "attachment" or record in scan.visual):
             return None
-        header, _, facts = output[record].partition("\n")
-        task: Final = output[index] if files else header
+        header, _, facts = (output[record] if files else question).partition("\n")
+        task: Final = question if files else header
         organizations: Final = tuple(
             change[2]
             for match, change in zip(matches[record], edits[record], strict=True)
@@ -1411,7 +1436,7 @@ def _reply_fields(
         for item, edit in zip(matches[index], edits[index], strict=True)
         if item.rule == "BUSINESS_ACCOUNT" and item.action == "replace" and edit[2] != "[REDACTED]"
     )
-    return requested_fields(output[index], aliases, hidden)
+    return requested_fields(question, aliases, hidden)
 
 
 def protect(
