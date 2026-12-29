@@ -60,11 +60,16 @@ const POLICY_PREFIX = "policy:";
 
 const providerOf = (model: ModelGroup): string => model.providers?.[0] ?? "other";
 
+function isCodexChat(endpoint: EndpointType, model: ModelGroup | undefined): boolean {
+  return (
+    (endpoint === EndpointType.CHAT || endpoint === EndpointType.RESPONSES) &&
+    Boolean(model?.providers?.includes("chatgpt"))
+  );
+}
+
 function modelCapabilities(endpoint: EndpointType, model: ModelGroup | undefined) {
   const capabilities = capabilitiesFor(endpoint);
-  return capabilities.sessions && model?.providers?.includes("chatgpt")
-    ? { ...capabilities, sessions: false }
-    : capabilities;
+  return capabilities.sessions && isCodexChat(endpoint, model) ? { ...capabilities, sessions: false } : capabilities;
 }
 
 const modelGroups = (models: readonly ModelGroup[]): readonly OptionGroup[] =>
@@ -189,6 +194,7 @@ export function PlaygroundChat({
     capabilities,
     apiKey,
     signedIn: Boolean(accessToken),
+    useCodexSession: isCodexChat(settings.endpoint, selected),
     customHeaders,
     mcpServers: mcp.servers,
     mcpToolsets: mcp.toolsets,

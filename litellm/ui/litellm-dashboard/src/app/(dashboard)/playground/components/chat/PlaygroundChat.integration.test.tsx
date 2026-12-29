@@ -393,6 +393,26 @@ describe("PlaygroundChat", () => {
     expect(screen.queryByText("late reply")).not.toBeInTheDocument();
   });
 
+  it("starts a fresh Codex session when starting a new chat", async () => {
+    const user = userEvent.setup();
+    vi.mocked(fetchAvailableModels).mockResolvedValue([
+      { model_group: "team/luna", mode: "chat", providers: ["chatgpt"] },
+    ]);
+    chatRequest.mockImplementation(replyWith("Hello"));
+    preload({ selectedModel: "team/luna" });
+    renderChat();
+    await settled();
+    await send(user, "first");
+    expect(await screen.findByText("Hello")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    await send(user, "second");
+    await waitFor(() => expect(chatRequest).toHaveBeenCalledTimes(2));
+    const sessions = chatRequest.mock.calls.map((args) => args[26]?.["x-litellm-session-id"]);
+    expect(sessions[0]).toBeTruthy();
+    expect(sessions[1]).toBeTruthy();
+    expect(sessions[1]).not.toBe(sessions[0]);
+  });
+
   it("sends history on the first follow-up to a ChatGPT model group even with gateway sessions enabled", async () => {
     const user = userEvent.setup();
     vi.mocked(fetchAvailableModels).mockResolvedValue([
@@ -411,6 +431,9 @@ describe("PlaygroundChat", () => {
 
     await waitFor(() => expect(responsesRequest).toHaveBeenCalledTimes(2));
     const followUp = responsesRequest.mock.calls[1] as ResponsesArgs;
+    const first = responsesRequest.mock.calls[0] as ResponsesArgs;
+    expect(first[25]?.["x-litellm-session-id"]).toBeTruthy();
+    expect(followUp[25]?.["x-litellm-session-id"]).toBe(first[25]?.["x-litellm-session-id"]);
     expect(followUp[14]).toBeNull();
     expect(followUp[0]).toMatchObject([
       { role: "user", content: "I am Ada" },

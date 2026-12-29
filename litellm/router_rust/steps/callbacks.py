@@ -359,7 +359,10 @@ class OptionalChecks:
             from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
             from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 
-            self.chatgpt_quota = ChatGPTQuota(SharedQuotaStore(self._cache))
+            ttl: Final = self.deployment_affinity_ttl_seconds
+            self.chatgpt_quota = ChatGPTQuota(
+                SharedQuotaStore(self._cache), affinity_ttl=ttl if isinstance(ttl, int) else 3600
+            )
         self._add_affinity(checks)
         self._add_encrypted_content_affinity("encrypted_content_affinity" in checks)
         for name in checks:

@@ -5,7 +5,7 @@ import hashlib
 import math
 import random
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from operator import attrgetter
@@ -181,16 +181,13 @@ class ConcurrencyMeter:
 
         key: Final = self.key(ref)
         if await self.record(key, add):
-            return MeasuredAttempt(self, key, ticket, time.monotonic())
+            return MeasuredAttempt((_Measurement(self, key, ticket, time.monotonic()).finish,))
         return None
 
 
 @dataclass(frozen=True, slots=True)
 class MeasuredAttempt:
-    meter: ConcurrencyMeter
-    key: str
-    ticket: str
-    started: float
+    callbacks: tuple[Callable[[Outcome], Awaitable[None]], ...]
 
     def watch_chat_stream(self, response: object) -> bool:
         from litellm.llms.chatgpt.chat.streaming_utils import ChatGPTToolCallNormalizer
@@ -202,6 +199,18 @@ class MeasuredAttempt:
 
     async def finish(self, result: object, *, cached: bool = False) -> None:
         outcome: Final[Outcome] = "cached" if cached else _outcome(result)
+        for callback in self.callbacks:
+            await callback(outcome)
+
+
+@dataclass(frozen=True, slots=True)
+class _Measurement:
+    meter: ConcurrencyMeter
+    key: str
+    ticket: str
+    started: float
+
+    async def finish(self, outcome: Outcome) -> None:
         elapsed: Final = max(0, round((time.monotonic() - self.started) * 1000))
 
         def remove(state: _State, now: int) -> _State | None:
@@ -210,7 +219,7 @@ class MeasuredAttempt:
                 return None
             recent: Final = (
                 state.samples
-                if cached
+                if outcome == "cached"
                 else (
                     *state.samples[1 - _HISTORY :],
                     _Sample(now, entry.model, entry.level, outcome, elapsed),

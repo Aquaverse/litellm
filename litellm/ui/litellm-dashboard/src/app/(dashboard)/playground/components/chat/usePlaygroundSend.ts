@@ -36,6 +36,7 @@ export type SendDeps = Readonly<{
   capabilities: Capabilities;
   apiKey: string | null;
   signedIn: boolean;
+  useCodexSession: boolean;
   customHeaders: CustomHeaders;
   mcpServers: readonly MCPServer[];
   mcpToolsets: readonly MCPToolset[];
@@ -235,7 +236,10 @@ export function usePlaygroundSend(deps: SendDeps) {
         traceId,
         signal: controller.signal,
         files: sentFiles,
-        customHeaders: deps.customHeaders,
+        customHeaders:
+          deps.useCodexSession && !Object.keys(deps.customHeaders).some((name) => /^x-(?:.+-)?session-id$/i.test(name))
+            ? { ...deps.customHeaders, "x-litellm-session-id": traceId }
+            : deps.customHeaders,
         mcpServers: deps.mcpServers,
         mcpToolsets: deps.mcpToolsets,
         directCall: direct ? { ...direct, arguments: toolArguments } : null,

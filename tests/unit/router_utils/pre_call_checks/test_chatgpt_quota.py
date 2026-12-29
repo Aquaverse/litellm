@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from collections.abc import Mapping
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 import respx
 
 from litellm.caching.dual_cache import DualCache
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.llms.chatgpt.quota import Limits, Window, fetch_usage
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
@@ -17,18 +19,23 @@ class MemoryStore:
     def __init__(self) -> None:
         self.values: Final[dict[str, str]] = {}  # mutable-ok: emulate a shared key-value store
 
+        self.now = 1000
+        self.expires: Final[dict[str, int]] = {}  # mutable-ok: simulate storage TTL
+
     async def read(self, key: str) -> str:
-        return self.values.get(key, "")
+        return self.values.get(key, "") if self.now < self.expires.get(key, 0) else ""
 
     async def replace(self, key: str, previous: str, value: str, ttl: int) -> bool:
         if await self.read(key) != previous:
             return False
         self.values[key] = value
+        self.expires[key] = self.now + ttl
         return True
 
 
 def _deployment(name: str) -> Mapping[str, object]:
     return {
+        "model_name": "pool",
         "model_info": {"id": name},
         "litellm_params": {"model": "chatgpt/model", "chatgpt_auth_file": f"/accounts/{name}.json"},
     }
@@ -184,3 +191,142 @@ async def test_usage_status_distinguishes_login_failures_from_outages(
         snapshot: Final = await quota.status("/accounts/a.json")
     assert snapshot is not None and snapshot.limits is None
     assert snapshot.needs_auth is needs_auth
+
+
+_SESSION: Final = {"metadata": {"session_id": "my-conversation", "user_api_key_hash": "caller-one"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_data",
+    [
+        _SESSION,
+        {"litellm_metadata": {"user_api_key_hash": "caller-one"}, "litellm_session_id": "my-conversation"},
+        {"proxy_server_request": {"headers": {"X-LiteLLM-Session-ID": "my-conversation"}}},
+        {"proxy_server_request": {"headers": {"x-openclaw-session-id": "my-conversation"}}},
+        {"prompt_cache_key": "my-conversation"},
+    ],
+)
+async def test_codex_follow_up_prefers_the_same_account_across_workers(request_data: dict[str, object]) -> None:
+    store: Final = MemoryStore()
+    first: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: 0)
+    second: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: 0.9)
+    assert await first.select("pool", _POOL, request_data, None) == (frozenset(), "a")
+    assert await second.select("pool", _POOL, request_data, None) == (frozenset(), "a")
+    assert await second.select("other", _POOL, request_data, None) == (frozenset(), "b")
+    assert all(
+        "my-conversation" not in key + value and "caller-one" not in key + value for key, value in store.values.items()
+    )
+
+
+@pytest.mark.asyncio
+async def test_pin_is_scoped_to_caller_and_conversation_and_respects_explicit_preference() -> None:
+    store: Final = MemoryStore()
+    first: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: 0)
+    other: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: 0.9)
+    assert await first.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    new_user: Final = {"metadata": {**_SESSION["metadata"], "user_api_key_hash": "caller-two"}}
+    new_chat: Final = {"metadata": {**_SESSION["metadata"], "session_id": "new-chat"}}
+    assert await other.select("pool", _POOL, new_user, None) == (frozenset(), "b")
+    assert await other.select("pool", _POOL, new_chat, None) == (frozenset(), "b")
+    assert await other.select("pool", _POOL, _SESSION, "b") == (frozenset(), "b")
+    assert await other.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_data",
+    [
+        {},
+        {"litellm_trace_id": "trace"},
+        {"metadata": {"session_id": "generated", SESSION_ID_GENERATED_METADATA_KEY: True}},
+    ],
+)
+async def test_unidentified_turns_keep_quota_weighted_routing(request_data: dict[str, object]) -> None:
+    draws: Final = iter((0.1, 0.9))
+    quota: Final = ChatGPTQuota(MemoryStore(), _balances, clock=lambda: 1000, draw=lambda: next(draws))
+    assert await quota.select("pool", _POOL, request_data, None) == (frozenset(), "a")
+    assert await quota.select("pool", _POOL, request_data, None) == (frozenset(), "b")
+
+
+@pytest.mark.asyncio
+async def test_success_extends_idle_expiry_and_disabled_affinity_ignores_existing_pin() -> None:
+    store: Final = MemoryStore()
+    first: Final = ChatGPTQuota(store, _balances, clock=lambda: store.now, draw=lambda: 0, affinity_ttl=5)
+    second: Final = ChatGPTQuota(store, _balances, clock=lambda: store.now, draw=lambda: 0.9, affinity_ttl=5)
+    off: Final = ChatGPTQuota(store, _balances, clock=lambda: store.now, draw=lambda: 0.9, affinity_ttl=0)
+    assert await first.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    assert await off.select("pool", _POOL, _SESSION, None) == (frozenset(), "b")
+    store.now += 3
+    attempt: Final = await second.measure(_POOL[0], _SESSION, "aresponses", "first")
+    assert attempt
+    await attempt.finish(SimpleNamespace(type="response.completed"))
+    store.now += 3
+    assert await second.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    store.now += 2
+    assert await second.select("pool", _POOL, _SESSION, None) == (frozenset(), "b")
+
+
+@pytest.mark.asyncio
+async def test_successful_replacement_survives_unpause_and_a_late_stream_completion() -> None:
+    store: Final = MemoryStore()
+    quota: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: 0)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    late: Final = await quota.measure(_POOL[0], _SESSION, "acompletion", "old")
+    await quota.reset("/accounts/a.json", paused=True)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset({"a"}), "b")
+    replacement: Final = await quota.measure(_POOL[1], _SESSION, "aresponses", "new")
+    assert late and replacement
+    await replacement.finish(SimpleNamespace(type="response.completed"))
+    await quota.reset("/accounts/a.json")
+    await late.finish(None)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "b")
+
+
+@pytest.mark.asyncio
+async def test_failed_retry_and_cancelled_stream_do_not_steal_the_pin() -> None:
+    quota: Final = ChatGPTQuota(MemoryStore(), _balances, clock=lambda: 1000, draw=lambda: 0)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    retry: Final = {**_SESSION, "_retry_skipped_deployment_ids": ("a",)}
+    assert await quota.select("pool", _POOL, retry, None) == (frozenset(), "b")
+    attempt: Final = await quota.measure(_POOL[1], retry, "aresponses", "retry")
+    assert attempt
+    await attempt.finish(asyncio.CancelledError())
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_moves_follow_up_to_an_available_subscription() -> None:
+    quota: Final = ChatGPTQuota(MemoryStore(), _balances, clock=lambda: 1000, draw=lambda: 0)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    attempt: Final = await quota.measure(_POOL[0], _SESSION, "acompletion", "first")
+    assert attempt
+    await attempt.finish(RateLimitError("limited", "chatgpt", "pool"))
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "b")
+    assert await quota.select("pool", _POOL[:1], _SESSION, None) == (frozenset(), "a")
+
+
+@pytest.mark.asyncio
+async def test_pin_lookup_failure_keeps_quota_exclusions() -> None:
+    class BrokenSessions(MemoryStore):
+        async def read(self, key: str) -> str:
+            if key.startswith("chatgpt-session:"):
+                raise ConnectionError("session lookup failed")
+            return await super().read(key)
+
+    quota: Final = ChatGPTQuota(BrokenSessions(), _balances, clock=lambda: 1000, draw=lambda: 0)
+    await quota.reset("/accounts/a.json", paused=True)
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset({"a"}), "b")
+
+
+@pytest.mark.asyncio
+async def test_turn_that_outlives_the_initial_reservation_still_pins_on_success() -> None:
+    store: Final = MemoryStore()
+    draws: Final = iter((0.1, 0.9))
+    quota: Final = ChatGPTQuota(store, _balances, clock=lambda: 1000, draw=lambda: next(draws))
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")
+    attempt: Final = await quota.measure(_POOL[0], _SESSION, "aresponses", "long-stream")
+    assert attempt
+    store.now += 180
+    await attempt.finish(SimpleNamespace(type="response.completed"))
+    assert await quota.select("pool", _POOL, _SESSION, None) == (frozenset(), "a")

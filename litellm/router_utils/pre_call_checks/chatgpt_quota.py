@@ -24,6 +24,7 @@ from litellm.llms.chatgpt.common_utils import (
     get_chatgpt_request_credential,
 )
 from litellm.llms.chatgpt.quota import Limits, fetch_limits, fetch_usage, response_headers
+from litellm.router_utils.pre_call_checks.chatgpt_affinity import CodexSession
 from litellm.router_utils.pre_call_checks.chatgpt_concurrency import ConcurrencyMeter, MeasuredAttempt
 from litellm.router_utils.pre_call_checks.chatgpt_store import RedisQuotaStore, Store
 
@@ -73,6 +74,7 @@ class ChatGPTQuota:
     fetch: Callable[[str], Awaitable[Limits | None]] = fetch_limits
     clock: Callable[[], float] = time.time
     draw: Callable[[], float] = random.random
+    affinity_ttl: int = 3600
 
     async def _account(self, ref: str) -> ChatGPTClientCredential:
         load: Final = ChatGPTQuota.load_account
@@ -102,10 +104,22 @@ class ChatGPTQuota:
         if op not in ("acompletion", "aresponses"):
             return None
         ref: Final = _subscription(deployment)
-        if not ref or not ref.startswith("db://codex/") or get_chatgpt_request_credential(request) is not None:
+        if not ref or get_chatgpt_request_credential(request) is not None:
             return None
+        group: Final = deployment.get("model_name")
+        identifier: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
+        session: Final = CodexSession.for_request(self.store, str(group or ""), request, self.affinity_ttl)
+        pin: Final = await session.attempt(str(identifier)) if session and identifier else None
         model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
-        return await ConcurrencyMeter(self.store, self.clock).start(ref, str(model), ticket)
+        measured: Final = (
+            await ConcurrencyMeter(self.store, self.clock).start(ref, str(model), ticket)
+            if ref.startswith("db://codex/")
+            else None
+        )
+        if pin is None:
+            return measured
+        callbacks: Final = measured.callbacks if measured else ()
+        return MeasuredAttempt((*callbacks, pin.finish))
 
     async def _fetch(self, path: str) -> Limits | None:
         if not path.startswith("db://codex/"):
@@ -214,7 +228,11 @@ class ChatGPTQuota:
         ):
             return excluded, None
         failed: Final = deployment_ids_failed_in_request(request)
-        return excluded, self._pick({name: weight for name, weight in weights.items() if name not in failed})
+        eligible: Final = {name: weight for name, weight in weights.items() if weight > 0 and name not in failed}
+        session: Final = CodexSession.for_request(self.store, model, request, self.affinity_ttl)
+        if session and eligible:
+            return excluded, await session.choose(eligible, self._pick)
+        return excluded, self._pick(eligible)
 
     def _pick(self, weights: Mapping[str, float]) -> str | None:
         ticket: Final = self.draw() * sum(weights.values())
