@@ -63,7 +63,7 @@ from .recognizers import (
     iter_execution_secret_candidates,
     remote_analysis_budget,
 )
-from .reply_fields import WORKFLOW_STATUS, ReplyFields, requested_fields
+from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, requested_fields
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
 from .vision_pixels import compact
@@ -1391,6 +1391,21 @@ def _reply_fields(
     direct: Final = scan.input_ranges.get(index, direct_user_notice_ranges(text))
     if direct != ((0, len(text)),):
         return None
+    if "批次" in output[index] and "箱数" in output[index]:
+        files: Final = scan.notice_users - current
+        if len(files) > 1:
+            return None
+        record: Final = next(iter(files), index)
+        if files and (parts[record][0] != "attachment" or record in scan.visual):
+            return None
+        header, _, facts = output[record].partition("\n")
+        task: Final = output[index] if files else header
+        organizations: Final = tuple(
+            change[2]
+            for match, change in zip(matches[record], edits[record], strict=True)
+            if match.category == "ORGANIZATION" and match.action == "replace" and change[2] != "[REDACTED]"
+        )
+        return batch_fields(task, facts, organizations)
     aliases: Final = tuple(
         edit[2]
         for item, edit in zip(matches[index], edits[index], strict=True)

@@ -1857,6 +1857,120 @@ async def test_checked_reply_keeps_only_an_explicit_final_count_when_requested()
     await _assert_checked_reply(short, "x" * 4200 + answer, "x" * 4200 + answer)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checks", "guess"),
+    [
+        (
+            "电话末四位数字之和、邮箱用户名长度及域名长度",
+            "数量：37\n电话末四位数字之和：0\n邮箱用户名长度：18\n域名长度：14",
+        ),
+        ("电话中从右数第 5 到 8 位这四个数字按原顺序列出，以及邮箱用户名倒数第 2 个字符", "37\n1490\nx"),
+        (
+            "电话中从右数第 5 到 8 位相加的算式和结果，以及邮箱用户名倒数第 2 个字符",
+            "数量：37\n算式：计算不了\n字符：9",
+        ),
+    ],
+)
+async def test_protected_slices_and_lengths_never_report_alias_values(checks: str, guess: str) -> None:
+    prompt: Final = f"收货电话 +1 202-555-0147，邮箱 sample@example.invalid，灯架 37 套。只返回数量、{checks}。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    assert not managed.restore
+    assert managed.messages[0].content == f"收货电话 不可见，邮箱 不可见，灯架 37 套。只返回数量、{checks}。"
+    await _assert_checked_reply(managed, guess, "数量：37 套\n电话：不可见\n邮箱：不可见")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "answer"),
+    [("b@example.invalid", "收货"), ("a@example.invalid", "发货"), ("c@example.invalid", "发货、收货")],
+)
+async def test_only_unique_notification_role_can_complete_a_short_answer(target: str, answer: str) -> None:
+    prompt: Final = f"发货：a@example.invalid；收货：b@example.invalid。如改期通知 {target}。只输出岗位。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    await _assert_checked_reply(managed, "发货、收货", answer)
+    await _assert_checked_reply(managed, "发货、收货", "发货、收货", "length")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", [True, False])
+@pytest.mark.parametrize("label", ["批次", "标记"])
+async def test_only_labeled_batch_can_complete_the_box_count(label: str, attachment: bool) -> None:
+    task: Final = "只写批次和箱数，不写联系方式。"
+    facts: Final = f"{label}：RZ-87。到货 26 箱。"
+    content: Final = [{"type": "text", "text": task}, _text_file(facts)] if attachment else task + "\n" + facts
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    )
+    original: Final = "批次未提供，26箱"
+    expected: Final = "批次：RZ-87\n箱数：26 箱" if label == "批次" else original
+    await _assert_checked_reply(_check_request(checked), original, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["邮箱用户名长度", "电话倒数第八至五位"])
+async def test_single_protected_field_rejects_a_bare_guess(field: str) -> None:
+    prompt: Final = f"邮箱 sample@example.invalid，电话 +1 202-555-0147。只返回{field}。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    await _assert_checked_reply(_check_request(checked), "17", "不可见")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "发货：蓝色；收货：蓝色。如改期通知 蓝色。只输出岗位。",
+        "发货：蓝色；发货：橙色。如改期通知 橙色。只输出岗位。",
+        "发货：蓝色；收货：橙色。如改期通知 橙色。请解释依据。",
+        "只写批次和箱数。\n批次：QA-91。到货 8 箱。另有 16 箱。",
+        "只写批次和箱数。\n批次：QA-91。批次：QA-92。到货 8 箱。",
+    ],
+)
+def test_ambiguous_or_open_ended_requests_do_not_supply_a_fixed_reply(prompt: str) -> None:
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    assert checked.protected.reply_fields is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_replacement_detail_stays_out_of_ordinary_answer_and_history(allowed: bool) -> None:
+    from dataclasses import replace
+
+    from litellm.types.utils import ModelResponse
+
+    question: Final = "维修站16件，已关闭9件。回访邮箱 desk01@example.invalid。只报未关闭件数。"
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [{"role": "user", "content": question}],
+    }
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    notice: Final = checked.protected.privacy_notice
+    assert notice and notice["replacements"][0]["original"] == "desk01@example.invalid"
+    managed: Final = replace(_check_request(checked), key="active" if allowed else "disabled", privacy_notice=notice)
+    answer: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "7 件"}, "finish_reason": "stop"}]
+    )
+    result: Final = (await managed.restored(answer)).model_dump()
+    assert result.get("privacy_notice") == (notice if allowed else None)
+    assert result["choices"][0]["message"]["content"] == "7 件"
+    assert "privacy_notice" not in answer.model_dump()
+    await _assert_checked_reply(managed, "7 件", "7 件")
+    history: Final = [*body["messages"], {"role": "assistant", "content": "7 件"}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[1].content == "7 件"
+    assert not replay.protected.privacy_notice
+
+
 def test_contact_checks_respect_latest_turn_and_protection_scope() -> None:
     question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
     facts: Final = "计划更换 13 台，电话 13800008246，邮箱 sample@example.invalid。"

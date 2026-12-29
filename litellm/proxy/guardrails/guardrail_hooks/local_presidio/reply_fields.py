@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Final
 
-from .contact_checks import UNAVAILABLE, requested_checks
+from .contact_checks import UNAVAILABLE, has_contact_projection, requested_checks, single_protected_field
 
 MAX_REPLY_CHARS: Final = 4096
 WORKFLOW_STATUS: Final = r"(?:待复核|待处理|已确认)(?=[\s;；。,.，]|$)"
@@ -29,6 +29,7 @@ _CHECK_COLUMNS: Final = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class ReplyFields:
+    resolved: str = field(default="", repr=False)
     record: str = field(default="", repr=False)
     aliases: tuple[str, ...] = field(default=(), repr=False)
     quantity: str = ""
@@ -39,6 +40,8 @@ class ReplyFields:
     def validate(self, text: str) -> str:
         if not text.strip() or len(text) > MAX_REPLY_CHARS:
             return text
+        if self.resolved:
+            return self.resolved
         if self.record:
             if self.record not in text and _STATUS.search(text) and any(alias in text for alias in self.aliases):
                 return self.record
@@ -48,6 +51,10 @@ class ReplyFields:
         return self._short_answer(text)
 
     def _check_quantity(self, text: str) -> str:
+        if not self.phone_label:
+            if re.fullmatch(rf"{self.quantity}\s*{self.unit}[，,、]不可见[，,、]不可见", text.strip()):
+                return text
+            return f"数量：{self.quantity} {self.unit}\n电话：{UNAVAILABLE}\n邮箱：{UNAVAILABLE}"
         if UNAVAILABLE not in text and not re.fullmatch(
             rf"(?:数量[：:]?\s*)?{self.quantity}\s*{self.unit}?[。.]?", text.strip()
         ):
@@ -85,6 +92,59 @@ def _ordered_record(text: str, aliases: tuple[str, ...]) -> ReplyFields | None:
     return ReplyFields(record=record.strip(), aliases=aliases)
 
 
+_ROLE_FIELD: Final = re.compile(r"([\u4e00-\u9fff]{2,8})[：:]\s*([^\s，,。；;]{1,128})")
+_NOTIFY: Final = re.compile(
+    r"(?:如|若)?改期(?:时)?通知\s*([^\s，,。；;]{1,128})[。；;]\s*(?:改期通知哪个岗位[？?])?只(?:写|答|输出|返回)岗位[。.]?"
+)
+_BATCH_TASK: Final = re.compile(r"只(?:写|答|输出|返回)批次(?:和|及|、)箱数(?:，不写联系方式)?[。.]?")
+_BATCH_ROW: Final = re.compile(
+    r"批次[：:]\s*([^。；;，,\n]{1,96})[。；;，,]\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
+    r"[。.]?(?:回访邮箱\s*[^@\s]+@[^@\s。]+。?)?"
+)
+_BATCH_CODE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+
+
+def _notification_role(text: str) -> str:
+    fields, _, question = text.partition("。")
+    target: Final = _NOTIFY.fullmatch(question.strip()) if fields else None
+    if not target or target[1] in ("[REDACTED]", UNAVAILABLE):
+        return ""
+    rows: Final = tuple(_ROLE_FIELD.fullmatch(part.strip()) for part in re.split("[;；]", fields))
+    if not 2 <= len(rows) <= 16 or len({row[1] for row in rows if row}) != len(rows):
+        return ""
+    matches: Final = tuple(row[1] for row in rows if row and row[2] == target[1])
+    return matches[0] if len(matches) == 1 else ""
+
+
+def batch_fields(task: str, facts: str, aliases: tuple[str, ...]) -> ReplyFields | None:
+    if len(task) + len(facts) > MAX_REPLY_CHARS or not _BATCH_TASK.fullmatch(task.strip()):
+        return None
+    row: Final = _BATCH_ROW.fullmatch(facts.strip())
+    if not row or not (_BATCH_CODE.fullmatch(row[1]) or row[1] in aliases):
+        return None
+    return ReplyFields(resolved=f"批次：{row[1]}\n箱数：{row[2]} 箱")
+
+
+def _protected_fields(text: str, hidden: frozenset[str]) -> ReplyFields | None:
+    if not hidden or "|" in text or "表格" in text:
+        return None
+    instruction: Final = re.search(r"(?:^|。)\s*只(?:写|答|返回|输出)\s*([^。\n]{1,128})[。]?", text)
+    if not instruction:
+        return None
+    request: Final = instruction[1].strip()
+    if single_protected_field(request, hidden):
+        return ReplyFields(resolved=UNAVAILABLE)
+    if hidden != _CONTACTS or not request.startswith("数量、"):
+        return None
+    if not has_contact_projection(request) or requested_checks(request) != _CONTACTS:
+        return None
+    # The character positions in the instruction are not inventory counts.
+    counts: Final = tuple(_QUANTITY.finditer(text, 0, instruction.start()))
+    if len(counts) != 1:
+        return None
+    return ReplyFields(quantity=counts[0][1], unit=counts[0][2])
+
+
 def requested_fields(text: str, aliases: tuple[str, ...], hidden: frozenset[str]) -> ReplyFields | None:
     if len(text) > MAX_REPLY_CHARS:
         return None
@@ -92,6 +152,10 @@ def requested_fields(text: str, aliases: tuple[str, ...], hidden: frozenset[str]
         return _ordered_record(text, aliases)
     if short := _SHORT.search(text.strip()):
         return ReplyFields(unit=short[1])
+    if "岗位" in text and (role := _notification_role(text.strip())):
+        return ReplyFields(resolved=role)
+    if protected := _protected_fields(text, hidden):
+        return protected
     columns: Final = _CHECK_COLUMNS.search(text)
     if (
         not columns

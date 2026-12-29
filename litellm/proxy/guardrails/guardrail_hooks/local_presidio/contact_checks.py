@@ -11,10 +11,15 @@ _MAIL: Final = r"(?:邮箱|邮件地址|电子邮件)"
 _SUM: Final = re.compile(
     rf"{_PHONE}(?:号码?)?[^。，、；\n]{{0,24}}(?:校验和|(?:位|数字)[^。，、；\n]{{0,24}}(?:之和|求和|相加|加总))"
 )
+_SLICE: Final = re.compile(
+    rf"{_PHONE}(?:号码?)?[的中]?[ \t]*(?:(?:从[左右]数|倒数)[ \t]*)?(?:第[ \t]*)?"
+    r"[一二三四五六七八九十0-9]{1,2}[ \t]*(?:位[ \t]*)?(?:到|至|[-~])[ \t]*(?:第[ \t]*)?[一二三四五六七八九十0-9]{1,2}[ \t]*位"
+)
 _CHARACTER: Final = re.compile(
-    rf"{_MAIL}(?:的)?(?:用户名|前缀|本地部分|账号)?(?:的)?"
+    rf"{_MAIL}的?(?:用户名|前缀|本地部分|账号|域名)?的?"
     r"(?:末|最后|倒数|首|第)[^。，、；\n]{0,16}(?:字母|字符|数字)"
 )
+_LENGTH: Final = re.compile(rf"{_MAIL}的?(?:用户名|前缀|本地部分|账号|域名)?的?(?:长度|字符数)")
 _FIELD: Final = re.compile(
     rf"(?P<label>(?P<kind>{_PHONE}|{_MAIL})[^:：=，,、；;。|\n]{{0,48}}?(?:[:：=]|为|是)[ \t]*)[^，,、；;。|\n]*"
 )
@@ -24,8 +29,19 @@ _COMPACT: Final = re.compile(
 )
 
 
+def has_contact_projection(question: str) -> bool:
+    return bool(_SLICE.search(question) or _LENGTH.search(question))
+
+
+def single_protected_field(question: str, hidden: frozenset[str]) -> bool:
+    return any(
+        kind in hidden and pattern.fullmatch(question) for kind, pattern in (("PHONE", _SLICE), ("EMAIL", _LENGTH))
+    )
+
+
 def requested_checks(question: str) -> frozenset[str]:
-    return frozenset(kind for kind, pattern in (("PHONE", _SUM), ("EMAIL", _CHARACTER)) if pattern.search(question))
+    patterns: Final = (("PHONE", _SUM), ("PHONE", _SLICE), ("EMAIL", _CHARACTER), ("EMAIL", _LENGTH))
+    return frozenset(kind for kind, pattern in patterns if pattern.search(question))
 
 
 _PIPE: Final = re.compile(r"(?<!\\)\|")
