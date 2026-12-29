@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
+import type { RuntimePricing } from "@/components/model_dashboard/types";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
 import useAuthorized from "../useAuthorized";
 import { EndpointType, isModeCompatibleWithEndpoint } from "@/components/chat_ui/mode_endpoint_mapping";
@@ -112,9 +113,12 @@ export interface AutoRouterCandidateDeployment {
 }
 
 export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
+  runtime_pricing?: RuntimePricing | null;
   litellm_params?: {
     model?: string | null;
     base_model?: string | null;
+    input_cost_per_token?: number | null;
+    output_cost_per_token?: number | null;
     custom_llm_provider?: string | null;
     litellm_credential_name?: string | null;
     switchyard_router_config?: unknown;
@@ -133,6 +137,9 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     /** False for config.yaml-defined deployments, which the update and delete routes refuse. */
     db_model?: boolean | null;
     base_model?: string | null;
+    input_cost_per_token?: number | null;
+    output_cost_per_token?: number | null;
+    pricing_overrides?: string[];
     blocked?: boolean | null;
     mode?: string | null;
     created_at?: string | null;

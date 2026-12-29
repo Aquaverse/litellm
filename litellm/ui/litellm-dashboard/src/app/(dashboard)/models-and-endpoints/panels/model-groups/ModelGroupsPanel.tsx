@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { functionalUpdate, type CellContext, type ColumnDef } from "@tanstack/react-table";
 import { ChevronRight } from "lucide-react";
 import { useQueryStates } from "nuqs";
@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/cva.config";
 import { useModelDetailRouting } from "../../detailNavigation";
+import { GroupPricingButton, GroupPricingDialog } from "./GroupPricingDialog";
 import { deploymentStatus, groupDeployments, type Account, type ModelGroup } from "./modelGroups";
 import { ModelsTeamSelect, useModelsTeams } from "./ModelsTeamSelect";
 import { useDeploymentAccounts } from "./useDeploymentAccounts";
@@ -107,8 +108,12 @@ function GroupToggle({ row }: CellContext<ModelGroup, unknown>) {
   );
 }
 
-function useGroupColumns(accounts: Accounts): ColumnDef<ModelGroup>[] {
+function useGroupColumns(accounts: Accounts, openPricing: (key: string) => void): ColumnDef<ModelGroup>[] {
   const { t } = useTranslation();
+  const pricingCell = useCallback(
+    ({ row }: CellContext<ModelGroup, unknown>) => <GroupPricingButton group={row.original} onOpen={openPricing} />,
+    [openPricing],
+  );
   return useMemo<ColumnDef<ModelGroup>[]>(
     () => [
       {
@@ -122,6 +127,11 @@ function useGroupColumns(accounts: Accounts): ColumnDef<ModelGroup>[] {
         accessorFn: (group) =>
           [...new Set(group.deployments.map((d) => d.litellm_params?.model).filter(Boolean))].join(", "),
         cell: ({ getValue }) => <span className="text-muted-foreground">{getValue<string>() || "–"}</span>,
+      },
+      {
+        id: "pricing",
+        header: t("modelsAndEndpoints.groups.pricing.column"),
+        cell: pricingCell,
       },
       {
         id: "count",
@@ -152,18 +162,20 @@ function useGroupColumns(accounts: Accounts): ColumnDef<ModelGroup>[] {
         },
       },
     ],
-    [accounts, t],
+    [accounts, pricingCell, t],
   );
 }
 
 export default function ModelGroupsPanel() {
   const { t } = useTranslation();
   const [{ model_search: search, filter_team: team }, setFilters] = useQueryStates(sharedFilters);
-  const { teamOptions, isLoadingTeams } = useModelsTeams();
+  const { teams, teamOptions, isLoadingTeams } = useModelsTeams();
   const groups = useDeployments(groupDeployments, team === PERSONAL_TEAM_VALUE ? undefined : team);
   const hasCodex = groups.data?.some((group) => group.deployments.some((d) => d.model_info?.id?.startsWith("codex-")));
-  const { byId, refreshAccounts, isError, isFetching } = useDeploymentAccounts(Boolean(hasCodex));
-  const columns = useGroupColumns(byId);
+  const { byId, labels, refreshAccounts, isError, isFetching } = useDeploymentAccounts(Boolean(hasCodex));
+  const [pricingKey, setPricingKey] = useState<string | null>(null);
+  const pricingGroup = groups.data?.find((group) => group.key === pricingKey);
+  const columns = useGroupColumns(byId, setPricingKey);
   const setSearch = (value: string) => void setFilters({ model_search: value });
   const refresh = () => {
     void groups.refetch();
@@ -175,6 +187,18 @@ export default function ModelGroupsPanel() {
         <p role="alert" className="text-sm text-destructive">
           {t("codexAccounts.failed")}
         </p>
+      )}
+      {pricingGroup && (
+        <GroupPricingDialog
+          group={pricingGroup}
+          labels={labels}
+          teams={teams ?? null}
+          refreshGroup={async () => {
+            const latest = await groups.refetch();
+            return latest.isSuccess ? latest.data.find((group) => group.key === pricingKey) : undefined;
+          }}
+          onClose={() => setPricingKey(null)}
+        />
       )}
       <DataTable
         data={groups.data ?? []}
