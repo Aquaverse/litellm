@@ -46,6 +46,9 @@ def test_dashboard_shows_only_public_fields_and_identifies_windows_by_duration()
         "five_hour": {"remaining_percent": 0, "resets_at": 1100},
         "weekly": {"remaining_percent": 87.5, "resets_at": 2000},
         "status": "exhausted",
+        "active_requests": None,
+        "max_concurrency": None,
+        "prompt_cache": (),
     }
     paused: Final = _account().model_copy(update={"paused": True})
     assert view("id", paused, links, snapshot).status == "paused"

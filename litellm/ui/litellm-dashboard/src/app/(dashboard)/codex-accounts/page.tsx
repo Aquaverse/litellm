@@ -6,6 +6,7 @@ import { CheckCircle2, CircleAlert, CirclePause, Clock3, Pause, Play, RefreshCw,
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import AddCodexModel from "@/components/codex-accounts/AddCodexModel";
+import { CapacitySummary } from "@/components/codex-accounts/CodexCapacity";
 import CodexConcurrency from "@/components/codex-accounts/CodexConcurrency";
 import ConnectCodex, { ReauthorizeCodex } from "@/components/codex-accounts/ConnectCodex";
 import { PageContent } from "@/components/shared/Page";
@@ -253,6 +254,7 @@ function AccountList({ rows }: { rows: Account[] }) {
                     <p className="break-all text-xs text-muted-foreground">
                       {account.groups.join(" · ") || t("noGroup")}
                     </p>
+                    <CapacitySummary account={account} />
                     <div className="flex flex-wrap items-center gap-x-3">
                       <AddCodexModel account={account} />
                       <CodexConcurrency account={account} />

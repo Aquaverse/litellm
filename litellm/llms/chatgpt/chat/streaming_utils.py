@@ -63,6 +63,7 @@ class ChatGPTToolCallNormalizer:
 
     def __init__(self, stream: object):
         self._stream: Final = stream
+        self._last_chunk: ModelResponseStream | None = None
         self.on_stream_end: Callable[[object], Awaitable[None]] | None = None
         self._seen_ids: dict[str, int] = {}  # tool_call_id -> assigned_index
         self._next_index: int = 0
@@ -98,13 +99,15 @@ class ChatGPTToolCallNormalizer:
 
     async def __anext__(self) -> ModelResponseStream:
         try:
-            return await self._next_normalized()
+            chunk: Final = await self._next_normalized()
         except StopAsyncIteration:
-            await self._notify_end(None)
+            await self._notify_end(self._last_chunk)
             raise
         except BaseException as error:
             await self._notify_end(error)
             raise
+        self._last_chunk = chunk
+        return chunk
 
     async def _next_normalized(self) -> ModelResponseStream:
         while True:

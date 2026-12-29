@@ -307,6 +307,7 @@ def is_chatgpt_oauth_key(value: str | None) -> bool:
 class ChatGPTClientCredential:
     access_token: str
     account_id: str | None
+    max_concurrency: int | None = None
 
 
 def _header_value(headers: Mapping[str, str], name: str) -> str | None:

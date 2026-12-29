@@ -105,7 +105,7 @@ async def test_reauthorization_rejects_other_subscription_and_preserves_manual_p
     table: Final = AsyncMock()
     db: Final = Accounts(table, AsyncMock())
     ref: Final = reference(original)
-    paused: Final = original.model_copy(update={"paused": True})
+    paused: Final = original.model_copy(update={"paused": True, "max_concurrency": 3})
     table.find_first.return_value = SimpleNamespace(
         credential_name=ref, credential_b64=encrypt_value_helper(paused.model_dump_json())
     )
@@ -116,7 +116,7 @@ async def test_reauthorization_rejects_other_subscription_and_preserves_manual_p
     login: Final = original.model_copy(update={"refresh_token": "renewed"})
     assert await db.change("id", login=login)
     updated: Final = table.update_many.await_args.kwargs["data"]["credential_b64"]
-    assert decode_account(ref, updated) == login.model_copy(update={"paused": True})
+    assert decode_account(ref, updated) == login.model_copy(update={"paused": True, "max_concurrency": 3})
     table.find_first.return_value = SimpleNamespace(credential_name=ref, credential_b64=updated)
     with pytest.raises(ValueError, match="Paused"):
         await db.get(ref)
@@ -146,3 +146,23 @@ async def test_manual_pause_during_refresh_keeps_rotated_token_but_blocks_use(or
     latest: Final = decode_account(ref, table.update_many.await_args.kwargs["data"]["credential_b64"])
     assert latest.paused and latest.refresh_token == "rotated"
     assert table.update_many.await_args.kwargs["where"]["credential_b64"] == new.credential_b64
+
+
+@pytest.mark.asyncio
+async def test_limit_survives_reopening_an_account_and_can_be_cleared(original: Account) -> None:
+    ref: Final = reference(original)
+    row: Final = SimpleNamespace(credential_name=ref, credential_b64=encrypt_value_helper(original.model_dump_json()))
+    table: Final = AsyncMock()
+    table.find_first.return_value = row
+    table.update_many.return_value = 1
+    shared: Final = AsyncMock()
+    shared.read.return_value = ""
+    shared.replace.return_value = True
+    for maximum in (2, 4, None):
+        await Accounts(table, shared).set_limit("row", maximum)
+        update = table.update_many.await_args.kwargs
+        assert update["where"]["credential_b64"] == row.credential_b64
+        row.credential_b64 = update["data"]["credential_b64"]
+        account = await Accounts(table, shared).lookup("row")
+        assert decode_account(ref, account.credential_b64) == original.model_copy(update={"max_concurrency": maximum})
+    assert shared.replace.await_count == 3

@@ -21272,6 +21272,29 @@
     }
   },
   "codexAccounts": {
+    "capacity": {
+      "active": "In flight",
+      "lastHour": "Cache (1h)",
+      "missing": "No data",
+      "maximum": "Max concurrent requests",
+      "unlimited": "Unlimited",
+      "save": "Save limit",
+      "clear": "Clear limit",
+      "saved": "Saved",
+      "invalid": "Enter a positive whole number. Use Clear limit to remove the cap.",
+      "failed": "Could not confirm the new limit. Refresh and check the saved value.",
+      "scope": "Shared across all model groups and workers for this account. Lowering the limit lets current requests finish.",
+      "cache": "Prompt cache · All models",
+      "window": "Cache time window",
+      "window5": "5 min",
+      "window60": "1 hour",
+      "window1440": "24 hours",
+      "hit": "Token hit rate",
+      "read": "Cached tokens",
+      "uncached": "Uncached tokens",
+      "samples": "Samples",
+      "method": "Cached input tokens divided by total input tokens. Includes only successful upstream requests reporting both counts. Account totals refresh every 30 seconds."
+    },
     "traffic": {
       "trigger": "Concurrency",
       "title": "Concurrency by account",

@@ -17,6 +17,8 @@ from litellm.proxy.management_endpoints.codex_accounts.database import Accounts,
 from litellm.proxy.management_endpoints.codex_accounts.device import Account
 from litellm.proxy.management_endpoints.model_management_endpoints import delete_model
 from litellm.repositories.model_repository import ModelRepository
+from litellm.router_utils.pre_call_checks.chatgpt_cache import CacheMeter, CacheWindow
+from litellm.router_utils.pre_call_checks.chatgpt_capacity import Capacity
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, Snapshot
 
 if TYPE_CHECKING:
@@ -41,6 +43,9 @@ class CodexAccountView(BaseModel):
     five_hour: CodexAllowance | None
     weekly: CodexAllowance | None
     status: Status
+    active_requests: int | None = None
+    max_concurrency: int | None = None
+    prompt_cache: tuple[CacheWindow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +139,16 @@ async def list_accounts(db: Accounts) -> tuple[CodexAccountView, ...]:
             return view(row.id, None, assigned, None)
         async with slots:
             snapshot: Final = await quota.status(ref, cached_only=account.paused or not assigned)
-        return view(row.id, account, assigned, snapshot)
+            active, cache = await asyncio.gather(
+                Capacity(db.store).active(ref), CacheMeter(db.store).report(ref), return_exceptions=True
+            )
+        return view(row.id, account, assigned, snapshot).model_copy(
+            update={
+                "active_requests": active if isinstance(active, int) else None,
+                "max_concurrency": account.max_concurrency,
+                "prompt_cache": cache if isinstance(cache, tuple) else (),
+            }
+        )
 
     return tuple(await asyncio.gather(*(describe(row) for row in rows)))
 

@@ -18,6 +18,8 @@ from litellm.proxy.management_endpoints.codex_accounts.database import reference
 from litellm.proxy.management_endpoints.codex_accounts.device import Account, CodexGroup
 from litellm.proxy.management_endpoints.codex_accounts.management import stored_param
 from litellm.proxy.management_endpoints.codex_accounts.routes import deployment_for, router
+from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
+from tests.unit.router_utils.pre_call_checks.test_chatgpt_quota import MemoryStore
 
 
 def test_group_bindings_use_one_credential_and_distinct_stable_ids() -> None:
@@ -58,8 +60,9 @@ async def test_non_admins_cannot_read_or_manage_codex_accounts(role: LitellmUser
             bind: Final = await client.post(
                 "/codex/accounts/test/groups", json={"model_name": "second", "model": "chatgpt/second"}
             )
+            limit: Final = await client.put("/codex/accounts/test/concurrency", json={"max_concurrency": 1})
             delete: Final = await client.delete("/codex/accounts/test")
-    for response in (listing, start, poll, rows, stats, pause, login, bind, delete):
+    for response in (listing, start, poll, rows, stats, pause, login, bind, limit, delete):
         assert response.status_code == 403
 
 
@@ -90,11 +93,19 @@ def _group_client(
         written: Final = tuple(LiteLLM_ProxyModelTable(**call.kwargs["data"]) for call in create.await_args_list)
         return [*models, *written]
 
+    async def change(*, where: Mapping[str, str], data: Mapping[str, str]) -> int:
+        if where["id"] != row.id or where["credential_b64"] != row.credential_b64:
+            return 0
+        row.credential_b64 = data["credential_b64"]
+        return 1
+
     writer: Final = SimpleNamespace(
         litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(side_effect=read_models), create=create),
         litellm_credentialstable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
         litellm_userprovidercredentials=SimpleNamespace(
-            find_first=AsyncMock(side_effect=lambda *, where: row if where["id"] == row.id else None)
+            find_first=AsyncMock(side_effect=lambda *, where: row if where["id"] == row.id else None),
+            find_many=AsyncMock(return_value=[row]),
+            update_many=change,
         ),
     )
     db: Final = SimpleNamespace(writer_db=writer, db=writer, get_generic_data=AsyncMock(return_value=None))
@@ -240,3 +251,33 @@ async def test_binding_uses_fresh_database_prices_and_keeps_config_only_groups(
     saved: Final = create.await_args.kwargs["data"]
     assert json.loads(saved["model_info"])["base_model"] == ("upstream" if from_database else "custom-base")
     assert json.loads(saved["litellm_params"])["input_cost_per_token"] == (2e-6 if from_database else 1e-6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "3", True])
+async def test_limit_rejects_invalid_or_coerced_numbers(
+    monkeypatch: pytest.MonkeyPatch, subscription: Account, bad: object
+) -> None:
+    async with _group_client(monkeypatch, subscription, (), AsyncMock()) as client:
+        response: Final = await client.put("/codex/accounts/row/concurrency", json={"max_concurrency": bad})
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_admin_reads_updated_limits_after_each_change_and_keeps_pause_setting(
+    monkeypatch: pytest.MonkeyPatch, subscription: Account
+) -> None:
+    monkeypatch.setattr(SharedQuotaStore, "postgres", MemoryStore())
+    async with _group_client(monkeypatch, subscription, (), AsyncMock()) as client:
+        for maximum in (2, 3, None):
+            result = await client.put("/codex/accounts/row/concurrency", json={"max_concurrency": maximum})
+            assert result.status_code == 204
+            invalid = await client.put("/codex/accounts/row/concurrency", json={"max_concurrency": -1})
+            assert invalid.status_code == 422
+            listing = await client.get("/codex/accounts")
+            assert listing.status_code == 200
+            account = listing.json()[0]
+            assert account["status"] == "paused"
+            assert account["max_concurrency"] == maximum and account["active_requests"] == 0
+            assert [w["minutes"] for w in account["prompt_cache"]] == [5, 60, 1440]
+            assert subscription.refresh_token not in listing.text

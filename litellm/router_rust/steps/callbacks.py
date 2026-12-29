@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.router_utils.pre_call_checks.chatgpt_capacity import Admission
     from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
     from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
@@ -902,7 +903,12 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
+        self,
+        step: Mapping[str, object],
+        request: Mapping[str, object],
+        messages: object,
+        input: object,
+        admission: "Admission | None" = None,
     ) -> tuple[object, BaseException | None]:
         """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
         filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
@@ -928,6 +934,7 @@ class RustOptionalChecks:
                     tuple(d for item in remaining if (d := as_str_mapping(item)) is not None),
                     narrowed,
                     preferred,
+                    admission,
                 )
                 if quota is not None
                 else (frozenset[str](), preferred)

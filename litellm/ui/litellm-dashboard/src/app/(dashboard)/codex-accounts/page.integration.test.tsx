@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
@@ -59,6 +59,56 @@ describe("Codex account management", () => {
       ["PATCH", "/codex/accounts/row-1", { paused: true }],
       ["PATCH", "/codex/accounts/row-1", { paused: false }],
     ]);
+  });
+
+  it("edits and clears an account cap and shows token-weighted cache windows", async () => {
+    const user = userEvent.setup();
+    let maximum: number | null = 2;
+    const writes: unknown[] = [];
+    const windows = [
+      { minutes: 5, samples: 0, input_tokens: 0, cached_tokens: 0 },
+      { minutes: 60, samples: 2, input_tokens: 1000, cached_tokens: 800 },
+      { minutes: 1440, samples: 3, input_tokens: 1200, cached_tokens: 800 },
+    ];
+    vi.stubGlobal("fetch", async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/codex/accounts") {
+        return Response.json([{ ...account, active_requests: 1, max_concurrency: maximum, prompt_cache: windows }]);
+      }
+      if (path !== "/codex/accounts/row-1/concurrency") return new Response(null, { status: 404 });
+      if (request.method === "PUT") {
+        const body = await request.json();
+        writes.push(body);
+        maximum = body.max_concurrency;
+        return new Response(null, { status: 204 });
+      }
+      const report = { active: 1, peak: 1, models: [], levels: [] };
+      return Response.json(report);
+    });
+    renderWithProviders(<CodexAccountsPage />);
+    expect(await screen.findByText("1 / 2")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Concurrency" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText("80%")).toBeInTheDocument();
+    expect(dialog.getByText("200")).toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "5 min" }));
+    expect(dialog.getByText("No data")).toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "24 hours" }));
+    expect(dialog.getByText("66.7%")).toBeInTheDocument();
+    const input = dialog.getByRole("textbox", { name: "Max concurrent requests" });
+    const save = dialog.getByRole("button", { name: "Save limit" });
+    for (const invalid of ["0", "-1", "1.2"]) {
+      await user.clear(input);
+      await user.type(input, invalid);
+      expect(save).toBeDisabled();
+    }
+    await user.clear(input);
+    await user.type(input, "4");
+    await user.click(save);
+    await waitFor(() => expect(input).toHaveValue("4"));
+    await user.click(dialog.getByRole("button", { name: "Clear limit" }));
+    await waitFor(() => expect(input).toHaveValue(""));
+    expect(writes).toEqual([{ max_concurrency: 4 }, { max_concurrency: null }]);
   });
 
   it("loads concurrency on demand and filters account outcomes by upstream", async () => {

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict
 from litellm._logging import verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError, RateLimitError, Timeout, is_stream_ttft_expiry
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.router_utils.pre_call_checks.chatgpt_cache import CacheMeter
 from litellm.router_utils.pre_call_checks.chatgpt_store import Store
 
 _HISTORY: Final = 500
@@ -188,6 +189,8 @@ class ConcurrencyMeter:
 @dataclass(frozen=True, slots=True)
 class MeasuredAttempt:
     callbacks: tuple[Callable[[Outcome], Awaitable[None]], ...]
+    cache: CacheMeter | None = None
+    ref: str = ""
 
     def watch_chat_stream(self, response: object) -> bool:
         from litellm.llms.chatgpt.chat.streaming_utils import ChatGPTToolCallNormalizer
@@ -201,6 +204,8 @@ class MeasuredAttempt:
         outcome: Final[Outcome] = "cached" if cached else _outcome(result)
         for callback in self.callbacks:
             await callback(outcome)
+        if self.cache and outcome == "ok":
+            await self.cache.record(self.ref, result)
 
 
 @dataclass(frozen=True, slots=True)

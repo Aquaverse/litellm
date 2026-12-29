@@ -18,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cva.config";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
+import { CapacityPanel } from "./CodexCapacity";
 import { summarizeConcurrency } from "./concurrency";
 
 type Account = components["schemas"]["CodexAccountView"];
@@ -154,6 +155,7 @@ function ConcurrencyPanel({ account }: { account: Account }) {
           {t("description", { name: account.email || account.id.slice(0, 8) })}
         </DialogDescription>
       </DialogHeader>
+      <CapacityPanel account={account} />
       <div className="flex items-center justify-between gap-3">
         <Select value={model} onValueChange={(value) => setModel(value ?? "")}>
           <SelectTrigger aria-label={t("model")} className="min-w-0 max-w-full">

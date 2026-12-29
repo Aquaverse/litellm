@@ -3245,6 +3245,9 @@ class RustCore(
             driver.close_route_phase()
             await driver.discard_pending_pod_stream()
             raise
+        finally:
+            if driver.codex_admission:
+                await driver.codex_admission.release()
 
     async def _run_steps(
         self, driver: "_Driver", call: "RouterCall[_CallSteps]"
@@ -4956,6 +4959,9 @@ class _Driver:
         self._passthrough: Final = passthrough
         self._plan: Final = plan
         self._op: Final = plan.endpoint
+        self.codex_admission: Final = (
+            core.chatgpt_quota.admission(self._op) if core.chatgpt_quota and not sync else None
+        )
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
@@ -5953,6 +5959,8 @@ class _Driver:
             try:
                 return await self._routed_attempt(resolved, attempt, lease)
             finally:
+                if self.codex_admission:
+                    await self.codex_admission.release()
                 if lease is not None and not lease.transferred:
                     await lease.aclose()
 
@@ -6155,7 +6163,7 @@ class _Driver:
                 in_call = True  # rebind-ok: see above
                 if quota is not None:
                     measurement = await quota.measure(  # rebind-ok: admission starts this attempt
-                        deployment, self._request, self._op, attempt.attempt_id
+                        deployment, self._request, self._op, attempt.attempt_id, self.codex_admission
                     )
                 first_output: Final = first_output_deadline(self._op, self._request, call.kwargs)
                 pending: Final[object] = (
@@ -6326,7 +6334,9 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+                step, request, messages, input, self.codex_admission
+            )
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)

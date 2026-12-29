@@ -3341,7 +3341,8 @@ export interface paths {
         };
         /** Codex Concurrency */
         get: operations["codex_concurrency_codex_accounts__account_id__concurrency_get"];
-        put?: never;
+        /** Set Codex Limit */
+        put: operations["set_codex_limit_codex_accounts__account_id__concurrency_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -33212,6 +33213,17 @@ export interface components {
              */
             uncached_input_tokens: number;
         };
+        /** CacheWindow */
+        CacheWindow: {
+            /** Cached Tokens */
+            cached_tokens: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Minutes */
+            minutes: number;
+            /** Samples */
+            samples: number;
+        };
         /** CacheWriteTokensDetails */
         CacheWriteTokensDetails: {
             /** Ttl 12H Tokens */
@@ -34391,6 +34403,8 @@ export interface components {
         };
         /** CodexAccountView */
         CodexAccountView: {
+            /** Active Requests */
+            active_requests?: number | null;
             /**
              * Deployment Ids
              * @default []
@@ -34403,6 +34417,13 @@ export interface components {
             groups: string[];
             /** Id */
             id: string;
+            /** Max Concurrency */
+            max_concurrency?: number | null;
+            /**
+             * Prompt Cache
+             * @default []
+             */
+            prompt_cache: components["schemas"]["CacheWindow"][];
             /**
              * Status
              * @enum {string}
@@ -34464,6 +34485,11 @@ export interface components {
             model: string;
             /** Model Name */
             model_name: string;
+        };
+        /** CodexLimit */
+        CodexLimit: {
+            /** Max Concurrency */
+            max_concurrency: number | null;
         };
         /** CodexLogin */
         CodexLogin: {
@@ -65849,6 +65875,39 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CodexConcurrency"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_codex_limit_codex_accounts__account_id__concurrency_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexLimit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator, get_chatgpt_auth_file
@@ -251,6 +251,16 @@ async def poll_codex_login(login: CodexLogin, ctx: Annotated[_Context, Depends(_
         raise
     except Exception:  # noqa: BLE001  # never include tokens, validation input or filesystem paths in errors
         raise HTTPException(502, "Cannot complete login. Check the login service and database.") from None
+
+
+class CodexLimit(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    max_concurrency: PositiveInt | None
+
+
+@router.put("/{account_id}/concurrency", status_code=204)
+async def set_codex_limit(account_id: str, state: CodexLimit, ctx: Annotated[_Context, Depends(_context)]) -> None:
+    await accounts().set_limit(account_id, state.max_concurrency)
 
 
 class CodexPause(BaseModel):

@@ -86,6 +86,7 @@ class Account(BaseModel):
     account_id: str
     expires_at: int
     paused: bool = False
+    max_concurrency: int | None = Field(default=None, gt=0, strict=True)
 
 
 async def _exchange(code: _DeviceCode) -> Account | None:
@@ -134,6 +135,7 @@ def _account(body: bytes, previous: Account | None = None) -> Account:
         id_token=tokens.id_token,
         account_id=account_id,
         expires_at=expires,
+        max_concurrency=previous.max_concurrency if previous else None,
     )
 
 

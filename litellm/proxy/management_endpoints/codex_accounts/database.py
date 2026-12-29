@@ -17,6 +17,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helpe
 from litellm.proxy.management_endpoints.codex_accounts.device import Account, renew
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.router_utils.pre_call_checks.chatgpt_capacity import Capacity
 from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore, Store
 
 if TYPE_CHECKING:
@@ -75,7 +76,9 @@ class Accounts:
         except ValueError:
             raise HTTPException(409, "Stored credentials are unreadable. Check the gateway encryption key.") from None
         disabled: Final = current.paused if paused is None else paused
-        updated: Final = (login or current).model_copy(update={"paused": disabled})
+        updated: Final = (login or current).model_copy(
+            update={"paused": disabled, "max_concurrency": current.max_concurrency}
+        )
         changed: Final = await self.table.update_many(
             where={**_key(ref), "id": row_id, "credential_b64": row.credential_b64},
             data={"credential_b64": encrypt_value_helper(updated.model_dump_json())},
@@ -83,6 +86,25 @@ class Accounts:
         if not changed:
             raise HTTPException(409, "This account changed. Refresh and try again.")
         return disabled
+
+    async def set_limit(self, row_id: str, maximum: int | None) -> None:
+        row: Final = await self.lookup(row_id)
+        ref: Final = row.credential_name
+        try:
+            current: Final = decode_account(ref, row.credential_b64)
+        except ValueError:
+            raise HTTPException(409, "Stored credentials are unreadable.") from None
+        updated: Final = current.model_copy(update={"max_concurrency": maximum})
+        changed: Final = await self.table.update_many(
+            where={**_key(ref), "id": row_id, "credential_b64": row.credential_b64},
+            data={"credential_b64": encrypt_value_helper(updated.model_dump_json())},
+        )
+        if not changed:
+            raise HTTPException(409, "This account changed. Refresh and try again.")
+        try:
+            await Capacity(self.store).invalidate(ref)
+        except Exception:  # noqa: BLE001  # hide store and credential errors at the proxy boundary
+            raise HTTPException(503, "Limit saved. Shared capacity unavailable. Refresh to verify.") from None
 
     async def remove(self, row_id: str, ref: str) -> None:
         row: Final = await self.lookup(row_id)
@@ -135,13 +157,13 @@ class Accounts:
         )
         if updated:
             return renewed
-        # If only the pause flag changed, keep the rotated refresh token without resuming routing.
+        # Keep rotated tokens when only the pause setting or concurrency limit changed during refresh.
         latest, ciphertext = await self._stored(ref)
-        if latest.model_copy(update={"paused": False}) != current:
+        if latest.model_copy(update={"paused": False, "max_concurrency": current.max_concurrency}) != current:
             if latest.paused:
                 raise ValueError("Paused Codex subscription")
             return latest
-        merged: Final = renewed.model_copy(update={"paused": latest.paused})
+        merged: Final = renewed.model_copy(update={"paused": latest.paused, "max_concurrency": latest.max_concurrency})
         await self.table.update_many(
             where={**_key(ref), "credential_b64": ciphertext},
             data={"credential_b64": encrypt_value_helper(merged.model_dump_json())},
@@ -180,4 +202,6 @@ def accounts() -> Accounts:
 
 async def resolve(ref: str) -> ChatGPTClientCredential:
     account: Final = await accounts().get(ref)
-    return ChatGPTClientCredential(access_token=account.access_token, account_id=account.account_id)
+    return ChatGPTClientCredential(
+        access_token=account.access_token, account_id=account.account_id, max_concurrency=account.max_concurrency
+    )

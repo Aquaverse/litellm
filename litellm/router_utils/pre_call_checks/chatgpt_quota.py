@@ -25,6 +25,8 @@ from litellm.llms.chatgpt.common_utils import (
 )
 from litellm.llms.chatgpt.quota import Limits, fetch_limits, fetch_usage, response_headers
 from litellm.router_utils.pre_call_checks.chatgpt_affinity import CodexSession
+from litellm.router_utils.pre_call_checks.chatgpt_cache import CacheMeter
+from litellm.router_utils.pre_call_checks.chatgpt_capacity import Admission, Capacity, full
 from litellm.router_utils.pre_call_checks.chatgpt_concurrency import ConcurrencyMeter, MeasuredAttempt
 from litellm.router_utils.pre_call_checks.chatgpt_store import RedisQuotaStore, Store
 
@@ -98,8 +100,18 @@ class ChatGPTQuota:
             "custom_llm_provider": "chatgpt",
         }
 
+    def admission(self, op: str) -> Admission | None:
+        return (
+            Admission(Capacity(self.store, self.clock), self._account) if op in ("acompletion", "aresponses") else None
+        )
+
     async def measure(
-        self, deployment: Mapping[str, object], request: Mapping[str, object], op: str, ticket: str
+        self,
+        deployment: Mapping[str, object],
+        request: Mapping[str, object],
+        op: str,
+        ticket: str,
+        admission: Admission | None = None,
     ) -> MeasuredAttempt | None:
         if op not in ("acompletion", "aresponses"):
             return None
@@ -111,15 +123,24 @@ class ChatGPTQuota:
         session: Final = CodexSession.for_request(self.store, str(group or ""), request, self.affinity_ttl)
         pin: Final = await session.attempt(str(identifier)) if session and identifier else None
         model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        managed: Final = ref.startswith("db://codex/")
+        if managed and admission and not await admission.reserve(ref, str(group)):
+            raise full(str(group))
         measured: Final = (
-            await ConcurrencyMeter(self.store, self.clock).start(ref, str(model), ticket)
-            if ref.startswith("db://codex/")
-            else None
+            await ConcurrencyMeter(self.store, self.clock).start(ref, str(model), ticket) if managed else None
         )
-        if pin is None:
-            return measured
-        callbacks: Final = measured.callbacks if measured else ()
-        return MeasuredAttempt((*callbacks, pin.finish))
+        permit: Final = admission.transfer() if managed and admission else None
+        if not measured and not pin and not permit:
+            return None
+        return MeasuredAttempt(
+            (
+                *((permit.finish,) if permit else ()),
+                *(measured.callbacks if measured else ()),
+                *((pin.finish,) if pin else ()),
+            ),
+            cache=CacheMeter(self.store, self.clock) if managed else None,
+            ref=ref,
+        )
 
     async def _fetch(self, path: str) -> Limits | None:
         if not path.startswith("db://codex/"):
@@ -197,6 +218,7 @@ class ChatGPTQuota:
         deployments: Sequence[Mapping[str, object]],
         request: Mapping[str, object],
         preferred: str | None,
+        admission: Admission | None = None,
     ) -> tuple[frozenset[str], str | None]:
         paths: Final = {
             str((as_str_mapping(d.get("model_info")) or {}).get("id")): path
@@ -221,18 +243,32 @@ class ChatGPTQuota:
                 model,
                 headers={"retry-after": str(max(1, wait))},
             )
-        if len(paths) != len(deployments) or (preferred and preferred not in excluded):
+        if len(paths) != len(deployments):
             return excluded, preferred
         if request.get("_target_order") is not None or any(
             (as_str_mapping(d.get("litellm_params")) or {}).get("order") is not None for d in deployments
         ):
-            return excluded, None
+            return excluded, preferred if preferred not in excluded else None
         failed: Final = deployment_ids_failed_in_request(request)
         eligible: Final = {name: weight for name, weight in weights.items() if weight > 0 and name not in failed}
         session: Final = CodexSession.for_request(self.store, model, request, self.affinity_ttl)
-        if session and eligible:
-            return excluded, await session.choose(eligible, self._pick)
-        return excluded, self._pick(eligible)
+        adjusted: Final = await Capacity(self.store, self.clock).weights(eligible, paths, model)
+        busy: Final[set[str]] = set()  # mutable-ok: exclude all deployments of a full account in this pick
+        while remaining := {k: v for k, v in adjusted.items() if k not in busy}:
+            if preferred in remaining:
+                choice = preferred
+            elif session:
+                choice = await session.choose(remaining, self._pick)
+            else:
+                choice = self._pick(remaining)
+            if choice is None or admission is None or not paths[choice].startswith("db://codex/"):
+                return excluded | busy, choice
+            if await admission.reserve(paths[choice], model):
+                return excluded | busy, choice
+            busy.update(name for name, path in paths.items() if path == paths[choice])
+        if busy:
+            raise full(model)
+        return excluded, None
 
     def _pick(self, weights: Mapping[str, float]) -> str | None:
         ticket: Final = self.draw() * sum(weights.values())
