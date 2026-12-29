@@ -1102,6 +1102,34 @@ def test_opted_in_chinese_mail_request_round_trips_only_the_contact_details(spac
     assert restore_sensitive_text(reply, result.restore) == f"收件人是 **{email}**，联系电话是 {phone}。"
 
 
+def test_chinese_followup_keeps_the_instruction_out_of_the_recipient_and_notice() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    first: Final = "first@example.org"
+    second: Final = "Vivian@example.org"
+    messages: Final = (
+        Message(role="user", content=f"写一封邮件给{first}"),
+        Message(role="assistant", content=f"收件人：{first}"),
+        Message(role="user", content=f"让他通知{second}，一同参加"),
+    )
+    result, sent, _ = protect_chat(
+        messages,
+        None,
+        ("body",) * 3,
+        Privacy(),
+        Preferences(body_opt_in=True),
+        metadata={"pii_show_replacements": True},
+    )
+    assert tuple(result.restore.values()) == (first, second)
+    original, added = result.restore
+    assert sent[-1].content == f"让他通知{added}，一同参加"
+    assert result.privacy_notice == {
+        "replacements": [{"source": "body", "type": "EMAIL", "original": second, "surrogate": added}]
+    }
+    assert restore_sensitive_text(f"收件人：{original}、{added}", result.restore) == f"收件人：{first}、{second}"
+
+
 def test_overlapping_term_cannot_survive_in_the_domain_of_an_email_alias() -> None:
     policy: Final = Privacy(scope="all", keywords=(Keyword(term="example.org", rule_id="domain"),))
     result: Final = protect((("body", "one@example.org"),), policy, Preferences())
@@ -1746,6 +1774,11 @@ def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
         ("请将报告发到qa@example.org。", "请将报告发到[REDACTED]。"),
         ("邮箱地址info@example.org", "邮箱地址[REDACTED]"),
         ("请登录reader@gmail.com", "请登录[REDACTED]"),
+        ("麻烦转达_v.lee+qa@example.org明天参会", "麻烦转达[REDACTED]明天参会"),
+        ("请在下午3点提醒12345@example.org", "请在下午3点提醒[REDACTED]"),
+        ("给qa@example.org再通知v.lee@example.net", "给[REDACTED]再通知[REDACTED]"),
+        ("转告qa@例子.com再提醒v.lee@example.net", "转告[REDACTED]再提醒[REDACTED]"),
+        ("邮箱：用户@例子.com，müller@example.org", "邮箱：[REDACTED]，[REDACTED]"),
         ("发给a@example.org和b@example.org。", "发给[REDACTED]和[REDACTED]。"),
         ("a@team.example.org与b.qa+tag@example.org或c@example.org", "[REDACTED]与[REDACTED]或[REDACTED]"),
         ("a@example.org 以及_b@example.org", "[REDACTED] 以及[REDACTED]"),
@@ -2624,6 +2657,21 @@ _CONTACT_SEPARATORS: Final = (
     + (" and ", " or ", ", and ", "; and ")
     + _CHINESE_JOINS
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "email"),
+    (
+        ("邮箱：{}。", "用户+work@example.org"),
+        ("邮箱：{}。", "用户.lee@example.org"),
+        ("邮箱：{}。", "team@sub.dept.例子.com"),
+        ("收件人：<{}>", "用户123@example.org"),
+        ("转告{}明天参会", "v.lee+qa@example.org"),
+    ),
+)
+async def test_mailbox_boundaries_survive_streaming_replies(template: str, email: str) -> None:
+    await _assert_recipient_round_trip(template, (email,))
 
 
 @pytest.mark.asyncio

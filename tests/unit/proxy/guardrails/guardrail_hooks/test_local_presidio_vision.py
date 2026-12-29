@@ -107,6 +107,19 @@ def test_managed_image_preserves_masked_mobile_but_replaces_clear_number(masked:
     assert result.texts == (f"{masked}\n{entry['surrogate']}",)
 
 
+def test_visual_email_preserves_chinese_text_outside_the_mailbox() -> None:
+    email: Final = "alex@example.org"
+    text: Final = f"请转告{email}"
+    result: Final = protect(
+        (("attachment", text),),
+        Privacy(scope="attachments"),
+        Preferences(),
+        context=ScanContext(visual={0: ((0, len(text), "EMAIL_ADDRESS", 1.0),)}),
+    )
+    assert tuple(result.restore.values()) == (email,)
+    assert result.edits == (((text.index(email), len(text), next(iter(result.restore))),),)
+
+
 def test_managed_image_masked_mobile_still_respects_explicit_block() -> None:
     masked: Final = "138****0000"
     result: Final = protect(
