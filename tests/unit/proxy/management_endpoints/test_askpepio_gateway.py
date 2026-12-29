@@ -189,6 +189,46 @@ def test_router_group_prices_distinguish_free_missing_and_multiple_deployments(m
     assert router_model("absent", fx).rate is None
 
 
+@pytest.mark.asyncio
+async def test_subscription_catalog_uses_upstream_api_prices_without_pricing_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import router_model, router_models
+
+    model: Final = "gpt-6.3-astra"
+    router: Final = Router(
+        model_list=[
+            {"model_name": "subscription", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "api", "litellm_params": {"model": f"openai/{model}"}},
+            {"model_name": f"custom/{model}", "litellm_params": {"model": "chatgpt/unknown-test-model"}},
+            {"model_name": "pool", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "pool", "litellm_params": {"model": "chatgpt/gpt-6-luna"}},
+            {"model_name": "mixed", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "mixed", "litellm_params": {"model": f"openai/{model}"}},
+            {
+                "model_name": "free",
+                "litellm_params": {"model": "chatgpt/gpt-6-luna"},
+                "model_info": {"input_cost_per_token": 0, "output_cost_per_token": 0},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    fx: Final = Decimal("6.85")
+    subscription, api, unknown, pool, mixed, free = await router_models(
+        ("subscription", "api", f"custom/{model}", "pool", "mixed", "free"), fx
+    )
+    reference: Final = subscription.reference_rate
+    assert reference is not None and api.rate is not None
+    assert (reference.input_price, reference.output_price) == (api.rate.input_price, api.rate.output_price)
+    assert subscription.rate is None and router_model("subscription", fx).rate is None
+    assert all(item.reference_rate is None for item in (api, unknown, pool, mixed, free))
+    assert free.rate is not None and free.rate.price(100, 100) == 0
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity", "invalid", "0.0000001"])
 def test_invalid_conversion_is_not_silently_applied(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.management_endpoints.askpepio.gateway_providers import usd_cny_rate

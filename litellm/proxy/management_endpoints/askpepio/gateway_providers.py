@@ -11,7 +11,8 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, finite_cost
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.proxy.auth.model_checks import run_model_listing
 
 from .gateway_policy import Contract, ModelRule, Rate
@@ -118,12 +119,22 @@ class Providers(Contract):
         )
 
 
+class ReferenceRate(Contract):
+    input_price: Decimal
+    output_price: Decimal
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class RouterModel(Contract):
     model: str
     providers: tuple[str, ...] = ()
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     rate: Rate | None = None
+    reference_rate: ReferenceRate | None = Field(default=None, exclude_if=_is_none)
     variable_price: bool = False
 
 
@@ -132,7 +143,31 @@ def _per_million(cost: float, fx: Decimal) -> Decimal:
 
 
 async def router_models(names: tuple[str, ...], fx: Decimal) -> tuple[RouterModel, ...]:
-    return await run_model_listing(lambda: tuple(router_model(name, fx) for name in names))
+    return await run_model_listing(lambda: tuple(_catalog_model(name, fx) for name in names))
+
+
+def _catalog_model(name: str, fx: Decimal) -> RouterModel:
+    model: Final = router_model(name, fx)
+    if model.rate is not None or model.providers != ("chatgpt",):
+        return model
+    router: Final = live_router()
+    if not router:
+        return model
+    upstreams: Final = frozenset(router.registry().resolve(name, kind="upstreams"))
+    if len(upstreams) != 1:
+        return model
+    upstream, provider = next(iter(upstreams))
+    if provider != "chatgpt":
+        return model
+    api_model: Final = GetModelCostMap.loaded_model_cost_map().get(upstream.removeprefix("chatgpt/"))
+    if not api_model or api_model.get("litellm_provider") != "openai":
+        return model
+    prompt: Final = finite_cost(api_model.get("input_cost_per_token"))
+    completion: Final = finite_cost(api_model.get("output_cost_per_token"))
+    if prompt is None or completion is None or min(prompt, completion) < 0:
+        return model
+    reference: Final = ReferenceRate(input_price=_per_million(prompt, fx), output_price=_per_million(completion, fx))
+    return model.model_copy(update={"reference_rate": reference})
 
 
 def router_model(name: str, fx: Decimal) -> RouterModel:
