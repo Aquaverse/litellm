@@ -160,7 +160,8 @@ PHONE_PATTERN: Final = PatternSpec(
     score=1.0,
 )
 # A copied address can wrap once after @. Never join blank lines or separate input fields.
-EMAIL_AT: Final = r"@(?:[ \t]*\r?\n[ \t]*)?"
+_HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+EMAIL_AT: Final = rf"@(?:{_HSPACE}*\r?\n{_HSPACE}*)?"
 
 
 def canonical_email(value: str) -> str:

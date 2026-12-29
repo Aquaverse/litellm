@@ -1470,7 +1470,7 @@ def _text_file(text: str) -> Mapping[str, object]:
     return {"type": "file", "file": {"filename": "note.txt", "file_data": base64.b64encode(text.encode()).decode()}}
 
 
-@pytest.mark.parametrize("fold", ["\n", " \r\n\t"])
+@pytest.mark.parametrize("fold", ["\n", " \r\n\t", "\u00a0\n\t", "\u202f\r\n\u3000"])
 @pytest.mark.parametrize("swap", [True, False])
 def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap: bool) -> None:
     email: Final = "shift08@example.invalid"
@@ -1496,10 +1496,11 @@ def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap:
 
 
 def test_email_wrap_is_local_to_one_field_and_obeys_mandatory_blocks() -> None:
-    text: Final = "order@\n\nexample.invalid\ncontact@\nStatus=review\nnext@"
+    text: Final = "order@\n\u00a0\nexample.invalid\ncontact@\nStatus=review\nnext@"
     parts: Final[tuple[tuple[Source, str], ...]] = (("body", text), ("attachment", "example.invalid"))
     assert protect(parts, Privacy(scope="all"), Preferences()).texts == (text, "example.invalid")
-    blocked: Final = protect((("body", "user@\nexample.invalid"),), Privacy(rules={"EMAIL": "block"}), Preferences())
+    body: Final = "user@\u00a0\nexample.invalid"
+    blocked: Final = protect((("body", body),), Privacy(rules={"EMAIL": "block"}), Preferences())
     assert blocked.blocked and not blocked.restore
 
 
@@ -1840,6 +1841,40 @@ async def test_checked_reply_uses_only_one_unambiguous_business_quantity(facts: 
     )
     await _assert_checked_reply(request(text), "不可见", "不可见", "length")
     await _assert_checked_reply(request(text), "无法处理", "无法处理")
+
+
+@pytest.mark.asyncio
+async def test_quantity_after_tool_results_uses_only_the_current_direct_question() -> None:
+    prompt: Final = "售后单 B82 计划更换 37 套。无联系方式。只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    function: Final = {"name": "lookup", "arguments": "{}"}
+    exchange: Final = [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function", "function": function}]},
+        {"role": "tool", "tool_call_id": "one", "content": "20 台。" + prompt},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "two", "type": "function", "function": function}]},
+        {"role": "tool", "tool_call_id": "two", "content": "No accounts available"},
+    ]
+
+    def request(text: str) -> gateway_runtime.Managed:
+        wire: Final = {
+            "model": "demo",
+            "messages": [{"role": "user", "content": text}, *exchange],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }
+        return _check_request(_checked_wire(Privacy(scope="all"), wire))
+
+    answer: Final = "未找到记录，请提供系统入口。"
+    expected: Final = "数量：37 套\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见"
+    managed: Final = request(prompt)
+    await _assert_checked_reply(managed, answer, expected)
+    await _assert_checked_reply(managed, "无法核实，未知字段将标为不可见。", expected)
+    await _assert_checked_reply(managed, answer, answer, "tool_calls")
+    await _assert_checked_reply(managed, answer, answer, "length")
+    await _assert_checked_reply(request("另有 14 套。" + prompt), answer, answer)
+    await _assert_checked_reply(request(prompt.replace("只写", "请查证")), answer, answer)
+    await _assert_checked_reply(request(prompt + "请用表格。"), answer, answer)
+    protected: Final = prompt.replace("无联系方式", "电话 202-555-0147，邮箱 a@example.invalid")
+    await _assert_checked_reply(request(protected), answer, expected)
+    await _assert_checked_reply(request("查询售后单。"), answer, answer)
 
 
 @pytest.mark.asyncio

@@ -36,6 +36,7 @@ class ReplyFields:
     phone_label: str = ""
     mail_label: str = ""
     unit: str = ""
+    after_tools: bool = False
 
     def validate(self, text: str) -> str:
         if not text.strip() or len(text) > MAX_REPLY_CHARS:
@@ -55,8 +56,10 @@ class ReplyFields:
             if re.fullmatch(rf"{self.quantity}\s*{self.unit}[，,、]不可见[，,、]不可见", text.strip()):
                 return text
             return f"数量：{self.quantity} {self.unit}\n电话：{UNAVAILABLE}\n邮箱：{UNAVAILABLE}"
-        if UNAVAILABLE not in text and not re.fullmatch(
-            rf"(?:数量[：:]?\s*)?{self.quantity}\s*{self.unit}?[。.]?", text.strip()
+        if (
+            not self.after_tools
+            and UNAVAILABLE not in text
+            and not re.fullmatch(rf"(?:数量[：:]?\s*)?{self.quantity}\s*{self.unit}?[。.]?", text.strip())
         ):
             return text
         if self.quantity in re.findall(r"(?<![A-Za-z0-9.+-])\d+(?![\d.])", text) and text.count(UNAVAILABLE) >= 2:
@@ -154,8 +157,14 @@ def requested_fields(text: str, aliases: tuple[str, ...], hidden: frozenset[str]
         return ReplyFields(unit=short[1])
     if "岗位" in text and (role := _notification_role(text.strip())):
         return ReplyFields(resolved=role)
+    return contact_fields(text, hidden)
+
+
+def contact_fields(text: str, hidden: frozenset[str], *, after_tools: bool = False) -> ReplyFields | None:
+    if len(text) > MAX_REPLY_CHARS:
+        return None
     if protected := _protected_fields(text, hidden):
-        return protected
+        return protected if not after_tools or protected.quantity else None
     columns: Final = _CHECK_COLUMNS.search(text)
     if (
         not columns
@@ -168,6 +177,13 @@ def requested_fields(text: str, aliases: tuple[str, ...], hidden: frozenset[str]
     quantities: Final = tuple(_QUANTITY.finditer(text))
     if len(quantities) != 1:
         return None
+    tabular: Final = "表格" in text or "|" in text
+    if after_tools and (tabular or not re.search(r"只(?:写|答|返回|输出)\s*$", text[: columns.start()])):
+        return None
     return ReplyFields(
-        quantity=quantities[0][1], unit=quantities[0][2], phone_label=columns["phone"], mail_label=columns["mail"]
+        quantity=quantities[0][1],
+        unit=quantities[0][2],
+        phone_label=columns["phone"],
+        mail_label=columns["mail"],
+        after_tools=after_tools,
     )

@@ -63,7 +63,7 @@ from .recognizers import (
     iter_execution_secret_candidates,
     remote_analysis_budget,
 )
-from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, requested_fields
+from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, contact_fields, requested_fields
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
 from .vision_pixels import compact
@@ -1390,9 +1390,8 @@ def _reply_fields(
     source, text = parts[index]
     if source != "body" or "<file " in text:
         return None
-    # Desktop may append another user-role runtime envelope. Only skip trailing
-    # messages whose validated provenance explicitly contains no user text.
-    if any(i > index and (i not in scan.users or scan.input_ranges.get(i) != ()) for i in scan.dialogue):
+    trailing: Final = frozenset(i for i in scan.dialogue if i > index)
+    if any(i not in scan.users or scan.input_ranges.get(i) != () for i in trailing - scan.completed_tool_turns):
         return None
     explicit: Final = scan.input_ranges.get(index)
     direct: Final = explicit if explicit is not None else direct_user_notice_ranges(text)
@@ -1416,6 +1415,8 @@ def _reply_fields(
     if first is None or last is None:
         return None
     question: Final = output[index][first:last].strip()
+    if trailing & scan.completed_tool_turns:
+        return contact_fields(question, hidden, after_tools=True)
     if "批次" in question and "箱数" in question:
         files: Final = scan.notice_users - current
         if len(files) > 1:
