@@ -24,6 +24,10 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     get_metadata_variable_name_from_kwargs,
 )
+from litellm.litellm_core_utils.served_output_texts import (
+    keep_provider_text_for_logging,
+    keeps_provider_text_for_logging,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.gateway_placeholders import managed_privacy_applied
 from litellm.types.guardrails import GuardrailEventHooks, Mode
@@ -54,6 +58,7 @@ from .image_redactor import (
     add_ocr_table_person_spans,
     apply_image_redactions,
     enforce_non_text_policy,
+    is_text_part,
     raise_blocked,
 )
 from .input_sources import session_choices
@@ -99,6 +104,7 @@ from .notices import (
 )
 from .pdf_processor import enforce_multimodal_admission, finalize_pdf_jobs, prepare_pdf_jobs
 from .protocol_adapter import (
+    ProtocolPayloadView,
     compute_payload_version,
     extract_protocol_payload,
     redact_and_verify_l4_secrets,
@@ -312,6 +318,43 @@ def _collect_high_risk_residuals(new_text: str, anonymizer: ConversationAnonymiz
         if any(not overlaps_ranges(m.start(), m.end(), meta_ranges) for m in re.finditer(re.escape(orig), new_text)):
             residual_high_risk.append(ent_type)
     return tuple(residual_high_risk)
+
+
+def _text_message(item: object) -> bool:
+    message: Final = as_str_mapping(item)
+    if message is None or message.keys() - {"role", "content", "type"} or message.get("type") not in (None, "message"):
+        return False
+    content: Final = message.get("content")
+    if isinstance(content, str):
+        return True
+    parts: Final = as_object_list(content)
+    return bool(parts) and all(
+        is_text_part(part) and (as_str_mapping(part) or {}).keys() <= {"type", "text"} for part in parts or ()
+    )
+
+
+def _can_log_protected_text(data: Mapping[str, object], view: ProtocolPayloadView) -> bool:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import should_store_prompts_and_responses_in_spend_logs
+
+    metadata: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
+    if not should_store_prompts_and_responses_in_spend_logs(metadata):
+        return False
+    if view.protocol not in {"chat", "anthropic_messages", "responses"} or not view.segments:
+        return False
+    if data.keys() & {"prompt", "instructions", "system", "extra_body", "requests", "input_file_jsonl", "jsonl"}:
+        return False
+    if not all(
+        seg.analyze and seg.setter is not None and not DESKTOP_FILE_RE.search(seg.text) for seg in view.segments
+    ):
+        return False
+    if snapshot_payload_texts(view.segments) != snapshot_payload_texts(view.all_segments):
+        return False
+    if "messages" in data and "input" in data:
+        return False
+    if view.protocol == "responses" and isinstance(data.get("input"), str):
+        return True
+    items: Final = as_object_list(data.get("input" if view.protocol == "responses" else "messages"))
+    return bool(items) and all(_text_message(item) for item in items or ())
 
 
 def _ensure_no_payload_logging_controls(data: dict[str, object]) -> None:  # mutable-ok: sets turn_off_message_logging
@@ -853,6 +896,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             has_external_model_provider=(self._model_provider is not None),
         )
         profile: Final = self._merge_profile_with_cache(kwargs)
+        if profile.no_retention or profile.allowed_raw_entities:
+            _ensure_no_payload_logging_controls(kwargs)
         evaluate_policy_intersection(kwargs, cfg, recipient_id=profile.recipient_id)
         if snap is not None and snap.effective_policy is not None:
             norm_recipient: Final = profile.recipient_id.strip().lower()
@@ -1022,6 +1067,19 @@ class LocalPresidioGuardrail(CustomGuardrail):
         ):
             return data
 
+        try:
+            return await self._protect_request(data, user_api_key_dict, cache, call_type)
+        except (Exception, asyncio.CancelledError):
+            _ensure_no_payload_logging_controls(data)
+            raise
+
+    async def _protect_request(
+        self,
+        data: dict[str, object],  # mutable-ok: masks the outbound request in place
+        user_api_key_dict: UserAPIKeyAuth | None,
+        cache: DualCache | None,
+        call_type: CallTypesLiteral,
+    ) -> dict[str, object]:  # mutable-ok: returns the request to the proxy hook
         t_total_start: Final = time.perf_counter()
         cfg: Final = self._config
         is_internal_call: Final = verify_internal_context_or_raise(data, cfg)
@@ -1034,12 +1092,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
             has_external_model_provider=(self._model_provider is not None),
         )
         managed: Final = managed_privacy_applied(data.get("litellm_call_id"))
-        suppress_payload: Final = (
-            constraints.no_retention if managed else not cfg.retain_business_payload_in_logs or cfg.attachment_vision
-        )
-        if suppress_payload:
-            _ensure_no_payload_logging_controls(data)
         if constraints.no_retention:
+            _ensure_no_payload_logging_controls(data)
             _ensure_no_retention_cache_controls(data)
 
         call_str: Final = str(call_type) if call_type else None
@@ -1054,6 +1108,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         opted_out: Final = choices == (False, False) or not self._pii_replace_enabled(data)
         bypass: Final = not policy.enabled and (managed or opted_out)
+        protected_only: Final = not managed and (
+            not cfg.retain_business_payload_in_logs or cfg.attachment_vision is not None
+        )
+        if protected_only and bypass:
+            _ensure_no_payload_logging_controls(data)
         if (managed and cfg.attachment_vision) or bypass:
             raw_msgs_bypass: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
             extra_redacted: Final = apply_mandatory_request_protection(raw_msgs_bypass, cfg) if raw_msgs_bypass else 0
@@ -1095,6 +1154,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
             raise_guardrail_blocked(L4IsolationFailure("Credential detected in extracted attachment"))
 
         view: Final = extract_protocol_payload(data, cfg, call_type=call_str)
+        if protected_only and not constraints.no_retention:
+            details: Final = getattr(data.get("litellm_logging_obj"), "model_call_details", None)
+            body_enabled: Final = choices is None or choices[0]
+            ordinary: Final = not (is_internal_call or policy.enabled or constraints.allowed_raw_entities)
+            eligible: Final = ordinary and body_enabled and _can_log_protected_text(data, view)
+            if eligible and is_str_keyed_dict(details):
+                keep_provider_text_for_logging(details)
+            else:
+                _ensure_no_payload_logging_controls(data)
         raw_session_key: Final = (
             "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
         )
@@ -1321,7 +1389,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
     ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger hook signature
         _ = call_type
         self._state_store.clear_inflight_snapshot(kwargs)
-        if not self._config.retain_business_payload_in_logs:
+        if not self._config.retain_business_payload_in_logs and not keeps_provider_text_for_logging(kwargs):
             _scrub_logging_payload(kwargs)
         return kwargs, result
 
@@ -1342,7 +1410,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
         try:
             async for chunk in response:
-                restored_chunk, finished = state.process_chunk(chunk)
+                restored_chunk, finished = state.process_chunk(detach_response(chunk))
                 if finished and not completed:
                     for tail_chunk in state.flush_remaining():
                         yield tail_chunk
@@ -1371,7 +1439,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         state, request_key = self._state_store.get_or_create_stream_state(request_data)
         if state is None:
             return response
-        restored_chunk, finished = state.process_chunk(response)
+        restored_chunk, finished = state.process_chunk(detach_response(response))
         if finished:
             self._state_store.complete_stream_state(request_key)
         return restored_chunk

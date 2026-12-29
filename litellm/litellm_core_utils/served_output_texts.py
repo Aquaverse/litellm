@@ -4,6 +4,7 @@ post-call guardrail rewrote rather than the provider response the proxy assemble
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from itertools import chain
 from typing import Final, Literal, NamedTuple
 
@@ -14,6 +15,12 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
+_KEEP_PROVIDER_TEXT: Final = "_keep_provider_text_for_logging"
+
+
+class _OutputSource(str, Enum):
+    PROVIDER = "provider"
+
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
@@ -190,8 +197,17 @@ def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, ServedChoiceText
     return _served_or_none(tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count)))
 
 
+def keeps_provider_text_for_logging(model_call_details: Mapping[str, object]) -> bool:
+    return model_call_details.get(_KEEP_PROVIDER_TEXT) is _OutputSource.PROVIDER
+
+
+def keep_provider_text_for_logging(model_call_details: dict[str, object]) -> None:  # mutable-ok: shared logging state
+    model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
+    model_call_details[_KEEP_PROVIDER_TEXT] = _OutputSource.PROVIDER  # rebind-ok: restoration is for the client only
+
+
 def record_served_output_texts(model_call_details: dict[str, object], texts: ServedTexts | None) -> None:
-    if texts is None:
+    if texts is None or keeps_provider_text_for_logging(model_call_details):
         return
     model_call_details[SERVED_OUTPUT_TEXTS_KEY] = texts  # rebind-ok: model_call_details is the shared kwargs bag
 

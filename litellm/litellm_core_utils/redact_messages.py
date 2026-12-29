@@ -274,7 +274,7 @@ _OBJECT_DICT: Final = TypeAdapter(dict[object, object])
 _Copied = TypeVar("_Copied")
 
 
-def _logged_copy(value: _Copied) -> _Copied:
+def copy_for_logging(value: _Copied) -> _Copied:
     try:
         return copy.deepcopy(value)
     except DEEPCOPY_REFUSALS:
@@ -330,7 +330,7 @@ def _redacted_streaming_response_copy(streaming_response: object) -> object:
     redacted_response: Final = (
         streaming_response
         if isinstance(streaming_response, litellm.ResponsesAPIResponse)
-        else _logged_copy(streaming_response)
+        else copy_for_logging(streaming_response)
     )
     return _redact_streaming_response(redacted_response)
 
@@ -1256,7 +1256,7 @@ def _redact_standard_logging_object(
     call_type: object = None,
     keep_mcp_tool_call: bool = False,
 ) -> dict[str, object]:
-    standard_logging_object: Final = _logged_copy(without_classifier_audit(payload))
+    standard_logging_object: Final = copy_for_logging(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
@@ -1550,7 +1550,7 @@ def perform_redaction(
         if not _is_redactable_response(result):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = _logged_copy(result)
+        _result: Final = copy_for_logging(result)
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):
             if hasattr(_result, "choices") and _result.choices is not None:
                 for choice in _result.choices:

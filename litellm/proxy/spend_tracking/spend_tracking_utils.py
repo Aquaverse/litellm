@@ -65,6 +65,7 @@ from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.litellm_core_utils.served_output_texts import keeps_provider_text_for_logging
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -697,6 +698,16 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
 
 
+def _protected_spend_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    request: Final = as_str_mapping(params.get("proxy_server_request"))
+    if request is None:
+        return params
+    body: Final = as_str_mapping(request.get("body")) or {}
+    # Only these fields were inspected. Caller metadata and extensions can repeat the original prompt.
+    protected: Final = {key: body[key] for key in ("messages", "input", "model", "stream") if key in body}
+    return {**params, "proxy_server_request": {**request, "body": protected}}
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -704,7 +715,12 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    call_kwargs: Final = kwargs if kwargs is not None else {}
+    params: Final = (
+        as_str_mapping(kwargs.get("litellm_params")) if kwargs and keeps_provider_text_for_logging(kwargs) else None
+    )
+    call_kwargs: Final = (
+        {**kwargs, "litellm_params": _protected_spend_params(params)} if kwargs and params else kwargs or {}
+    )
 
     if uses_spend_logs_ledger():
         return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
