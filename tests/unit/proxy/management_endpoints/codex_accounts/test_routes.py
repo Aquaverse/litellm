@@ -1,4 +1,6 @@
+import json
 import ssl
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
@@ -8,11 +10,13 @@ import pytest
 from fastapi import FastAPI
 
 from litellm import Router
+from litellm.models.model import LiteLLM_ProxyModelTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.management_endpoints.codex_accounts.database import reference
 from litellm.proxy.management_endpoints.codex_accounts.device import Account, CodexGroup
+from litellm.proxy.management_endpoints.codex_accounts.management import stored_param
 from litellm.proxy.management_endpoints.codex_accounts.routes import deployment_for, router
 
 
@@ -59,14 +63,10 @@ async def test_non_admins_cannot_read_or_manage_codex_accounts(role: LitellmUser
         assert response.status_code == 403
 
 
-@pytest.mark.asyncio
-async def test_add_model_checks_the_writer_before_router_sync_and_never_resumes_a_paused_account(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-
+@pytest.fixture
+def subscription(monkeypatch: pytest.MonkeyPatch) -> Account:
     monkeypatch.setenv("LITELLM_SALT_KEY", ssl.RAND_bytes(32).hex())
-    account: Final = Account(
+    return Account(
         account_id="workspace",
         access_token="access",
         id_token="identity",
@@ -74,32 +74,57 @@ async def test_add_model_checks_the_writer_before_router_sync_and_never_resumes_
         expires_at=1234,
         paused=True,
     )
+
+
+def _group_client(
+    monkeypatch: pytest.MonkeyPatch, account: Account, models: tuple[LiteLLM_ProxyModelTable, ...], create: AsyncMock
+) -> httpx.AsyncClient:
+    from litellm.proxy import proxy_server
+
     ref: Final = reference(account)
-    group: Final = CodexGroup(model_name="second", model="chatgpt/second")
-    deployment: Final = deployment_for(group, ref)
     row: Final = SimpleNamespace(
         id="row", credential_name=ref, credential_b64=encrypt_value_helper(account.model_dump_json())
     )
-    stored: Final = SimpleNamespace(
-        model_name=group.model_name,
-        model_id=deployment.model_info.id,
-        litellm_params={"model": encrypt_value_helper(group.model), "chatgpt_auth_file": encrypt_value_helper(ref)},
-    )
+
+    def read_models(**_: object) -> list[LiteLLM_ProxyModelTable]:
+        written: Final = tuple(LiteLLM_ProxyModelTable(**call.kwargs["data"]) for call in create.await_args_list)
+        return [*models, *written]
+
     writer: Final = SimpleNamespace(
-        litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(return_value=[stored])),
+        litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(side_effect=read_models), create=create),
+        litellm_credentialstable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
         litellm_userprovidercredentials=SimpleNamespace(
             find_first=AsyncMock(side_effect=lambda *, where: row if where["id"] == row.id else None)
         ),
     )
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=writer))
+    db: Final = SimpleNamespace(writer_db=writer, db=writer, get_generic_data=AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
     monkeypatch.setattr(proxy_server, "master_key", "<ADMIN>")
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setitem(proxy_server.general_settings, "supported_db_objects", ["models"])
     monkeypatch.setitem(proxy_server.proxy_config.router_settings, "optional_pre_call_checks", ["chatgpt_quota"])
     app: Final = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.asyncio
+async def test_add_model_checks_the_writer_before_router_sync_and_never_resumes_a_paused_account(
+    monkeypatch: pytest.MonkeyPatch,
+    subscription: Account,
+) -> None:
+    ref: Final = reference(subscription)
+    group: Final = CodexGroup(model_name="second", model="chatgpt/second")
+    deployment: Final = deployment_for(group, ref)
+    stored: Final = LiteLLM_ProxyModelTable(
+        model_name=group.model_name,
+        model_id=deployment.model_info.id,
+        litellm_params={"model": encrypt_value_helper(group.model), "chatgpt_auth_file": encrypt_value_helper(ref)},
+    )
+    create: Final = AsyncMock()
+    async with _group_client(monkeypatch, subscription, (stored,), create) as client:
         duplicate: Final = await client.post("/codex/accounts/row/groups", json=group.model_dump())
         assert duplicate.status_code == 204 and not duplicate.content
         conflict: Final = await client.post(
@@ -108,3 +133,110 @@ async def test_add_model_checks_the_writer_before_router_sync_and_never_resumes_
         assert conflict.status_code == 409 and ref not in conflict.text
         missing: Final = await client.post("/codex/accounts/missing/groups", json=group.model_dump())
         assert missing.status_code == 404
+    create.assert_not_awaited()
+
+
+def _member(name: str, info: Mapping[str, object] | None = None, **settings: object) -> LiteLLM_ProxyModelTable:
+    return LiteLLM_ProxyModelTable(
+        model_id=name,
+        model_name="shared",
+        litellm_params={
+            "model": encrypt_value_helper("chatgpt/upstream"),
+            "chatgpt_auth_file": encrypt_value_helper("db://codex/" + name),
+            **settings,
+        },
+        model_info={"base_model": "upstream", "access_groups": ["private"]} if info is None else dict(info),
+        blocked=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_subscription_inherits_only_group_pricing_from_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+    subscription: Account,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0, "output_cost_per_token": 4e-6, "cache_read_input_token_cost": 1e-7}
+    one: Final = _member("one", **prices, rpm=5)
+    other: Final = _member("other", info={"mode": "responses", **prices})
+    create: Final = AsyncMock(side_effect=lambda *, data: LiteLLM_ProxyModelTable(**data))
+    group: Final = CodexGroup(model_name="shared", model="chatgpt/upstream")
+    async with _group_client(monkeypatch, subscription, (other, one), create) as client:
+        response: Final = await client.post("/codex/accounts/row/groups", json=group.model_dump())
+    assert response.status_code == 204, response.text
+    saved: Final = create.await_args.kwargs["data"]
+    params: Final = json.loads(saved["litellm_params"])
+    info: Final = json.loads(saved["model_info"])
+    assert info["base_model"] == "upstream"
+    assert {key: params[key] for key in prices} == prices
+    assert stored_param(params, "chatgpt_auth_file") == reference(subscription)
+    assert saved["model_id"] == deployment_for(group, reference(subscription)).model_info.id
+    assert "blocked" not in saved and "access_groups" not in info and "rpm" not in params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "input_rate", "output_rate"),
+    [("different", 0, 2e-6), ("upstream", 3e-6, 2e-6), ("upstream", 0, 3e-6), ("upstream", None, 2e-6)],
+)
+async def test_inconsistent_group_rejects_a_new_binding_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    subscription: Account,
+    base: str,
+    input_rate: float | None,
+    output_rate: float,
+) -> None:
+    first: Final = _member("first", input_cost_per_token=0, output_cost_per_token=2e-6)
+    other: Final = _member(
+        "other", info={"base_model": base}, input_cost_per_token=input_rate, output_cost_per_token=output_rate
+    )
+    create: Final = AsyncMock()
+    async with _group_client(monkeypatch, subscription, (first, other), create) as client:
+        response: Final = await client.post(
+            "/codex/accounts/row/groups", json={"model_name": "shared", "model": "chatgpt/upstream"}
+        )
+    assert response.status_code == 409 and "pricing" in response.text.lower()
+    assert reference(subscription) not in response.text
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_new_or_automatic_group_does_not_persist_catalog_prices(
+    monkeypatch: pytest.MonkeyPatch, subscription: Account, existing: bool
+) -> None:
+    snapshot: Final = {"key": "upstream", "input_cost_per_token": 5e-6, "output_cost_per_token": 2e-5}
+    models: Final = (_member("first", info=snapshot),) if existing else ()
+    create: Final = AsyncMock(side_effect=lambda *, data: LiteLLM_ProxyModelTable(**data))
+    async with _group_client(monkeypatch, subscription, models, create) as client:
+        response: Final = await client.post(
+            "/codex/accounts/row/groups", json={"model_name": "shared", "model": "chatgpt/upstream"}
+        )
+    assert response.status_code == 204, response.text
+    saved: Final = create.await_args.kwargs["data"]
+    fields: Final = {"base_model", "key", "input_cost_per_token", "output_cost_per_token"}
+    assert fields.isdisjoint(json.loads(saved["model_info"]))
+    assert fields.isdisjoint(json.loads(saved["litellm_params"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_database", [True, False])
+async def test_binding_uses_fresh_database_prices_and_keeps_config_only_groups(
+    monkeypatch: pytest.MonkeyPatch, subscription: Account, from_database: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    group: Final = CodexGroup(model_name="shared", model="chatgpt/upstream")
+    live: Final = {
+        "model_name": group.model_name,
+        "litellm_params": {"model": group.model, "chatgpt_auth_file": "db://codex/seat", "input_cost_per_token": 1e-6},
+        "model_info": {"id": "seat", "base_model": "custom-base", "db_model": from_database},
+    }
+    stored: Final = _member("seat", input_cost_per_token=2e-6).model_copy(update={"blocked": False})
+    create: Final = AsyncMock(side_effect=lambda *, data: LiteLLM_ProxyModelTable(**data))
+    async with _group_client(monkeypatch, subscription, (stored,) if from_database else (), create) as client:
+        monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[live]))
+        response: Final = await client.post("/codex/accounts/row/groups", json=group.model_dump())
+    assert response.status_code == 204, response.text
+    saved: Final = create.await_args.kwargs["data"]
+    assert json.loads(saved["model_info"])["base_model"] == ("upstream" if from_database else "custom-base")
+    assert json.loads(saved["litellm_params"])["input_cost_per_token"] == (2e-6 if from_database else 1e-6)

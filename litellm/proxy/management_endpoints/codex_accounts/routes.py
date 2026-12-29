@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -37,6 +38,7 @@ from litellm.router_utils.pre_call_checks.chatgpt_concurrency import CodexConcur
 from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
 from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+from litellm.types.utils import echoed_cost_map_pricing_fields, pricing_override_fields
 
 ChatGPTQuota.load_account = staticmethod(resolve)
 SharedQuotaStore.postgres = postgres_store
@@ -103,12 +105,77 @@ def _validate(models: Router, group: CodexGroup, account_id: str | None = None) 
             raise HTTPException(409, "This subscription already belongs to the group as a file deployment.")
 
 
-def deployment_for(group: CodexGroup, ref: str) -> Deployment:
+@dataclass(frozen=True, slots=True)
+class _Pricing:
+    base_model: str | None
+    provider: str | None
+    overrides: Mapping[str, object]
+
+
+def _pricing(litellm_params: object, model_info: object) -> _Pricing:
+    params: Final = as_str_mapping(litellm_params) or {}
+    info: Final = as_str_mapping(model_info) or {}
+    if info.get("team_id") or params.get("order") is not None:
+        raise HTTPException(409, "Choose a dedicated Codex group without deployment ordering.")
+    base: Final = info.get("base_model") or stored_param(params, "base_model")
+    provider: Final = info.get("pricing_provider")
+    echoed: Final = echoed_cost_map_pricing_fields(info)
+    overrides: Final = MappingProxyType(
+        {
+            **{k: info[k] for k in pricing_override_fields(info) if k not in echoed},
+            **{k: params[k] for k in pricing_override_fields(params)},
+        }
+    )
+    return _Pricing(
+        base_model=base if isinstance(base, str) else None,
+        provider=provider if isinstance(provider, str) else None,
+        overrides=overrides,
+    )
+
+
+def _config_pricing(deployment: Mapping[str, object]) -> _Pricing | None:
+    info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    if info.get("db_model"):
+        return None
+    return _pricing(deployment.get("litellm_params"), info)
+
+
+def _group_pricing(group: CodexGroup, members: tuple[_Pricing, ...]) -> _Pricing:
+    if not members:
+        return _Pricing(None, None, MappingProxyType({}))
+    template: Final = next((member for member in members if member.base_model), members[0])
+    automatic: Final = group.model.removeprefix("chatgpt/")
+
+    def matches(member: _Pricing) -> bool:
+        return (
+            (member.base_model or automatic) == (template.base_model or automatic)
+            and member.provider == template.provider
+            and member.overrides == template.overrides
+        )
+
+    if not all(map(matches, members)):
+        raise HTTPException(
+            409, "Group pricing differs. Align base models and custom prices before adding a subscription."
+        )
+    return template
+
+
+def _deployment_id(group: CodexGroup, ref: str) -> str:
     digest: Final = hashlib.sha256(f"{group.model_name}:{ref}".encode()).hexdigest()
+    return f"codex-{digest}"
+
+
+def deployment_for(group: CodexGroup, ref: str, members: tuple[_Pricing, ...] = ()) -> Deployment:
+    pricing: Final = _group_pricing(group, members)
     return Deployment(
         model_name=group.model_name,
-        litellm_params=LiteLLM_Params(model=group.model, chatgpt_auth_file=ref),
-        model_info=ModelInfo(id=f"codex-{digest}", mode="responses"),
+        litellm_params=LiteLLM_Params(model=group.model, chatgpt_auth_file=ref, **pricing.overrides),
+        model_info=ModelInfo(
+            id=_deployment_id(group, ref),
+            mode="responses",
+            base_model=pricing.base_model,
+            pricing_provider=pricing.provider,
+        ),
     )
 
 
@@ -119,8 +186,7 @@ async def _bind(ctx: _Context, group: CodexGroup, account: Account) -> None:
         raise HTTPException(503, "Model database unavailable.")
     await asyncio.to_thread(_validate, ctx.models, group, account.account_id)
     ref: Final = reference(account)
-    deployment: Final = deployment_for(group, ref)
-    model_id: Final = deployment.model_info.id
+    model_id: Final = _deployment_id(group, ref)
     rows: Final = await ModelRepository(prisma_client).writer_table.find_many(
         where={"OR": [{"model_name": group.model_name}, {"model_id": model_id}]}
     )
@@ -131,6 +197,13 @@ async def _bind(ctx: _Context, group: CodexGroup, account: Account) -> None:
             raise HTTPException(409, "The deployment no longer belongs to this account.")
     if any(row.model_id == model_id for row in rows):
         return
+    stored: Final = tuple(_pricing(row.litellm_params, row.model_info) for row in rows)
+    configured: Final = tuple(
+        pricing
+        for d in ctx.models.registry().deployments(group.model_name, source="named") or ()
+        if (pricing := _config_pricing(d)) is not None
+    )
+    deployment: Final = deployment_for(group, ref, stored + configured)
     await add_new_model(model_params=deployment, user_api_key_dict=ctx.admin)
 
 

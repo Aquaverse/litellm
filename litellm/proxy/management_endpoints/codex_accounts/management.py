@@ -50,7 +50,7 @@ class Binding:
     ref: str
 
 
-def stored_param(params: object, key: Literal["model", "chatgpt_auth_file"]) -> str | None:
+def stored_param(params: object, key: Literal["model", "chatgpt_auth_file", "base_model"]) -> str | None:
     value: Final = (as_str_mapping(params) or {}).get(key)
     if not isinstance(value, str):
         return None

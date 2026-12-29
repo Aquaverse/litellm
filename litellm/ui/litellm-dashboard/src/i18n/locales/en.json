@@ -21409,7 +21409,7 @@
       "success": "Account connected",
       "group": "Model group",
       "model": "Upstream model",
-      "hint": "Select an existing group or enter a new name. Use the same name to share traffic across subscriptions.",
+      "hint": "Choose an existing group to share traffic and inherit its base model and custom prices, or enter a new group name to start with default pricing.",
       "warning": "Never share the code. Only approve a request you started for this gateway.",
       "waiting": "Waiting for authorization for {{name}}",
       "generate": "Generate device code",
