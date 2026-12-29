@@ -73,6 +73,8 @@ test.describe("Cache write cost tiers", () => {
 
     await page.goto("/ui");
     await page.getByText("Model Management").click();
+    await page.getByPlaceholder("Search model names").fill(modelName);
+    await page.getByRole("button").filter({ hasText: modelName }).click();
     const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
     await expect(modelIdCell).toBeVisible({ timeout: 15_000 });
     await modelIdCell.click();
@@ -111,7 +113,7 @@ test.describe("Cache write cost tiers", () => {
   test("Add Model sends both cache write tiers per token", async ({ page }) => {
     const publicName = `e2e-cache-tiers-add-${Date.now()}`;
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
     await selectProvider(page, "Anthropic");
 
     await page.getByRole("combobox", { name: "Select models" }).click();

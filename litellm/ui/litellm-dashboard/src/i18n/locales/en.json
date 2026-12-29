@@ -21340,13 +21340,22 @@
   },
   "modelsAndEndpoints": {
     "groups": {
-      "name": "Model group",
+      "view": "Model view",
+      "deploymentView": "Deployments",
+      "modelHint": "Expand a model to see the deployments that serve it.",
+      "deploymentHint": "Each row represents one deployment. Actions apply only to that deployment.",
+      "modelCount_one": "{{count}} model",
+      "modelCount_other": "{{count}} models",
+      "deploymentCount_one": "{{count}} deployment",
+      "deploymentCount_other": "{{count}} deployments",
+      "deleteTitle": "Delete deployment",
+      "deleteMessage": "Delete this deployment? The Codex account and its other deployments will remain.",
+      "name": "Model name",
       "deployments": "Deployments",
       "enabled": "Enabled",
       "account": "Account or credential",
       "deploymentId": "Deployment ID",
-      "search": "Search model groups…",
-      "empty": "No matching model groups"
+      "empty": "No matching models"
     },
     "codex": {
       "renew": "Reauthorize",
@@ -21436,7 +21445,7 @@
       "lastRefreshed": "Last Refreshed: {{time}}",
       "refreshModels": "Refresh models",
       "tabs": {
-        "modelGroups": "Model Groups",
+        "models": "Models",
         "deployedModels": "Deployed Models",
         "yourModels": "Your Models",
         "add": "Add Model",

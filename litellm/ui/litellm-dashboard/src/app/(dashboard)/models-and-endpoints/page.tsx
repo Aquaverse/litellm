@@ -21,8 +21,7 @@ import ModelInfoView from "@/components/model_info_view";
 import TeamInfoView from "@/components/team/TeamInfo";
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 import { useModelDashboardData } from "@/app/(dashboard)/models-and-endpoints/useModelDashboardData";
-import ModelGroupsPanel from "./panels/model-groups/ModelGroupsPanel";
-import AllModelsPanel from "@/app/(dashboard)/models-and-endpoints/panels/AllModelsPanel";
+import ModelsViewSwitcher from "./panels/model-groups/ModelsViewSwitcher";
 import AutoRoutersTabPanel from "@/app/(dashboard)/models-and-endpoints/panels/AutoRoutersTabPanel";
 import AddModelPanel from "@/app/(dashboard)/models-and-endpoints/panels/AddModelPanel";
 import LlmCredentialsPanel from "@/app/(dashboard)/models-and-endpoints/panels/LlmCredentialsPanel";
@@ -45,7 +44,6 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 const MODEL_TAB_SLUGS = [
-  "model-groups",
   "add",
   "auto-routers",
   "llm-credentials",
@@ -68,7 +66,6 @@ const SETTINGS_SLUGS: readonly string[] = ["retry-settings", "model-group-alias"
 const PREFILL_URL_PARAMS = { provider: parseAsString, litellm_model: parseAsString };
 
 const TAB_LABELS: Record<ModelTabSlug, ParseKeys> = {
-  "model-groups": "modelsAndEndpoints.page.tabs.modelGroups",
   add: "modelsAndEndpoints.page.tabs.add",
   "auto-routers": "modelsAndEndpoints.page.tabs.autoRouters",
   "llm-credentials": "modelsAndEndpoints.page.tabs.llmCredentials",
@@ -83,9 +80,7 @@ const TAB_LABELS: Record<ModelTabSlug, ParseKeys> = {
 const renderPanel = (key: string) => {
   switch (key) {
     case BASE_TAB_KEY:
-      return <AllModelsPanel />;
-    case "model-groups":
-      return <ModelGroupsPanel />;
+      return <ModelsViewSwitcher />;
     case "auto-routers":
       return <AutoRoutersTabPanel />;
     case "add":
@@ -141,7 +136,6 @@ export default function ModelsAndEndpointsPage() {
   const visibleSlugs = useMemo<Array<"" | ModelTabSlug>>(
     () => [
       "",
-      "model-groups",
       ...(canCreate ? (["add"] as const) : []),
       ...(isAdmin || canViewAutoRouters ? (["auto-routers"] as const) : []),
       // effectiveSessionRole reports proxy_admin_viewer as "Admin", so isAdmin alone would show a
@@ -176,9 +170,7 @@ export default function ModelsAndEndpointsPage() {
 
   const handleAddModel = () => handleTabChange("add");
 
-  const allModelsLabel = isAdmin
-    ? t("modelsAndEndpoints.page.tabs.deployedModels")
-    : t("modelsAndEndpoints.page.tabs.yourModels");
+  const allModelsLabel = t("modelsAndEndpoints.page.tabs.models");
   const tabLabel = (slug: "" | ModelTabSlug): React.ReactNode => {
     if (!slug) return allModelsLabel;
     if (slug === "access-group-budgets") {

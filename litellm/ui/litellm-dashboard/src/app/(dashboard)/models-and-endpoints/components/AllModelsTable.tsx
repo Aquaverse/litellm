@@ -17,6 +17,7 @@ import {
   DataTableFilterField,
   DataTableToolbar,
 } from "@/components/shared/DataTable";
+import { ModelsTeamSelect, type ModelsTableTeamOption } from "../panels/model-groups/ModelsTeamSelect";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -35,7 +36,7 @@ import {
 
 export type ModelViewMode = "all" | "current_team";
 
-export const PERSONAL_TEAM_VALUE = "personal";
+export { PERSONAL_TEAM_VALUE } from "../panels/model-groups/useModelsView";
 export const ALL_MODEL_GROUPS_VALUE = "all";
 export const WILDCARD_MODEL_GROUP_VALUE = "wildcard";
 
@@ -59,10 +60,7 @@ const VIEW_MODE_LABELS: Record<ModelViewMode, ParseKeys> = {
   all: ALL_PROXY_MODELS_LABEL,
 };
 
-export interface ModelsTableTeamOption {
-  value: string;
-  label: string;
-}
+export type { ModelsTableTeamOption };
 
 interface AllModelsTableProps {
   data: ModelData[];
@@ -98,6 +96,7 @@ interface AllModelsTableProps {
   onTogglePauseClick: (modelId: string, blocked: boolean) => void | Promise<void>;
   pausingModelId: string | null;
   credentialLabels?: ReadonlyMap<string, string>;
+  deploymentLabels?: ReadonlyMap<string, string>;
 }
 
 function EmptyState() {
@@ -151,6 +150,7 @@ export function AllModelsTable({
   onTogglePauseClick,
   pausingModelId,
   credentialLabels,
+  deploymentLabels,
 }: AllModelsTableProps) {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
@@ -168,6 +168,7 @@ export function AllModelsTable({
       onTogglePauseClick,
       pausingModelId,
       credentialLabels,
+      deploymentLabels,
     };
     return getModelsTableColumns(columnDeps);
   }, [
@@ -181,6 +182,7 @@ export function AllModelsTable({
     onTogglePauseClick,
     pausingModelId,
     credentialLabels,
+    deploymentLabels,
   ]);
 
   const modelGroupOptions = useMemo(
@@ -216,9 +218,6 @@ export function AllModelsTable({
     }
     return raw;
   };
-
-  const selectedTeamLabel =
-    teamOptions.find((option) => option.value === selectedTeamValue)?.label ?? teamOptions[0]?.label ?? "";
 
   return (
     <DataTable
@@ -264,31 +263,12 @@ export function AllModelsTable({
             )}
             formatFilterValue={formatFilterValue}
           >
-            <Select value={selectedTeamValue} onValueChange={(value) => onTeamChange(String(value))}>
-              <SelectTrigger
-                size="sm"
-                aria-label={t("modelsAndEndpoints.allModelsTable.currentTeam")}
-                data-testid="models-team-select"
-                className="max-w-64 gap-2"
-              >
-                <span className="text-muted-foreground">{t("modelsAndEndpoints.allModelsTable.team")}</span>
-                <span className="truncate font-medium">{selectedTeamLabel}</span>
-              </SelectTrigger>
-              <SelectContent>
-                {teamOptions.map((option) => (
-                  <SelectItem
-                    key={option.value}
-                    value={option.value}
-                    disabled={isLoadingTeams}
-                    className="[&>div]:min-w-0"
-                  >
-                    <span data-slot="select-item-label" className="min-w-0 truncate" title={option.label}>
-                      {option.label}
-                    </span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <ModelsTeamSelect
+              selectedTeamValue={selectedTeamValue}
+              teamOptions={teamOptions}
+              onTeamChange={onTeamChange}
+              isLoadingTeams={isLoadingTeams}
+            />
 
             <Select value={viewMode} onValueChange={(value) => onViewModeChange(value as ModelViewMode)}>
               <SelectTrigger

@@ -125,6 +125,8 @@ test.describe("Edit LiteLLM Params on a deployment", () => {
     deployment: { modelName, createdModelId },
   }) => {
     await navigateToPage(page, Page.Models);
+    await page.getByPlaceholder("Search model names").fill(modelName);
+    await page.getByRole("button").filter({ hasText: modelName }).click();
     const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
     await expect(
       modelIdCell,

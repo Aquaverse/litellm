@@ -41,6 +41,7 @@ test.describe("Delete team model", () => {
       .toBe(true);
 
     await navigateToPage(page, Page.Models);
+    await page.getByRole("button", { name: "Deployments", exact: true }).click();
     await page.getByPlaceholder("Search model names").fill(modelName);
 
     const row = page.getByRole("row").filter({ hasText: modelName });

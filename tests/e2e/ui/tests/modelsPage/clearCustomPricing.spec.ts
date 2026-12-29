@@ -67,7 +67,8 @@ test.describe("Clear custom pricing on a deployment", () => {
     await page.goto("/ui");
     await page.getByText("Model Management").click();
 
-    // The Model ID cell is the drill-in control; the row itself is not clickable.
+    await page.getByPlaceholder("Search model names").fill(modelName);
+    await page.getByRole("button").filter({ hasText: modelName }).click();
     const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
     await expect(modelIdCell).toBeVisible({ timeout: 15_000 });
     await modelIdCell.click();

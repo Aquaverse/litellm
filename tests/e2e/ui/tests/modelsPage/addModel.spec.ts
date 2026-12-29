@@ -74,7 +74,7 @@ test.describe("Add Model", () => {
 
   test("Able to see all models for a specific provider in the model dropdown", async ({ page }) => {
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
     await selectProvider(page, "Anthropic");
 
@@ -121,7 +121,8 @@ test.describe("Add Model", () => {
     await page.goto("/ui");
     await page.getByText("Model Management").click();
 
-    // The Model ID cell is the drill-in control; the row itself is not clickable.
+    await page.getByPlaceholder("Search model names").fill(modelName);
+    await page.getByRole("button").filter({ hasText: modelName }).click();
     const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
     await expect(modelIdCell).toBeVisible({ timeout: 10_000 });
     await modelIdCell.click();
@@ -170,7 +171,7 @@ test.describe("Add Model", () => {
     // Every other test here stops at "the row appears", which an unroutable model also does.
     // OpenAI-Compatible exposes API Base, so this points at the mock LLM and needs no credential.
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
     // Labels come from /public/providers/fields, not the frontend Providers enum, and the two differ.
     await selectProvider(page, "OpenAI-Compatible Endpoints (Together AI, etc.)");
@@ -272,7 +273,7 @@ test.describe("Add Model", () => {
 
     try {
       await navigateToPage(page, Page.Models);
-      await page.getByRole("tab", { name: "Add Model" }).click();
+      await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
       await selectProvider(page, "OpenAI-Compatible Endpoints (Together AI, etc.)");
 
@@ -339,7 +340,7 @@ test.describe("Add Model", () => {
 
   test("Test connection with bad credentials shows failure", async ({ page }) => {
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
     await selectProvider(page, "Anthropic");
 
@@ -362,9 +363,9 @@ test.describe("Add Model", () => {
     await expect(page.getByText(/Connection to .* failed/)).toBeVisible({ timeout: 30_000 });
   });
 
-  test("Add specific model and verify it appears in Deployed Models", async ({ page }) => {
+  test("Add specific model and verify it appears in Models", async ({ page }) => {
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
     await selectProvider(page, "Anthropic");
 
@@ -389,8 +390,7 @@ test.describe("Add Model", () => {
     // Wait for success notification
     await expect(page.getByText("created successfully")).toBeVisible({ timeout: 15_000 });
 
-    // Navigate to Deployed Models tab
-    await page.getByRole("tab", { name: "Deployed Models" }).click();
+    await page.getByRole("tab", { name: "Models", exact: true }).click();
     await expect(page.getByPlaceholder("Search model names")).toBeVisible();
 
     // Search for the model we just added
@@ -439,7 +439,7 @@ test.describe("Add Model", () => {
 
     try {
       await navigateToPage(page, Page.Models);
-      await page.getByRole("tab", { name: "Add Model" }).click();
+      await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
       await selectProvider(page, "Cohere");
 
@@ -469,7 +469,7 @@ test.describe("Add Model", () => {
       });
 
       // The Models table renders team-scoped models with the team id in the row.
-      await page.getByRole("tab", { name: "Deployed Models" }).click();
+      await page.getByRole("tab", { name: "Models", exact: true }).click();
       await expect(page.getByPlaceholder("Search model names")).toBeVisible();
 
       await page.getByPlaceholder("Search model names").fill("cohere");
@@ -488,9 +488,9 @@ test.describe("Add Model", () => {
     }
   });
 
-  test("Add wildcard route and verify it appears in Deployed Models", async ({ page }) => {
+  test("Add wildcard route and verify it appears in Models", async ({ page }) => {
     await navigateToPage(page, Page.Models);
-    await page.getByRole("tab", { name: "Add Model" }).click();
+    await page.getByRole("button", { name: "Add Model", exact: true }).click();
 
     await selectProvider(page, "Cohere");
 
@@ -513,8 +513,7 @@ test.describe("Add Model", () => {
     // Wait for success notification
     await expect(page.getByText("created successfully")).toBeVisible({ timeout: 15_000 });
 
-    // Navigate to Deployed Models tab
-    await page.getByRole("tab", { name: "Deployed Models" }).click();
+    await page.getByRole("tab", { name: "Models", exact: true }).click();
     await expect(page.getByPlaceholder("Search model names")).toBeVisible();
 
     // Search for the wildcard model

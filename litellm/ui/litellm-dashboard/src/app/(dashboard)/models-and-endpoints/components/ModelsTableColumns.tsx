@@ -441,6 +441,7 @@ export interface ModelsTableColumnDeps {
   onTogglePauseClick?: (modelId: string, blocked: boolean) => void | Promise<void>;
   pausingModelId?: string | null;
   credentialLabels?: ReadonlyMap<string, string>;
+  deploymentLabels?: ReadonlyMap<string, string>;
 }
 
 export const getModelsTableColumns = (
@@ -455,6 +456,7 @@ export const getModelsTableColumns = (
     onTogglePauseClick,
     pausingModelId,
     credentialLabels,
+    deploymentLabels,
   }: ModelsTableColumnDeps,
   t: TFunction = i18n.t.bind(i18n),
 ): ColumnDef<ModelData>[] => [
@@ -504,6 +506,15 @@ export const getModelsTableColumns = (
     size: 180,
     minSize: 110,
     cell: ({ row }) => {
+      const id = row.original.model_info?.id;
+      if (id?.startsWith("codex-")) {
+        const label = deploymentLabels?.get(id) ?? `Codex · ${id.slice(6, 14)}`;
+        return (
+          <span className="block truncate text-sm" title={label}>
+            {label}
+          </span>
+        );
+      }
       const credentialName = row.original.litellm_params?.litellm_credential_name;
       return (
         <CredentialsCell

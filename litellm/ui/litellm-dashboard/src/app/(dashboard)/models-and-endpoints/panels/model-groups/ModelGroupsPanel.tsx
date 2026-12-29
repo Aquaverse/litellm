@@ -1,21 +1,22 @@
 "use client";
 
 import { useMemo } from "react";
-import type { CellContext, ColumnDef } from "@tanstack/react-table";
+import { functionalUpdate, type CellContext, type ColumnDef } from "@tanstack/react-table";
 import { ChevronRight } from "lucide-react";
-import { parseAsString, useQueryState } from "nuqs";
+import { useQueryStates } from "nuqs";
 import { useTranslation } from "react-i18next";
 import { useDeployments } from "@/app/(dashboard)/hooks/models/useModels";
-import { useCodexAccounts } from "@/components/codex-accounts/useCodexAccounts";
 import { DataTable, DataTableToolbar } from "@/components/shared/DataTable";
 import { IdCell } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/cva.config";
 import { useModelDetailRouting } from "../../detailNavigation";
-import { accountsByDeployment, deploymentStatus, groupDeployments, type Account, type ModelGroup } from "./modelGroups";
+import { deploymentStatus, groupDeployments, type Account, type ModelGroup } from "./modelGroups";
+import { ModelsTeamSelect, useModelsTeams } from "./ModelsTeamSelect";
+import { useDeploymentAccounts } from "./useDeploymentAccounts";
+import { PERSONAL_TEAM_VALUE, sharedFilters } from "./useModelsView";
 
-const groupSearch = parseAsString.withDefault("");
 type Accounts = ReadonlyMap<string, Account>;
 
 function DeploymentRows({ group, accounts }: { group: ModelGroup; accounts: Accounts }) {
@@ -70,7 +71,7 @@ function DeploymentRows({ group, accounts }: { group: ModelGroup; accounts: Acco
                     </TableCell>
                   ))}
                 <TableCell>
-                  <IdCell value={id} onClick={openModel} copyable />
+                  <IdCell value={id} onClick={openModel} dataTestId={id ? `model-id-${id}` : undefined} copyable />
                 </TableCell>
               </TableRow>
             );
@@ -157,19 +158,20 @@ function useGroupColumns(accounts: Accounts): ColumnDef<ModelGroup>[] {
 
 export default function ModelGroupsPanel() {
   const { t } = useTranslation();
-  const [search, setSearch] = useQueryState("group_search", groupSearch);
-  const groups = useDeployments(groupDeployments);
+  const [{ model_search: search, filter_team: team }, setFilters] = useQueryStates(sharedFilters);
+  const { teamOptions, isLoadingTeams } = useModelsTeams();
+  const groups = useDeployments(groupDeployments, team === PERSONAL_TEAM_VALUE ? undefined : team);
   const hasCodex = groups.data?.some((group) => group.deployments.some((d) => d.model_info?.id?.startsWith("codex-")));
-  const { accounts, canFetch } = useCodexAccounts(Boolean(hasCodex));
-  const byId = useMemo(() => accountsByDeployment(canFetch ? accounts.data : undefined), [accounts.data, canFetch]);
+  const { byId, refreshAccounts, isError, isFetching } = useDeploymentAccounts(Boolean(hasCodex));
   const columns = useGroupColumns(byId);
+  const setSearch = (value: string) => void setFilters({ model_search: value });
   const refresh = () => {
     void groups.refetch();
-    if (canFetch) void accounts.refetch();
+    refreshAccounts();
   };
   return (
     <div className="space-y-3">
-      {canFetch && accounts.isError && (
+      {isError && (
         <p role="alert" className="text-sm text-destructive">
           {t("codexAccounts.failed")}
         </p>
@@ -185,19 +187,37 @@ export default function ModelGroupsPanel() {
         paginationMode="client"
         filterMode="client"
         globalFilter={search}
-        onGlobalFilterChange={(value) => void setSearch(value)}
+        onGlobalFilterChange={(update) => setSearch(functionalUpdate(update, search))}
         getRowCanExpand={() => true}
         renderSubComponent={({ row }) => <DeploymentRows group={row.original} accounts={byId} />}
         toolbar={(table) => (
           <DataTableToolbar
             table={table}
             searchValue={search}
-            onSearchChange={(value) => void setSearch(value)}
-            searchPlaceholder={t("modelsAndEndpoints.groups.search")}
+            onSearchChange={setSearch}
+            searchPlaceholder={t("modelsAndEndpoints.allModelsTable.searchPlaceholder")}
             onRefresh={refresh}
-            isRefreshing={groups.isFetching || (canFetch && accounts.isFetching)}
+            isRefreshing={groups.isFetching || isFetching}
             showViewOptions={false}
-          />
+          >
+            <ModelsTeamSelect
+              selectedTeamValue={team}
+              teamOptions={teamOptions}
+              isLoadingTeams={isLoadingTeams}
+              onTeamChange={(value) => void setFilters({ filter_team: value })}
+            />
+            {!groups.isLoading && !groups.isError && (
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {t("modelsAndEndpoints.groups.modelCount", { count: table.getFilteredRowModel().rows.length })}
+                {" · "}
+                {t("modelsAndEndpoints.groups.deploymentCount", {
+                  count: table
+                    .getFilteredRowModel()
+                    .rows.reduce((sum, row) => sum + row.original.deployments.length, 0),
+                })}
+              </span>
+            )}
+          </DataTableToolbar>
         )}
       />
     </div>

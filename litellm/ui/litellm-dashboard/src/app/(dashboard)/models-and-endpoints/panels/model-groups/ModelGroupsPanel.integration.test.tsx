@@ -16,12 +16,14 @@ afterEach(() => {
 const seats = ["alice", "beth", "carol"];
 const groups = ["pool/small", "pool/large"];
 
-function mockGateway({ accountsUnavailable = false } = {}) {
+function mockGateway({ accountsUnavailable = false, teamIds = [] as (string | null)[] } = {}) {
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (request: Request | string) => {
     const url = new URL(typeof request === "string" ? request : request.url, "http://localhost");
     requests.push(url.pathname);
+    if (url.pathname === "/team/list") return Response.json([{ team_id: "ops", team_alias: "Operations" }]);
     if (url.pathname === "/v2/model/info") {
+      teamIds.push(url.searchParams.get("teamId"));
       const page = Number(url.searchParams.get("page"));
       const data = groups.map((model_name, i) => ({
         model_name,
@@ -34,6 +36,7 @@ function mockGateway({ accountsUnavailable = false } = {}) {
       if (accountsUnavailable) return Response.json({ detail: "Unavailable" }, { status: 503 });
       return Response.json(
         [...seats].reverse().map((name) => ({
+          id: name,
           email: name + "@example.com",
           groups,
           deployment_ids: groups.map((_, i) => "codex-" + name + "-" + i),
@@ -54,6 +57,7 @@ it("collapses all pages into two groups and opens the exact deployment for a sha
   renderWithProviders(<ModelGroupsPanel />, { onUrlUpdate, searchParams: { tab: "model-groups" } });
   const trigger = await screen.findByRole("button", { name: "pool/small" });
   expect(trigger).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByText("2 models · 6 deployments")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "pool/large" })).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("alice@example.com")).not.toBeInTheDocument();
   expect(await screen.findAllByText("2 / 3")).toHaveLength(2);
@@ -71,9 +75,26 @@ it("collapses all pages into two groups and opens the exact deployment for a sha
   );
   await user.click(trigger);
   expect(screen.queryByRole("table", { name: "pool/small" })).not.toBeInTheDocument();
-  fireEvent.change(screen.getByPlaceholderText("Search model groups…"), { target: { value: "large" } });
+  fireEvent.change(screen.getByPlaceholderText("Search model names…"), { target: { value: "large" } });
   expect(screen.queryByRole("button", { name: "pool/small" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "pool/large" })).toBeInTheDocument();
+  expect(screen.getByText("1 model · 3 deployments")).toBeInTheDocument();
+});
+
+it("applies the shared search and requests every page for the selected team", async () => {
+  const teamIds: (string | null)[] = [];
+  mockGateway({ teamIds });
+  const user = userEvent.setup();
+  const onUrlUpdate = vi.fn();
+  renderWithProviders(<ModelGroupsPanel />, { searchParams: "?model_search=small&filter_team=ops", onUrlUpdate });
+  expect(await screen.findByRole("button", { name: "pool/small" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "pool/large" })).not.toBeInTheDocument();
+  expect(teamIds).toEqual(["ops", "ops", "ops"]);
+  expect(screen.getByTestId("models-team-select")).toHaveTextContent("Operations");
+  await user.click(screen.getByTestId("models-team-select"));
+  await user.click(await screen.findByRole("option", { name: "Personal" }));
+  await waitFor(() => expect(teamIds).toEqual(["ops", "ops", "ops", null, null, null]));
+  expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("model_search")).toBe("small");
 });
 
 it("keeps deployment details usable without requesting or showing account data for a viewer", async () => {
@@ -98,8 +119,11 @@ it("still opens deployments when the account service is unavailable", async () =
 });
 
 it("shows named credentials without quota columns or an account request for ordinary models", async () => {
-  const fetch = vi.fn(async () =>
-    Response.json({
+  const fetch = vi.fn(async (request: Request | string) => {
+    const url = new URL(typeof request === "string" ? request : request.url, "http://localhost");
+    if (url.pathname === "/team/list") return Response.json([]);
+    if (url.pathname !== "/v2/model/info") throw new Error("Unexpected request " + url.pathname);
+    return Response.json({
       data: [
         {
           model_name: "shared-chat",
@@ -107,13 +131,13 @@ it("shows named credentials without quota columns or an account request for ordi
           litellm_params: { model: "provider/chat", litellm_credential_name: "Shared credential" },
         },
       ],
-    }),
-  );
+    });
+  });
   vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup();
   renderWithProviders(<ModelGroupsPanel />);
   await user.click(await screen.findByRole("button", { name: "shared-chat" }));
   expect(screen.getByText("Shared credential")).toBeInTheDocument();
   expect(screen.queryByText("Weekly quota left")).not.toBeInTheDocument();
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(2);
 });

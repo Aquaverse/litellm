@@ -215,7 +215,7 @@ export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
-  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean; teamId?: string },
 ): Promise<AutoRouterDeployment[]> => {
   const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
     options === undefined
@@ -228,7 +228,7 @@ export const fetchAllModelDeployments = async (
           AUTO_ROUTER_LOOKUP_PAGE_SIZE,
           undefined,
           undefined,
-          undefined,
+          options.teamId,
           undefined,
           undefined,
           undefined,
@@ -268,11 +268,13 @@ export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
 
 export const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
+  teamId?: string,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
+  const listKey = autoRouterListKey(userId, userRole);
   const options: UseQueryOptions<AutoRouterDeployment[], Error, TSelected> = {
-    queryKey: autoRouterListKey(userId, userRole),
-    queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
+    queryKey: teamId ? [...listKey, { teamId }] : listKey,
+    queryFn: () => fetchAllModelDeployments(accessToken!, userId!, userRole!, teamId ? { teamId } : undefined),
     enabled: Boolean(accessToken && userId && userRole),
     select,
     staleTime: AUTO_ROUTER_LIST_STALE_MS,
