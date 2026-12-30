@@ -1418,6 +1418,16 @@ def _hidden_checks(
     return requested_checks("\n".join(questions())) & contacts
 
 
+def _batch_reply_fields(question: str, attachment: str | None, organizations: tuple[str, ...]) -> ReplyFields | None:
+    if attachment is not None:
+        return batch_fields(question, attachment.partition("\n")[2], organizations)
+    if question.startswith("批次"):
+        record_text, _, instruction = question.removesuffix("。").rpartition("。")
+        return batch_fields(instruction, record_text, organizations)
+    task, _, facts = question.partition("\n")
+    return batch_fields(task, facts, organizations)
+
+
 def _reply_fields(
     parts: tuple[tuple[Source, str], ...],
     scan: ScanContext,
@@ -1474,13 +1484,7 @@ def _reply_fields(
             for match, change in zip(matches[record], edits[record], strict=True)
             if match.category == "ORGANIZATION" and match.action == "replace" and change[2] != "[REDACTED]"
         )
-        if files:
-            return batch_fields(question, output[record].partition("\n")[2], organizations)
-        if question.startswith("批次"):
-            record_text, _, instruction = question.removesuffix("。").rpartition("。")
-            return batch_fields(instruction, record_text, organizations)
-        task, _, facts = question.partition("\n")
-        return batch_fields(task, facts, organizations)
+        return _batch_reply_fields(question, output[record] if files else None, organizations)
     aliases: Final = tuple(
         edit[2]
         for item, edit in zip(matches[index], edits[index], strict=True)
