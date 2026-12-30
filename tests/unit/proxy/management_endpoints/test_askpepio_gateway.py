@@ -644,20 +644,12 @@ def _scanned_document(monkeypatch: pytest.MonkeyPatch, kind: str, lines: tuple[s
     return GatewayFile(filename="orders.docx", file_data=base64.b64encode(buf.getvalue()).decode())
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["pdf", "docx"])
-@pytest.mark.parametrize("label", ["密 码", "API K E Y"])
-@pytest.mark.parametrize("mode", ["mask", "block"])
-async def test_scanned_document_credentials_match_preview_and_history(
-    monkeypatch: pytest.MonkeyPatch, kind: str, label: str, mode: str
-) -> None:
+async def _policy_preview(
+    policy: Privacy, *, body: str = "", attachment: str = "", file: GatewayFile | None = None
+) -> Mapping[str, object]:
     from types import SimpleNamespace
 
     from litellm.proxy.management_endpoints.askpepio.gateway_api import Example, preview
-
-    value: Final = "-".join(("synthetic", "invalid", "marker"))
-    file: Final = _scanned_document(monkeypatch, kind, (f"{label}：{value}",))
-    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"SECRET": mode}})
 
     async def require(scope: str) -> None:
         assert scope == "gateway.privacy.test"
@@ -667,7 +659,142 @@ async def test_scanned_document_credentials_match_preview_and_history(
         return ({"version": 7, "payload": policy.model_dump()},)
 
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
-    result: Final = await preview(SimpleNamespace(org="org", require=require, store=store), Example(file=file))
+    admin: Final = SimpleNamespace(org="org", require=require, store=store)
+    return await preview(admin, Example(body=body, attachment=attachment, file=file))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["all", "attachments"])
+@pytest.mark.parametrize("mode", ["mask", "block"])
+@pytest.mark.parametrize("label", ["User_Name:", "登录凭据："])
+@pytest.mark.parametrize("upload", [True, False])
+async def test_policy_preview_uses_the_same_login_context_as_managed_messages(
+    scope: str, mode: str, label: str, upload: bool
+) -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={value}；Status=待复核"
+    part: Final = _text_file(record)
+    file: Final = GatewayFile.model_validate(part["file"]) if upload else None
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"ACCOUNT": mode}})
+    result: Final = await _policy_preview(policy, body=label, attachment="" if upload else record, file=file)
+    content: Final = [{"type": "text", "text": label}, part]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    checked: Final = _checked_wire(policy, body)
+    assert result["blocked"] == checked.protected.blocked == (mode == "block")
+    assert result["hits"] == checked.protected.hits
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    if mode == "block":
+        assert result["texts"] == () and not checked.messages
+        return
+    masked: Final = record.replace(value, "[REDACTED]")
+    assert result["texts"] == (label, "note.txt\n" + masked if upload else masked)
+    assert checked.protected.texts == (label, "note.txt\n" + masked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["body", "attachment", "metadata"])
+async def test_policy_preview_keeps_empty_slots_and_workflow_accounts(position: str) -> None:
+    record: Final = "Account=Sample-OPS-42；Status=待复核"
+    body: Final = record if position == "body" else "Author=QA" if position == "metadata" else ""
+    attachment: Final = "" if position == "body" else record
+    result: Final = await _policy_preview(Privacy(scope="all"), body=body, attachment=attachment)
+    texts: Final = result["texts"]
+    assert not result["blocked"] and isinstance(texts, tuple) and len(texts) == 2
+    assert texts[1] == "" if position == "body" else texts[0] == body
+    assert "Sample-OPS-42" not in str(texts) and "[REDACTED]" not in str(texts) and "待复核" in str(texts)
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("short", [False, True])
+def test_image_ocr_credential_echoes_keep_only_unrelated_short_codes(before: bool, short: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import protect as protect_fields
+
+    value: Final = "B7" if short else "-".join(("synthetic", "invalid", "marker"))
+    marked: Final = f"密 码：{value}"
+    pair: Final = (value, marked) if before else (marked, value)
+    text: Final = "\n".join(("订单 24 套", *pair))
+    result: Final = protect_fields(
+        (("attachment", text),),
+        Privacy(scope="all", rules={"SECRET": "mask"}),
+        Preferences(),
+        context=ScanContext(ocr_fields=range(1)),
+    )
+    assert not result.blocked and not result.restore and not result.tool_restore
+    assert "订单 24 套" in result.texts[0] and marked not in result.texts[0]
+    assert result.texts[0].count(value) == int(short)
+    assert result.texts[0].count("[REDACTED]") == (1 if short else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ocr_labeled", [True, False])
+@pytest.mark.parametrize("case", ["same-page", "separate-pages", "short-code"])
+async def test_pdf_text_and_ocr_credential_echoes_are_bounded_to_one_page(
+    monkeypatch: pytest.MonkeyPatch, ocr_labeled: bool, case: str
+) -> None:
+    import base64
+    import json
+
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
+        PiiDetector,
+        RemotePresidioOnnxAnalyzer,
+    )
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    value: Final = "B7" if case == "short-code" else "-".join(("synthetic", "invalid", "marker"))
+    marked: Final = f"密 码：{value}"
+    layer, image = (value, marked) if ocr_labeled else (marked, value)
+    png: Final = base64.b64decode(_picture_url().partition(",")[2])
+    order: Final = "订单核对 24 套"
+    first: Final = (png, f"{order}\n{layer}")
+    separate: Final = case == "separate-pages"
+    pages: Final = (first, (png, "")) if separate else (first,)
+    scans: Final = iter((("", image) if separate else (image,)) * 2)
+    engine: Final = gateway_files.LocalOCR(lambda _: (OcrLine(next(scans), ()),))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: engine)
+    monkeypatch.setattr(gateway_files, "render_pdf", lambda raw, limit: pages)
+    file: Final = GatewayFile(filename="orders.pdf", file_data=base64.b64encode(b"pdf").decode())
+    sent: Final[list[str]] = []  # mutable-ok: capture synthetic analyzer inputs
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json=[])
+
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    url: Final = "https://analyzer.example.invalid"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(base_url=url, http_client=HTTPHandler(client=client), max_retries=0)
+        detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=url), analyzer=remote)
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+        result: Final = await _policy_preview(policy, file=file)
+        checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert not result["blocked"] and not checked.protected.restore and not checked.protected.tool_restore
+    assert any(order in sample for sample in sent)
+    if case == "same-page":
+        assert all(value not in sample for sample in sent)
+    for stage in (str(result["texts"]), str(_workflow_after_l4(checked))):
+        assert order in stage and "[REDACTED]" in stage and marked not in stage
+        assert stage.count(value) == (0 if case == "same-page" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+@pytest.mark.parametrize("label", ["密 码", "API K E Y"])
+@pytest.mark.parametrize("mode", ["mask", "block"])
+async def test_scanned_document_credentials_match_preview_and_history(
+    monkeypatch: pytest.MonkeyPatch, kind: str, label: str, mode: str
+) -> None:
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    file: Final = _scanned_document(monkeypatch, kind, (f"{label}：{value}",))
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"SECRET": mode}})
+
+    result: Final = await _policy_preview(policy, file=file)
     turns: Final = [_docx_turn(file), {"role": "assistant", "content": "收到"}, {"role": "user", "content": "核对数量"}]
     checked: Final = _checked_wire(policy, {"model": "demo", "messages": turns})
     assert result["blocked"] == checked.protected.blocked == (mode == "block")
