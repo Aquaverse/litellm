@@ -1952,7 +1952,7 @@ def protect(
         if labels:
             # The next mandatory credential scan treats Account= as a login, even for a business alias.
             for index in labels:
-                chunks[index] = _WORKFLOW_LABEL.sub("业务编号", chunks[index])
+                chunks[index] = _WORKFLOW_LABEL.sub("业务账号标识", chunks[index])
             workflow_texts[len(output) - 1] = "".join(chunks)
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)

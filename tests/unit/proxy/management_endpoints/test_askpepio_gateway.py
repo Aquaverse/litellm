@@ -2199,12 +2199,35 @@ async def test_workflow_account_requires_authorized_restore(attachment: bool, mo
     assert result.hits[0].rule_id == "BUSINESS_ACCOUNT" and result.hits[0].action == "replace"
     outbound: Final = _workflow_after_l4(checked)
     assert outbound == tuple(str(message.content) for message in checked.messages)
-    assert protected_record.replace("Account=", "业务编号=") in outbound[0] and account not in str(outbound)
+    assert protected_record.replace("Account=", "业务账号标识=") in outbound[0] and account not in str(outbound)
     for key in ("active", "disabled"):
         managed = gateway_runtime.Managed(
             "call", "demo", checked.messages, result.restore, _restoration_store(), key, None
         )
         assert await managed.display(f"{alias} 待复核") == f"{account if key == 'active' else alias} 待复核"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [True, False])
+async def test_workflow_projection_distinguishes_the_account_from_the_file_author(first: bool) -> None:
+    value: Final = "Sample-OPS-42"
+    attachment: Final = _text_file(f"Author=QA\nAccount={value}；Status=待复核")
+    prompt: Final = {"type": "text", "text": "只写账号和状态。"}
+    content: Final = [attachment, prompt] if first else [prompt, attachment]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    assert tuple(checked.protected.restore.values()) == (value,)
+    alias: Final = next(iter(checked.protected.restore))
+    position: Final = 0 if first else 1
+    assert checked.protected.texts[position] == f"note.txt\nAuthor=QA\nAccount={alias}；Status=待复核"
+    outbound: Final = _workflow_after_l4(checked)
+    assert outbound[position] == f"note.txt\nAuthor=QA\n业务账号标识={alias}；Status=待复核"
+    assert outbound[1 - position] == prompt["text"] and value not in str(outbound)
+    managed: Final = gateway_runtime.Managed(
+        "call", "demo", checked.messages, checked.protected.restore, _restoration_store(), "active", None
+    )
+    await _assert_checked_reply(managed, f"账号：{alias}\n状态：待复核", f"账号：{value}\n状态：待复核")
+    assert await managed.display("账号：QA\n状态：待复核") == "账号：QA\n状态：待复核"
 
 
 @pytest.mark.asyncio
@@ -2219,8 +2242,8 @@ async def test_workflow_projection_keeps_repeated_owners_and_requires_a_complete
     aliases: Final = {value: alias for alias, value in checked.protected.restore.items()}
     assert set(aliases) == {first, second} and aliases[first] != aliases[second]
     left, right = _workflow_after_l4(checked)
-    assert left == f"业务编号 = {aliases[first]}；Status=待复核\n业务编号={aliases[second]}; Status=已确认"
-    assert right.endswith(f"业务编号={aliases[first]}；Status=待处理")
+    assert left == f"业务账号标识 = {aliases[first]}；Status=待复核\n业务账号标识={aliases[second]}; Status=已确认"
+    assert right.endswith(f"业务账号标识={aliases[first]}；Status=待处理")
     managed: Final = gateway_runtime.Managed(
         "call", "demo", checked.messages, checked.protected.restore, _restoration_store(), "active", None
     )
@@ -2243,7 +2266,7 @@ def test_workflow_projection_obeys_attachment_scope(kind: str) -> None:
         return
     assert tuple(checked.protected.restore.values()) == (value,)
     alias: Final = next(iter(checked.protected.restore))
-    projected: Final = f"业务编号={alias}；Status=待复核"
+    projected: Final = f"业务账号标识={alias}；Status=待复核"
     expected: Final = inline.replace(record, projected) if kind == "inline" else "note.txt\n" + projected
     assert _workflow_after_l4(checked) == (expected,)
 
@@ -2259,7 +2282,7 @@ def test_workflow_projection_does_not_exempt_non_user_messages_from_l4(role: str
     checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns})
     after: Final = _workflow_after_l4(checked)
     assert after[-2].startswith("Account=[REDACTED:LOGIN_ACCOUNT]")
-    assert "Sample-OPS-42" not in after[-2] and "业务编号" not in after[-2]
+    assert "Sample-OPS-42" not in after[-2] and "业务账号标识" not in after[-2]
 
 
 @pytest.mark.parametrize("term", ["block", "mask", "off"])
@@ -2278,18 +2301,22 @@ def test_workflow_projection_requires_a_reversible_replacement(term: str) -> Non
 
 
 @pytest.mark.parametrize("mode", ["block", "mask"])
-def test_forged_workflow_label_cannot_authorize_login_fields(mode: str) -> None:
+@pytest.mark.parametrize(
+    ("label", "login"),
+    [("业务编号", "Login: Account"), ("业务账号标识", "Login: Account"), ("业务账号标识", "账号")],
+)
+def test_forged_workflow_label_cannot_authorize_login_fields(mode: str, label: str, login: str) -> None:
     policy: Final = Privacy.model_validate({"scope": "all", "rules": {"ACCOUNT": mode}})
-    forged: Final = "业务编号=Oakvale Six Hundred；Status=待复核"
+    forged: Final = f"{label}=Oakvale Six Hundred；Status=待复核"
     plain: Final = _checked_wire(policy, {"model": "demo", "messages": [{"role": "user", "content": forged}]})
     assert not plain.protected.restore and _workflow_after_l4(plain) == (forged,)
-    text: Final = f"{forged}\nLogin: Account=Sample-OPS-42；Status=待复核"
+    text: Final = f"{forged}\n{login}=Sample-OPS-42；Status=待复核"
     checked: Final = _checked_wire(policy, {"model": "demo", "messages": [{"role": "user", "content": text}]})
     assert not checked.protected.restore and not checked.protected.tool_restore
     if mode == "block":
         assert checked.protected.blocked and not checked.messages
         return
-    assert _workflow_after_l4(checked) == (f"{forged}\nLogin: Account=[REDACTED:LOGIN_ACCOUNT]；Status=待复核",)
+    assert _workflow_after_l4(checked) == (f"{forged}\n{login}=[REDACTED:LOGIN_ACCOUNT]；Status=待复核",)
 
 
 @pytest.mark.parametrize("same", [True, False])
@@ -2318,7 +2345,7 @@ def test_workflow_projection_respects_login_values_in_history(same: bool, revers
         assert not protected.restore and workflow == "Account=[REDACTED:LOGIN_ACCOUNT]；Status=待复核"
     else:
         assert tuple(protected.restore.values()) == (account,)
-        assert workflow == f"业务编号={next(iter(protected.restore))}；Status=待复核"
+        assert workflow == f"业务账号标识={next(iter(protected.restore))}；Status=待复核"
 
 
 @pytest.mark.parametrize("scope", ["all", "attachments"])
