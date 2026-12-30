@@ -1554,8 +1554,11 @@ def _batch_reply_fields(question: str, attachment: str | None, organizations: tu
     if attachment is not None:
         return batch_fields(question, attachment.partition("\n")[2], organizations)
     if question.startswith("批次"):
-        record_text, _, instruction = question.removesuffix("。").rpartition("。")
-        return batch_fields(instruction, record_text, organizations)
+        text: Final = question.removesuffix("。")
+        boundary: Final = max(text.rfind("。"), text.rfind("\n"))
+        if boundary < 0:
+            return None
+        return batch_fields(text[boundary + 1 :], text[:boundary], organizations)
     parts: Final = re.split(r"[。\n]", question, maxsplit=1)
     return batch_fields(parts[0], parts[1], organizations) if len(parts) == 2 else None
 

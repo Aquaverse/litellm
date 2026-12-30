@@ -2383,6 +2383,29 @@ async def test_inline_batch_matches_single_file(position: str, facts: str, expec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["first", "last", "attachment"])
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    [
+        ("批次 B7\n到货 18 箱", "批次：B7\n箱数：18 箱"),
+        ("批次：B-17\r\n数量：18 箱。", "批次：B-17\n箱数：18 箱"),
+        ("批次 B7。到货 18 箱", "批次：B7\n箱数：18 箱"),
+        ("批次 B7\n到货 18 箱\n另有 2 箱", "请核实"),
+        ("批次 B7\n到货 18 箱\n批次 C8\n到货 3 箱", "请核实"),
+        ("标记 B7\n到货 18 箱", "请核实"),
+    ],
+)
+async def test_multiline_batch_requires_one_unambiguous_record(position: str, facts: str, expected: str) -> None:
+    task: Final = "只写批次和箱数。"
+    inline: Final = f"{facts}\n{task}" if position == "first" else f"{task}\n{facts}"
+    content: Final = [_text_file(facts), {"type": "text", "text": task}] if position == "attachment" else inline
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    )
+    await _assert_checked_reply(_check_request(checked), "请核实", expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("label", ["批次", "标记"])
 async def test_only_labeled_batch_can_complete_the_box_count(label: str, attachment: bool) -> None:
@@ -2542,6 +2565,29 @@ async def test_only_trailing_chain_of_mapping_footers_is_removed(with_prose: boo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("cut", "chain"), [(0, False), (1, False), (12, True)])
+@pytest.mark.parametrize("hard_breaks", [False, True])
+async def test_managed_mapping_rows_removed_after_clipping_or_markdown_breaks(
+    cut: int, chain: bool, hard_breaks: bool
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+
+    first: Final = build_replacement_notice({"prior@example.invalid": "alias@example.invalid"}, "zh")
+    footer: Final = build_replacement_notice(
+        {"old@example.invalid": "other@example.invalid", "last@example.invalid": "final@example.invalid"}, "en"
+    )
+    tail: Final = footer[:2] + footer[2:].replace("\n", "  \r\n") if hard_breaks else footer
+    answer: Final = "7 件" + (first if chain else "") + tail[: len(tail) - cut]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "只报数量。"}]}
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), body))
+    await _assert_checked_reply(managed, answer, "7 件", "length" if cut else "stop")
+    history: Final = [{"role": "assistant", "content": answer}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[0].content == "7 件"
+    assert not replay.protected.restore
+
+
+@pytest.mark.asyncio
 async def test_managed_legacy_footer_across_blocks_without_current_replacements() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_response
 
@@ -2575,6 +2621,7 @@ async def test_managed_legacy_footer_across_blocks_without_current_replacements(
         "12 台\n\n---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60\n保留这一段",
         "12 台\n\n---\n**库存**\n- 北区 8 台\n- 南区 4 台\n",
         "12 台\r\n---\r\n🔒 **Privacy protection log**\r\n- \x60stock\x60",
+        "12 台\n---  \n🔒 **隐私保护记录**  \n- \x60A\x60 → \x60B\n继续核对",
         "12 台---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60",
     ],
 )

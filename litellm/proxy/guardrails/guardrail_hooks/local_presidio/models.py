@@ -138,6 +138,7 @@ class RestoreMap(dict[str, str]):
         mapping: Mapping[str, str] | None = None,
         *,
         notice: str = "",
+        mailbox_role: str = "",
         privacy_notice: PrivacyNotice | None = None,
         allow_tool_restore: bool = True,
         allow_ui_restore: bool = True,
@@ -145,6 +146,7 @@ class RestoreMap(dict[str, str]):
     ) -> None:
         super().__init__(mapping or {})
         self.notice = notice
+        self.mailbox_role = mailbox_role
         self.privacy_notice = privacy_notice
         self.allow_tool_restore = allow_tool_restore
         self.allow_ui_restore = allow_ui_restore

@@ -497,6 +497,100 @@ async def test_gmail_replacement_only_changes_the_address_and_round_trips_across
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("stop", "验收"),
+        ("reversed", "送货"),
+        ("duplicate", "original"),
+        ("ambiguous", "original"),
+        ("refusal", "original"),
+        ("tools", "original"),
+        ("length", "original"),
+        ("incomplete", "original"),
+        ("structured", "original"),
+        ("multiple", "original"),
+    ],
+)
+async def test_chat_only_returns_the_requested_mailbox_role(stream: bool, mode: str, expected: str) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    first: Final = "shipqa@example.invalid"
+    second: Final = first if mode == "duplicate" else "acceptqa@example.invalid"
+    left, right = ("验收", "送货") if mode == "reversed" else ("送货", "验收")
+    question: Final = "只给第二个邮箱的岗位。" if mode != "ambiguous" else "请检查这两个岗位。"
+    text: Final = f"{left}：{first}，{right}：{second}。{question}"
+    req: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": text}],
+        "metadata": {"pii_replace": True},
+        "stream": stream,
+        "litellm_call_id": "role-chat",
+        **({"response_format": {"type": "json_object"}} if mode == "structured" else {}),
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=req)
+    sent: Final = _first_message_text(req)
+    assert first not in sent and second not in sent
+    alias: Final = sent.split("，")[1].split("：")[1].split("。")[0]
+    raw: Final = f"岗位只发送给 {alias}。"
+    visible: Final = raw.replace(alias, second) if expected == "original" else expected
+    finish: Final = {"length": "length", "incomplete": None}.get(mode, "stop")
+    extra: Final = {
+        "refusal": {"refusal": "declined"},
+        "tools": {"function_call": {"name": "lookup", "arguments": "{}"}},
+    }.get(mode, {})
+    if not stream:
+        message: Final = {"role": "assistant", "content": raw, **extra}
+        response: Final = ModelResponse(
+            choices=[
+                {"index": i, "message": message, "finish_reason": finish} for i in range(2 if mode == "multiple" else 1)
+            ]
+        )
+        if finish is None:
+            # Choices normally converts a missing reason into a successful stop.
+            response.choices[0] = response.choices[0].model_copy(update={"finish_reason": None})
+        reply: Final = await guard.async_post_call_success_hook(req, auth, response)
+        assert isinstance(reply, ModelResponse)
+        assert all(isinstance(c, Choices) and c.message.content == visible for c in reply.choices)
+        assert all(isinstance(c, Choices) and c.message.content == raw for c in response.choices)
+        return
+
+    async def chunks() -> AsyncGenerator[object, None]:
+        for char in raw:
+            yield {"choices": [{"index": 0, "delta": {"content": char}}]}
+        if mode == "multiple":
+            yield {"choices": [{"index": 1, "delta": {"content": "other"}, "finish_reason": "stop"}]}
+        if finish:
+            yield {"choices": [{"index": 0, "delta": extra, "finish_reason": finish}]}
+            yield {"choices": [], "usage": {"total_tokens": 41}}
+
+    output: Final = [
+        part
+        async for part in guard.async_post_call_streaming_iterator_hook(auth, chunks(), req)
+        if isinstance(part, dict)
+    ]
+    assert (
+        "".join(c["delta"].get("content") or "" for chunk in output for c in chunk["choices"] if c["index"] == 0)
+        == visible
+    )
+    if finish:
+        assert [chunk["usage"]["total_tokens"] for chunk in output if "usage" in chunk] == [41]
+        assert [
+            c["finish_reason"]
+            for chunk in output
+            for c in chunk["choices"]
+            if c["index"] == 0 and c.get("finish_reason")
+        ] == [finish]
+    if expected != "original":
+        assert "@" not in json.dumps(output)
+
+
+@pytest.mark.asyncio
 async def test_gmail_stream_restores_only_complete_email_addresses() -> None:
     guard: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true"),

@@ -128,12 +128,15 @@ from .recognizers import (
     overlaps_ranges,
     remote_analysis_budget,
 )
+from .reply_fields import direct_mailbox_role
 from .restorer import (
     TextRestorer,
     append_notice_to_response,
     attach_privacy_receipt,
     detach_response,
+    mailbox_role_chunks,
     restore_response,
+    restrict_mailbox_reply,
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer, request_anonymizer
@@ -1317,9 +1320,15 @@ class LocalPresidioGuardrail(CustomGuardrail):
         notice, privacy_notice = self._replacement_notice(
             anonymizer, view.segments, attachment_edits, notice_user, requested, restoration
         )
+        mailbox_role: Final = (
+            direct_mailbox_role(data, restoration)
+            if view.protocol == "chat" and not (managed or policy.enabled or is_internal_call or is_context_summary)
+            else ""
+        )
         restore_map: Final = RestoreMap(
             restoration,
-            notice=notice,
+            mailbox_role=mailbox_role,
+            notice="" if mailbox_role else notice,
             privacy_notice=privacy_notice,
             allow_tool_restore=allow_tool_restore,
             allow_ui_restore=policy.allow_ui_restore,
@@ -1397,6 +1406,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if restore_map is None or (not restore_map and restore_map.receipt is None):
             return response
         detached: Final = detach_response(response)
+        if restore_map.mailbox_role:
+            restrict_mailbox_reply(detached, restore_map.mailbox_role)
         restored: Final = (
             restore_response(detached, restore_map, "async_post_call_success_hook")
             if restore_map and (restore_map.allow_ui_restore or restore_map.allow_tool_restore)
@@ -1436,8 +1447,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
 
         completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
         try:
-            async for chunk in response:
-                restored_chunk, finished = state.process_chunk(detach_response(chunk))
+            async for chunk in mailbox_role_chunks(response, state.restore_map.mailbox_role):
+                restored_chunk, finished = state.process_chunk(chunk)
                 if finished and not completed:
                     for tail_chunk in state.flush_remaining():
                         yield tail_chunk

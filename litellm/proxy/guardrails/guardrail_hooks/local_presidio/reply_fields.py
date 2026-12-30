@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+
 from .contact_checks import UNAVAILABLE, has_contact_projection, requested_checks, single_protected_field
+from .recognizers import EMAIL_PATTERN
 
 MAX_REPLY_CHARS: Final = 4096
 WORKFLOW_STATUS: Final = r"(?:待复核|待处理|已确认)(?=[\s;；。,.，]|$)"
@@ -130,7 +134,7 @@ _MAIL_POSITION: Final = re.compile(rf"第([1-9][0-9]?|[{_ORDINAL_DIGITS}])个邮
 _DIRECT_MAIL_ROLE: Final = re.compile(rf"只(?:写|答|给|输出|返回)({_MAIL_POSITION.pattern})的岗位[。.]?")
 _BATCH_TASK: Final = re.compile(r"只(?:写|答|输出|返回)批次(?:和|及|、)箱数(?:，不写联系方式)?[。.]?")
 _BATCH_ROW: Final = re.compile(
-    r"批次(?:[：:]\s*|[ \t]+)([^。；;，,\n]{1,96})[。；;，,]\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
+    r"批次(?:[：:]\s*|[ \t]+)([^。；;，,\r\n]{1,96})(?:[。；;，,]|\r?\n)\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
     r"[。.]?(?:回访邮箱\s*[^@\s]+@[^@\s。]+。?)?"
 )
 _BATCH_CODE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -155,6 +159,25 @@ def _notification_role(text: str, emails: tuple[str, ...]) -> str:
         return selected[1] if selected else ""
     matches: Final = tuple(row[1] for row in rows if row and row[2] == target[1])
     return matches[0] if len(matches) == 1 else ""
+
+
+def direct_mailbox_role(data: Mapping[str, object], aliases: Mapping[str, str]) -> str:
+    """Resolve an explicit position only from the current sanitized chat turn."""
+    if len(aliases) < 2 or data.get("n") not in (None, 1):
+        return ""
+    if any(data.get(key) for key in ("response_format", "tools", "functions")):
+        return ""
+    messages: Final = as_object_list(data.get("messages"))
+    last: Final = as_str_mapping(messages[-1]) if messages else None
+    if not last or last.get("role") != "user":
+        return ""
+    text: Final = last.get("content")
+    if not isinstance(text, str) or len(text) > MAX_REPLY_CHARS or "岗位" not in text:
+        return ""
+    if not _DIRECT_MAIL_ROLE.fullmatch(text.partition("。")[2].strip()):
+        return ""
+    emails: Final = tuple(m[0] for m in re.finditer(EMAIL_PATTERN.regex, text) if m[0] in aliases)
+    return _notification_role(text.strip(), emails)
 
 
 def batch_fields(task: str, facts: str, aliases: tuple[str, ...]) -> ReplyFields | None:

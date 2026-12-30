@@ -31,16 +31,19 @@ _NOTICE_TITLE_PATTERN: Final = (
     r"(?:" + "|".join(re.escape(t[0]) for t in NOTICE_TEXTS.values()) + r"|🔒 \*\*Presidio 脱敏记录\*\*)"
 )
 _NOTICE_SUBTITLE_PATTERN: Final = "|".join(re.escape(t[1].strip()) for t in NOTICE_TEXTS.values())
-_NOTICE_PAIR_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*\x60"
-_NOTICE_ITEM_PATTERN: Final = rf"(?:{_NOTICE_PAIR_PATTERN}|…[ \t]+\+\d+)"
 _CLIPPED_NOTICE_ITEM_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*"
+_NOTICE_PAIR_PATTERN: Final = rf"{_CLIPPED_NOTICE_ITEM_PATTERN}\x60"
+_NOTICE_ITEM_PATTERN: Final = rf"(?:{_NOTICE_PAIR_PATTERN}|…[ \t]+\+\d+)"
 
+_NOTICE_DIVIDER: Final = r"---[ \t]{0,2}"
 _NOTICE_RE: Final = re.compile(
-    rf"(?:\A|(?:\r?\n){{1,2}})---\r?\n{_NOTICE_TITLE_PATTERN}(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?"
-    rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?"
+    rf"(?:\A|(?:\r?\n){{1,2}}){_NOTICE_DIVIDER}\r?\n{_NOTICE_TITLE_PATTERN}"
+    rf"(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?[ \t]*"
+    rf"(?:\r?\n- {_CLIPPED_NOTICE_ITEM_PATTERN}(?:\x60[ \t]*|(?=\r?\n|\Z)))+(?:\r?\n- … \+\d+)?"
 )
 _NOTICE_START: Final = re.compile(
-    r"(?:\A|(?:\r?\n){1,2})(?:(?P<header>---\r?\n🔒)|(?:\r|-{0,2}|---(?:\r|\r?\n)?)\Z)|\r\Z"
+    rf"(?:\A|(?:\r?\n){{1,2}})(?:(?P<header>{_NOTICE_DIVIDER}\r?\n🔒)|"
+    rf"(?:\r|-{{0,2}}|{_NOTICE_DIVIDER}(?:\r|\r?\n)?)\Z)|\r\Z"
 )
 
 _EMBEDDED_NOTICE_RE: Final = re.compile(
@@ -820,7 +823,7 @@ def strip_replacement_notice(text: str) -> str:
     if "🔒" not in text:
         return text
     # Replayed replies can carry multiple footers. Prose between them ends the preceding chain.
-    start = end = 0  # rebind-ok: track the last uninterrupted run of complete notices
+    start = end = 0  # rebind-ok: track the last uninterrupted run of notices
     for match in _NOTICE_RE.finditer(text):
         if not end or text[end : match.start()].strip():
             start = match.start()
