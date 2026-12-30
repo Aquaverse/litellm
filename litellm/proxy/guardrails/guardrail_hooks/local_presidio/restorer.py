@@ -4,7 +4,7 @@ import json
 import re
 import threading
 from collections import Counter, defaultdict
-from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from types import MappingProxyType
@@ -717,20 +717,30 @@ def _plain_choice(chunk: object, field_name: str) -> tuple[object, object] | Non
     return (choice, part) if content is None or isinstance(content, str) else None
 
 
-def restrict_mailbox_reply(response: object, role: str) -> None:
+def restrict_plain_reply(response: object, transform: Callable[[str], str]) -> None:
     plain: Final = _plain_choice(response, "message")
     if plain and get_container_field(plain[0], "finish_reason") == "stop":
         content: Final = get_container_field(plain[1], "content")
         if isinstance(content, str) and len(content) <= MAX_REPLY_CHARS and content.strip():
-            set_container_field(plain[1], "content", role)
+            set_container_field(plain[1], "content", transform(content))
 
 
-async def mailbox_role_chunks(source: AsyncIterable[object], role: str) -> AsyncGenerator[object, None]:
-    """Delay only a bounded role answer until we can rule out tools and interrupted replies."""
+def _transform_deltas(parts: Sequence[object], transform: Callable[[str], str]) -> None:
+    original: Final = "".join(str(get_container_field(p, "content")) for p in parts)
+    edited: Final = transform(original) if original.strip() else original
+    if edited != original:
+        for index, target in enumerate(parts):
+            set_container_field(target, "content", edited if index == 0 else "")
+
+
+async def plain_reply_chunks(
+    source: AsyncIterable[object], transform: Callable[[str], str] | None
+) -> AsyncGenerator[object, None]:
+    """Delay only a bounded field answer until we can rule out tools and interrupted replies."""
     pending: Final[list[object]] = []  # mutable-ok: retain detached chunks until the final choice
     parts: Final[list[object]] = []  # mutable-ok: references to text deltas in pending
     size = 0  # rebind-ok: count buffered text across deltas
-    candidate = bool(role)  # rebind-ok: permanently pass through after the first decision
+    candidate = transform is not None  # rebind-ok: permanently pass through after the first decision
     async for item in source:
         chunk = detach_response(item)
         if not candidate:
@@ -748,9 +758,8 @@ async def mailbox_role_chunks(source: AsyncIterable[object], role: str) -> Async
                 if finish is None:
                     pending.append(chunk)
                     continue
-                if finish == "stop" and any(str(get_container_field(p, "content")).strip() for p in parts):
-                    for index, target in enumerate(parts):
-                        set_container_field(target, "content", role if index == 0 else "")
+                if finish == "stop" and transform is not None:
+                    _transform_deltas(parts, transform)
         candidate = False
         for saved in pending:
             yield saved

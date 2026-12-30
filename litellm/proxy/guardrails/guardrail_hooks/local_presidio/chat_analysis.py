@@ -53,6 +53,7 @@ class ScanContext:
     blocked_pages: tuple[Category, ...] = ()
     ocr_fields: range = range(0)
     unreadable_image: bool = False
+    login_fields: frozenset[int] = frozenset()
 
 
 class _Catalog(BaseModel):

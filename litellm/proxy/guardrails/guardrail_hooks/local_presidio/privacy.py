@@ -542,15 +542,25 @@ _WORKFLOW_ACCOUNT: Final = re.compile(
     rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
-    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth|token|username",
+    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth(?!or[ \t]*[:：])|token|username",
     re.I,
 )
+
+
+def has_login_context(text: str) -> bool:
+    return _AUTH_CONTEXT.search(text) is not None
+
+
+def _workflow_category(text: str, login_context: bool) -> Category | None:
+    if not _WORKFLOW_ID.search(text):
+        return None
+    return "ACCOUNT" if login_context or has_login_context(text) else "TERM"
 
 
 def _workflow_accounts(
     text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
 ) -> Iterator[tuple[int, int]]:
-    if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials) or _AUTH_CONTEXT.search(text):
+    if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials):
         return
     if enabled:
         yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
@@ -569,6 +579,7 @@ def _matches(
     credentials: tuple[DetectedEntity, ...],
     ranges: InputRanges,
     inline: InputRanges = (),
+    login_context: bool = False,
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
@@ -576,8 +587,11 @@ def _matches(
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
         yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
-        yield from _business_fields(text, policy, enabled, ranges)
-        accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
+        workflow: Final = _workflow_category(text, login_context)
+        yield from _business_fields(text, policy, enabled, ranges, workflow)
+        accounts: Final[frozenset[tuple[int, int]]] = (
+            frozenset(_workflow_accounts(text, credentials, enabled, inline)) if workflow == "TERM" else frozenset()
+        )
         for item in credentials:
             if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
                 yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
@@ -857,11 +871,12 @@ _BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?
 _TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
 
 
-def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
+def _business_fields(
+    text: str, policy: Privacy, enabled: bool, ranges: InputRanges, category: Category | None
+) -> Iterator[Match]:
     if not enabled and "block" not in (policy.mode("TERM"), policy.mode("ORGANIZATION"), policy.mode("ACCOUNT")):
         return
-    if _WORKFLOW_ID.search(text):
-        category: Final = "ACCOUNT" if _AUTH_CONTEXT.search(text) else "TERM"
+    if category is not None:
         action: Final = policy.mode(category)
         if action != "off":
             for record in _BARE_WORKFLOW.finditer(text):
@@ -940,7 +955,7 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
             return None
     if _WORKFLOW_ID.fullmatch(text, item.start, item.end) and _RECORD_STATUS.match(text, item.end):
         action: Final = policy.mode("TERM")
-        if action != "off" and not _AUTH_CONTEXT.search(before):
+        if action != "off" and not has_login_context(before):
             return Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", action)
     for field_match in _TEAM_FIELD.finditer(text, max(0, item.start - 41), min(len(text), item.end + 33)):
         left, right = field_match.span("team")
@@ -1086,12 +1101,12 @@ def _scan(
         text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
-    match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
+    match_keys: Final = tuple((*key, inline.get(i, ()), i in context.login_fields) for i, key in enumerate(keys))
     matches_by_key: Final = {
-        (text, enabled, windows, files): _matches(
-            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files
+        (text, enabled, windows, files, login): _matches(
+            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files, login
         )
-        for text, enabled, windows, files in dict.fromkeys(match_keys)
+        for text, enabled, windows, files, login in dict.fromkeys(match_keys)
     }
 
     labels: Final = {
@@ -1637,7 +1652,21 @@ def _reply_fields(
         if "岗位" in question and scan.notice_users == current
         else ()
     )
-    return requested_fields(question, aliases, hidden, emails)
+    fields: Final = requested_fields(question, aliases, hidden, emails)
+    return _with_prior_count(fields, scan, output, index)
+
+
+def _with_prior_count(
+    fields: ReplyFields | None, scan: ScanContext, output: Sequence[str], index: int
+) -> ReplyFields | None:
+    if not fields or fields.quantity or not fields.phone_label:
+        return fields
+    previous: Final = index - 2
+    if previous not in scan.users or previous in scan.input_ranges:
+        return fields
+    if index - 1 not in scan.dialogue - scan.users - scan.completed_tool_turns:
+        return fields
+    return fields.with_prior_count(output[previous])
 
 
 def protect(

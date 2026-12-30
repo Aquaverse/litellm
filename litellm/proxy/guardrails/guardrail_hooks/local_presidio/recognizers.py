@@ -161,7 +161,10 @@ PHONE_PATTERN: Final = PatternSpec(
 )
 # A copied address can wrap once after @. Never join blank lines or separate input fields.
 _HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-EMAIL_AT: Final = rf"@(?:{_HSPACE}*\r?\n{_HSPACE}*)?"
+_EMAIL_FOLD: Final = rf"{_HSPACE}*\r?\n{_HSPACE}*"
+# A dotted mailbox on the next line would otherwise be retained as the previous address's domain.
+_NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}@(?:{_EMAIL_FOLD})?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
+EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:

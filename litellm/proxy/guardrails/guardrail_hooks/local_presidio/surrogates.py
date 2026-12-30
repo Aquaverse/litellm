@@ -25,6 +25,7 @@ from .address_rules import (
 )
 from .alias_claims import alias_conflicts
 from .config import LocalPresidioConfig
+from .contact_checks import UNAVAILABLE
 from .input_sources import without_ranges
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
@@ -1011,8 +1012,10 @@ class ConversationAnonymizer:
         excluded_words: AbstractSet[str] = BASE_EXCLUDED_WORDS,
         gender_detector: GenderDetectorProtocol | None = None,
         visual: bool = False,
+        hidden_entities: frozenset[str] = frozenset(),
     ) -> None:
         self._visual: Final = visual
+        self._hidden_entities: Final = hidden_entities
         self._hmac_key: Final = hmac_key
         self._excluded_words: Final = excluded_words
         self._gender_detector: Final = gender_detector
@@ -1352,7 +1355,8 @@ class ConversationAnonymizer:
             return ()
         found: Final[list[ReplacementEdit]] = []  # mutable-ok: local accumulator
         for start, end, _, _ in resolve_overlaps(candidates):
-            fake_val = self.entity_map.get(self.replacement_key(text[start:end]))
+            key = self.replacement_key(text[start:end])
+            fake_val = UNAVAILABLE if self.entity_types.get(key) in self._hidden_entities else self.entity_map.get(key)
             if fake_val:
                 found.append((start, end, fake_val))
         found.sort()
@@ -1374,8 +1378,12 @@ class ConversationAnonymizer:
             (f" {fake} " if fake in self.suffixed else fake): original
             for original, fake in self.entity_map.items()
             if self.entity_types.get(original) not in IRREVERSIBLE_ENTITY_TYPES
+            and self.entity_types.get(original) not in self._hidden_entities
         }
-        primary.update(self.legacy_email_tokens)
+        if "EMAIL_ADDRESS" not in self._hidden_entities:
+            primary.update(self.legacy_email_tokens)
+        if "PHONE_NUMBER" in self._hidden_entities:
+            return primary
         derived_candidates: Final[dict[str, set[str]]] = {}  # mutable-ok: tracks unambiguous derived phone forms
         for original, fake in self.entity_map.items():
             if self.entity_types.get(original) != "PHONE_NUMBER":
@@ -1392,9 +1400,12 @@ class ConversationAnonymizer:
     def reversible_entity_count(self) -> int:
         return sum(1 for orig in self.entity_map if self.entity_types.get(orig) not in IRREVERSIBLE_ENTITY_TYPES)
 
-    def snapshot(self, *, visual: bool = False) -> ConversationAnonymizer:
+    def snapshot(
+        self, *, visual: bool = False, hidden_entities: frozenset[str] = frozenset()
+    ) -> ConversationAnonymizer:
         clone: Final = ConversationAnonymizer(
             visual=visual,
+            hidden_entities=hidden_entities,
             hmac_key=self._hmac_key,
             excluded_words=self._excluded_words,
             gender_detector=self._gender_detector,

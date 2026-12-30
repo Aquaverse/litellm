@@ -4,7 +4,7 @@ import asyncio
 import copy
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -40,6 +40,7 @@ from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLM
 from . import vision_inputs
 from .analysis_cache import AnalysisCache
 from .config import LocalPresidioConfig
+from .contact_checks import hide_check_results, requested_checks
 from .dual_check import (
     DualCheckEngine,
     enforce_local_only_boundaries,
@@ -62,7 +63,7 @@ from .image_redactor import (
     is_text_part,
     raise_blocked,
 )
-from .input_sources import session_choices
+from .input_sources import session_choices, without_ranges
 from .lexicons import (
     BASE_EXCLUDED_WORDS,
     HIGH_RISK_ENTITY_TYPES,
@@ -98,6 +99,7 @@ from .notices import (
     is_openclaw_request,
     latest_direct_user_index,
     message_input_ranges,
+    message_text_values,
     range_is_within_any,
     structured_notice,
     turn_notice,
@@ -128,15 +130,15 @@ from .recognizers import (
     overlaps_ranges,
     remote_analysis_budget,
 )
-from .reply_fields import direct_mailbox_role
+from .reply_fields import ReplyFields, contact_fields, direct_mailbox_role
 from .restorer import (
     TextRestorer,
     append_notice_to_response,
     attach_privacy_receipt,
     detach_response,
-    mailbox_role_chunks,
+    plain_reply_chunks,
     restore_response,
-    restrict_mailbox_reply,
+    restrict_plain_reply,
 )
 from .state_store import InflightRequestSnapshot, PresidioStateStore
 from .surrogates import ConversationAnonymizer, request_anonymizer
@@ -241,6 +243,62 @@ def _pseudonymize_spans_for_segment(
         )
         == PolicyAction.PSEUDONYMIZE
     )
+
+
+def _chat_question(data: Mapping[str, object]) -> str:
+    """Only a direct user instruction can ask for contact checks, never a pasted file or tool result."""
+    messages: Final = as_object_list(data.get("messages"))
+    if not messages or data.get("n") not in (None, 1) or data.get("response_format"):
+        return ""
+    inputs: Final = message_input_ranges(messages, as_str_mapping(data.get("metadata")))
+    index: Final = latest_direct_user_index(messages, input_ranges=inputs)
+    if index < 0 or index != len(messages) - 1:
+        return ""
+    text: Final = "".join(message_text_values(messages[index]))
+    explicit: Final = inputs.get(index)
+    ranges: Final = explicit if explicit is not None else direct_user_notice_ranges(text)
+    files: Final = tuple(m.span() for m in DESKTOP_FILE_RE.finditer(text)) if "<file " in text else ()
+    return "\n".join(text[start:end] for start, end in without_ranges(ranges, files))
+
+
+def _contact_aliases(engine: ConversationAnonymizer, hidden: frozenset[str]) -> ConversationAnonymizer:
+    # A check must not alter aliases allocated to the session or a concurrent request.
+    if not hidden:
+        return engine
+    return engine.snapshot(hidden_entities=frozenset(_CHECK_TYPES[kind] for kind in hidden))
+
+
+_CHECK_TYPES: Final = {"PHONE": "PHONE_NUMBER", "EMAIL": "EMAIL_ADDRESS"}
+
+
+def _check_fields(data: Mapping[str, object], hidden: frozenset[str]) -> ReplyFields | None:
+    question: Final = _chat_question(data)
+    fields: Final = contact_fields(question, hidden)
+    if not fields or fields.quantity or not fields.phone_label:
+        return fields
+    messages: Final = as_object_list(data.get("messages"))
+    if not messages or len(messages) < 3:
+        return fields
+    previous: Final = as_str_mapping(messages[-3])
+    reply: Final = as_str_mapping(messages[-2])
+    if not previous or previous.get("role") != "user":
+        return fields
+    if not reply or reply.get("role") != "assistant" or reply.get("tool_calls"):
+        return fields
+    facts: Final = previous.get("content")
+    return fields.with_prior_count(facts) if isinstance(facts, str) else fields
+
+
+def _check_reply(data: Mapping[str, object], hidden: frozenset[str]) -> Callable[[str], str] | None:
+    fields: Final = _check_fields(data, hidden)
+    if not hidden:
+        return fields.validate if fields else None
+
+    def apply(text: str) -> str:
+        filtered: Final = hide_check_results(text, hidden)
+        return fields.validate(filtered) if fields else filtered
+
+    return apply
 
 
 def _replace_single_segment(
@@ -833,17 +891,19 @@ class LocalPresidioGuardrail(CustomGuardrail):
 
         view: Final = extract_protocol_payload(kwargs, self._config, call_type=call_type)
         restore_payload_texts(view.segments, snap.post_l4_texts)
+        raw: Final = effective_raw.difference(_CHECK_TYPES[kind] for kind in snap.hidden_checks)
         for seg, orig_spans in zip(view.segments, snap.detected_spans_per_segment, strict=False):
-            seg.spans = _filter_spans_for_raw_allowlist(orig_spans, effective_raw)
+            seg.spans = _filter_spans_for_raw_allowlist(orig_spans, raw)
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in view.segments))
-        anonymizer: Final = await self._build_anonymizer_for_request(
+        engine: Final = await self._build_anonymizer_for_request(
             "" if effective_no_retention else snap.session_key,
             tuple(seg for seg in view.segments if seg.analyze),
             blocked_vals,
             no_retention=effective_no_retention,
             policy=snap.effective_policy,
         )
+        anonymizer: Final = _contact_aliases(engine, snap.hidden_checks)
         for seg in view.segments:
             if seg.setter is None:
                 continue
@@ -862,6 +922,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         allow_ui: Final = snap.effective_policy.allow_ui_restore if snap.effective_policy is not None else True
         updated_map: Final = RestoreMap(
             anonymizer.restore_map(),
+            reply_filter=_check_reply(kwargs, snap.hidden_checks) if snap.hidden_checks else None,
             allow_tool_restore=snap.allow_tool_restore,
             allow_ui_restore=allow_ui,
             receipt=snap.policy_receipt,
@@ -884,6 +945,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             created_at=snap.created_at,
             effective_policy=snap.effective_policy,
             policy_receipt=snap.policy_receipt,
+            hidden_checks=snap.hidden_checks,
         )
         self._state_store.save_inflight_snapshot(kwargs, updated_snap)
 
@@ -1256,13 +1318,23 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
 
         blocked_vals: Final = frozenset(chain.from_iterable(_segment_span_values(seg) for seg in analyze_segments))
-        if not blocked_vals and not has_policy_work:
+        direct_chat: Final = view.protocol == "chat" and not (
+            managed or policy.enabled or is_internal_call or is_context_summary
+        )
+        question: Final = _chat_question(data) if direct_chat and not (image_jobs or pdf_jobs or visual) else ""
+        checks: Final = requested_checks(question)
+        hidden: Final = frozenset(
+            kind for kind in checks if _CHECK_TYPES[kind] in detected_entity_types - effective_allowed_raw
+        )
+        absent: Final = bool(checks) and not hidden and contact_fields(question, hidden) is not None
+        if not blocked_vals and not has_policy_work and not absent:
             return data
 
         self._state_store.cleanup_stale_restore_maps()
         async with self._request_aliases(
             raw_session_key, blocked_vals, analyze_segments, policy, constraints, visual=bool(visual)
-        ) as anonymizer:
+        ) as engine:
+            anonymizer: Final = _contact_aliases(engine, hidden)
             struct_actions, struct_paths = process_structured_records_in_payload(
                 data,
                 policy=policy,
@@ -1318,16 +1390,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
             messages, notice_user, image_jobs, pdf_segments, visual, page_edits, anonymizer
         )
         notice, privacy_notice = self._replacement_notice(
-            anonymizer, view.segments, attachment_edits, notice_user, requested, restoration
+            anonymizer, view.segments, attachment_edits, -1 if hidden else notice_user, requested, restoration
         )
-        mailbox_role: Final = (
-            direct_mailbox_role(data, restoration)
-            if view.protocol == "chat" and not (managed or policy.enabled or is_internal_call or is_context_summary)
-            else ""
-        )
+        mailbox_role: Final = direct_mailbox_role(data, restoration) if direct_chat else ""
+        reply_filter: Final = _check_reply(data, hidden) if hidden or absent else None
         restore_map: Final = RestoreMap(
             restoration,
-            mailbox_role=mailbox_role,
+            reply_filter=(lambda _: mailbox_role) if mailbox_role else reply_filter,
             notice="" if mailbox_role else notice,
             privacy_notice=privacy_notice,
             allow_tool_restore=allow_tool_restore,
@@ -1356,6 +1425,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
             effective_policy=policy,
             policy_receipt=receipt,
             verified_pages=bool(visual),
+            hidden_checks=hidden,
         )
         self._state_store.save_inflight_snapshot(data, inflight_snap)
         audit_id: Final = stream_key or (keys[0] if keys else "")
@@ -1403,11 +1473,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
         _ = user_api_key_dict
         restore_map, _, _ = self._state_store.pop_client_restore_map(data)
         self._state_store.clear_inflight_snapshot(data)
-        if restore_map is None or (not restore_map and restore_map.receipt is None):
+        if restore_map is None or not (restore_map or restore_map.reply_filter or restore_map.receipt):
             return response
         detached: Final = detach_response(response)
-        if restore_map.mailbox_role:
-            restrict_mailbox_reply(detached, restore_map.mailbox_role)
+        if restore_map.reply_filter:
+            restrict_plain_reply(detached, restore_map.reply_filter)
         restored: Final = (
             restore_response(detached, restore_map, "async_post_call_success_hook")
             if restore_map and (restore_map.allow_ui_restore or restore_map.allow_tool_restore)
@@ -1447,7 +1517,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
 
         completed = False  # rebind-ok: tracks whether finish signal already cleared stream state
         try:
-            async for chunk in mailbox_role_chunks(response, state.restore_map.mailbox_role):
+            async for chunk in plain_reply_chunks(response, state.restore_map.reply_filter):
                 restored_chunk, finished = state.process_chunk(chunk)
                 if finished and not completed:
                     for tail_chunk in state.flush_remaining():

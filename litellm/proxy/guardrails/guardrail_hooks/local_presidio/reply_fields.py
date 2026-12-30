@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
-from .contact_checks import UNAVAILABLE, has_contact_projection, requested_checks, single_protected_field
+from .contact_checks import (
+    CHAR_LABEL,
+    SUM_LABEL,
+    UNAVAILABLE,
+    compact_checks,
+    has_contact_projection,
+    requested_checks,
+    single_protected_field,
+)
+from .notices import direct_user_notice_ranges
 from .recognizers import EMAIL_PATTERN
 
 MAX_REPLY_CHARS: Final = 4096
@@ -38,11 +47,17 @@ def _check_row(index: int, value: str) -> str:
 
 _ROW_BREAK: Final = r"(?:[ \t]*\r?\n)+"
 _COUNT_ROW: Final = _check_row(1, rf"(?:数量[：: ]*)?\d{{1,9}}(?:[ \t]*[{_UNITS}])?")
-_SUM_ROW: Final = _check_row(2, r"(?:校验和[：:][ \t]*)?(?P<total>\d(?:[\d \t+=＋＝]*\d)?|不可见)")
-_CHAR_ROW: Final = _check_row(3, r"(?:(?:末字母|末字符|字符)[：:][ \t]*)?(?P<character>[a-zA-Z0-9]|不可见)")
+_SUM_ROW: Final = _check_row(2, rf"{SUM_LABEL}(?P<total>\d(?:[\d \t+=＋＝]*\d)?|不可见)")
+_CHAR_ROW: Final = _check_row(3, rf"{CHAR_LABEL}(?P<character>[a-zA-Z0-9]|不可见)")
 _CHECK_ROWS: Final = re.compile(
     rf"^{_COUNT_ROW}{_ROW_BREAK}{_SUM_ROW}{_ROW_BREAK}{_CHAR_ROW}(?=[。.]?[ \t]*\r?$)",
     re.MULTILINE,
+)
+_LENGTH_SEPARATOR: Final = r"[ \t]*(?:[，,、;；]|\r?\n)[ \t]*"
+_LENGTH_RESULTS: Final = re.compile(
+    rf"(?P<prefix>\s*(?:数量[：: ]*)?\d{{1,9}}(?:[ \t]*[{_UNITS}])?{_LENGTH_SEPARATOR}{SUM_LABEL})"
+    r"(?:\d+|不可见)"
+    rf"(?:{_LENGTH_SEPARATOR}(?:(?:邮箱)?(?:用户名|域名)长度[：:][ \t]*)?(?:\d+|不可见)){{2}}[。.]?\s*"
 )
 
 
@@ -63,6 +78,17 @@ class ReplyFields:
     mail_label: str = ""
     unit: str = ""
     after_tools: bool = False
+    mail_lengths: bool = False
+    prior_count: tuple[str, str] | None = None
+
+    def with_prior_count(self, facts: str) -> ReplyFields:
+        """Restore a missing unit only when a short reply repeats the one count from the previous user turn."""
+        if len(facts) > MAX_REPLY_CHARS or "<file " in facts or requested_checks(facts):
+            return self
+        if direct_user_notice_ranges(facts) != ((0, len(facts)),):
+            return self
+        counts: Final = tuple(_QUANTITY.finditer(facts))
+        return replace(self, prior_count=(counts[0][1], counts[0][2])) if len(counts) == 1 else self
 
     def validate(self, text: str) -> str:
         if not text.strip() or len(text) > MAX_REPLY_CHARS:
@@ -74,6 +100,10 @@ class ReplyFields:
                 return self.record
             return text
         if self.phone_label:
+            if self.prior_count and (compact := compact_checks(text, _CONTACTS, *self.prior_count)):
+                return compact
+            if self.mail_lengths and (lengths := _LENGTH_RESULTS.fullmatch(text)):
+                return lengths["prefix"] + re.sub(r"\d+", UNAVAILABLE, text[lengths.end("prefix") :])
             masked: Final = _CHECK_ROWS.sub(_mask_check_rows, text)
             if not self.quantity or masked != text:
                 return masked
@@ -82,12 +112,19 @@ class ReplyFields:
         return self._short_answer(text)
 
     def _check_quantity(self, text: str) -> str:
+        if compact := compact_checks(text, _CONTACTS, self.quantity, self.unit):
+            return compact
         if not self.phone_label:
-            if re.fullmatch(rf"{self.quantity}\s*{self.unit}[，,、]不可见[，,、]不可见", text.strip()):
-                return text
             return f"数量：{self.quantity} {self.unit}\n电话：{UNAVAILABLE}\n邮箱：{UNAVAILABLE}"
+        # Some replies echo both requested labels as empty list items after the count.
+        empty_labels: Final = re.search(
+            rf"(?m)^[ \t]*[-*] 数量[：:] *{self.quantity} *{self.unit}?[ \t]*\r?\n"
+            rf"[ \t]*[-*] {re.escape(self.phone_label)}[ \t]*\r?\n"
+            rf"[ \t]*[-*] {re.escape(self.mail_label)}[ \t]*\r?$",
+            text,
+        )
         if (
-            not self.after_tools
+            not (self.after_tools or empty_labels)
             and UNAVAILABLE not in text
             and not re.fullmatch(rf"(?:数量[：:]?\s*)?{self.quantity}\s*{self.unit}?[。.]?", text.strip())
         ):
@@ -192,7 +229,7 @@ def batch_fields(task: str, facts: str, aliases: tuple[str, ...]) -> ReplyFields
 def _protected_fields(text: str, hidden: frozenset[str]) -> ReplyFields | None:
     if not hidden or "|" in text or "表格" in text:
         return None
-    instruction: Final = re.search(r"(?:^|。)\s*只(?:写|答|返回|输出)\s*([^。\n]{1,128})[。]?", text)
+    instruction: Final = re.search(r"(?:^|。|\n)\s*只(?:写|答|给|返回|输出)\s*([^。\n]{1,128})[。]?", text)
     if not instruction:
         return None
     request: Final = instruction[1].strip()
@@ -205,7 +242,7 @@ def _protected_fields(text: str, hidden: frozenset[str]) -> ReplyFields | None:
     # The character positions in the instruction are not inventory counts.
     counts: Final = tuple(_QUANTITY.finditer(text, 0, instruction.start()))
     if len(counts) != 1:
-        return None
+        return ReplyFields(phone_label="电话", mail_label="邮箱", mail_lengths="域名长度" in request)
     return ReplyFields(quantity=counts[0][1], unit=counts[0][2])
 
 
@@ -237,7 +274,7 @@ def contact_fields(text: str, hidden: frozenset[str], *, after_tools: bool = Fal
         return None
     if hidden != _CONTACTS and (hidden or not _ABSENT.search(text)):
         return None
-    quantities: Final = tuple(_QUANTITY.finditer(text))
+    quantities: Final = tuple(m for m in _QUANTITY.finditer(text) if not columns.start() <= m.start() < columns.end())
     if len(quantities) != 1:
         if hidden == _CONTACTS and not after_tools:
             return ReplyFields(phone_label=columns["phone"], mail_label=columns["mail"])

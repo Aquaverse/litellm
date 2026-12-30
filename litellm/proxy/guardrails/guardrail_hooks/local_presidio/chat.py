@@ -242,7 +242,7 @@ def _user_inputs(
     bodies: tuple[tuple[Source, str], ...],
     message_indexes: tuple[int, ...],
     metadata: Mapping[str, object] | None,
-) -> tuple[Mapping[int, InputRanges], frozenset[int]]:
+) -> tuple[Mapping[int, InputRanges], frozenset[int], frozenset[int]]:
     # File expansion splits a single user message. An image after a tool-result banner belongs to that banner.
     groups: Final = tuple(
         tuple(group)
@@ -283,7 +283,14 @@ def _user_inputs(
 
     latest: Final = latest_direct_user_index(turns, input_ranges=explicit)
     selected: Final = frozenset(groups[latest]) if latest >= 0 else frozenset[int]()
-    return MappingProxyType(dict(expanded_ranges())), selected
+    login_groups: Final = (
+        group
+        for group in groups
+        if len(group) > 1
+        and messages[group[0]].role == "user"
+        and any(bodies[i][0] == "body" and policies.has_login_context(bodies[i][1]) for i in group)
+    )
+    return MappingProxyType(dict(expanded_ranges())), selected, frozenset(chain.from_iterable(login_groups))
 
 
 def protect_chat(
@@ -369,7 +376,7 @@ def protect_chat(
         and messages[i].content in ("OK", "Okay", "Done", "好的", "收到", "明白")
     )
     detector: Final = policies.gateway_detector()
-    input_ranges, notice_users = _user_inputs(messages, bodies, message_indexes, metadata)
+    input_ranges, notice_users, login_fields = _user_inputs(messages, bodies, message_indexes, metadata)
     image_start: Final = len(messages) + len(parts) - len(image_texts)
     notice_images: Final = frozenset(
         image_start + offset for offset, position in enumerate(image_positions) if position in notice_users
@@ -387,6 +394,9 @@ def protect_chat(
         users=users,
         input_ranges=input_ranges,
         notice_users=frozenset() if summary else notice_users | notice_images,
+        login_fields=login_fields.union(
+            image_start + offset for offset, position in enumerate(image_positions) if position in login_fields
+        ),
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
         blocked_pages=blocked_pages,

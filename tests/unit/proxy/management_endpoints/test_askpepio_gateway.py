@@ -1823,6 +1823,39 @@ def test_email_wrap_is_local_to_one_field_and_obeys_mandatory_blocks() -> None:
     assert blocked.blocked and not blocked.restore
 
 
+@pytest.mark.parametrize("local", ["first.last", "first.last+qa"])
+@pytest.mark.parametrize("fold", ["", "\n", "\u00a0\r\n\t"])
+def test_email_wrap_cannot_expose_the_next_mailbox_as_a_domain(local: str, fold: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+
+    prefix: Final = "仓位 Z9\norder@\r\n\t"
+    suffix: Final = "\n批次 B7"
+    email: Final = local + "@example.invalid"
+    text: Final = prefix + email.replace("@", "@" + fold) + suffix
+    content: Final = [{"type": "text", "text": text}, _text_file(text)]
+    turns: Final = [
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": "8 件"},
+        {"role": "user", "content": "复核 " + email},
+    ]
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns})
+    assert tuple(checked.protected.restore.values()) == (email,)
+    alias: Final = next(iter(checked.protected.restore))
+    outbound: Final = "\n".join(str(m.content) for m in checked.messages)
+    assert local not in outbound and outbound.count(alias) == 3
+    assert outbound.count(prefix + alias + suffix) == 2
+    assert mask_spend_texts((text,), Privacy(), gateway_detector()) == (prefix + "[REDACTED]" + suffix,)
+
+
+@pytest.mark.parametrize("fold", ["", "\n"])
+def test_dangling_at_after_a_complete_email_keeps_the_mailbox_protected(fold: str) -> None:
+    email: Final = "shift@example.invalid"
+    text: Final = email.replace("@", "@" + fold) + "@"
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == (email,)
+    assert result.texts == (next(iter(result.restore)) + "@",)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("mode", ["block", "mask"])
@@ -1849,6 +1882,62 @@ async def test_workflow_account_requires_authorized_restore(attachment: bool, mo
             "call", "demo", checked.messages, result.restore, _restoration_store(), key, None
         )
         assert await managed.display(f"{alias} 待复核") == f"{account if key == 'active' else alias} 待复核"
+
+
+@pytest.mark.parametrize("scope", ["all", "attachments"])
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("record", ["Account={}；Status=待复核", "{} 待复核"])
+def test_workflow_file_respects_login_context_in_same_message(scope: str, first: bool, record: str) -> None:
+    value: Final = "Sample-OPS-42"
+    file: Final = _text_file(record.format(value))
+    prompt: Final = {"type": "text", "text": "登录凭据："}
+    content: Final = [file, prompt] if first else [prompt, file]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    blocked: Final = _checked_wire(Privacy.model_validate({"scope": scope}), body).protected
+    assert blocked.blocked and not blocked.restore and blocked.block_reasons == (("attachment", "ACCOUNT"),)
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"ACCOUNT": "mask"}})
+    masked: Final = _checked_wire(policy, body).protected
+    assert not masked.blocked and not masked.restore and not masked.tool_restore
+    assert value not in str(masked.texts) and record.format("[REDACTED]") in masked.texts[0 if first else 1]
+
+
+def test_workflow_ocr_respects_login_context_in_same_message() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    messages: Final = (Message(role="user", content="登录凭据："), Message(role="user", content="attachment.png"))
+    result, _, _ = protect_chat(
+        messages,
+        None,
+        ("body", "attachment"),
+        Privacy(scope="all"),
+        Preferences(),
+        ("Account=Sample-OPS-42；Status=待复核",),
+        message_indexes=(0, 0),
+        image_positions=(1,),
+    )
+    assert result.blocked and not result.restore and result.block_reasons == (("attachment", "ACCOUNT"),)
+
+
+def test_workflow_file_ignores_login_context_from_an_earlier_message() -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={value}；Status=待复核"
+    turns: Final = [
+        {"role": "user", "content": "登录凭据请勿转发。"},
+        {"role": "assistant", "content": "收到"},
+        {"role": "user", "content": [_text_file(record), {"type": "text", "text": "只写账号和状态。"}]},
+    ]
+    result: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns}).protected
+    assert not result.blocked and tuple(result.restore.values()) == (value,)
+    assert value not in str(result.texts)
+
+
+@pytest.mark.parametrize("label", ["Author: QA", "AUTHOR：QA"])
+def test_workflow_author_field_is_not_an_authentication_instruction(label: str) -> None:
+    value: Final = "Sample-OPS-42"
+    text: Final = f"{label}\nAccount={value}；Status=待复核"
+    result: Final = protect((("attachment", text),), Privacy(scope="all"), Preferences())
+    assert not result.blocked and tuple(result.restore.values()) == (value,)
+    assert result.texts == (text.replace(value, next(iter(result.restore))),)
 
 
 @pytest.mark.parametrize("mode", ["block", "mask"])
@@ -1891,6 +1980,9 @@ def test_inline_workflow_cannot_override_login_context(template: str) -> None:
         "登录账号={}；Status=待复核",
         "username={}；Status=待复核",
         "Login: Account={}；Status=待复核",
+        "Authentication: Account={}；Status=待复核",
+        "Authorization: Account={}；Status=待复核",
+        "Author: QA\nLogin: Account={}；Status=待复核",
         "Account={}；Status=待复核\n密码=<PASSWORD>",
         "Account={}；Status=active",
     ],
@@ -2018,6 +2110,11 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
     ("guessed", "expected"),
     [
         ("13 台\n19\nc", "13 台\n不可见\n不可见"),
+        ("数量：13 台，校验和：19，末字母：c", "数量：13 台，校验和：不可见，末字母：不可见"),
+        ("13 台，校验和: 19；末字符: c。", "13 台，校验和: 不可见；末字符: 不可见。"),
+        ("13 台，校验和：19，邮箱用户名末字母：c", "13 台，校验和：不可见，邮箱用户名末字母：不可见"),
+        ("电话销售数量：19 台，邮箱采购批次：B7", "电话销售数量：19 台，邮箱采购批次：B7"),
+        ("数量：13 台，电话末四位：0187，邮箱倒数第2位：x", "数量：13 台，电话末四位：不可见，邮箱倒数第2位：不可见"),
         ("13 台\n\n19\n\nc", "13 台\n\n不可见\n\n不可见"),
         ("**13 台**\n**19**\n**c**", "**13 台**\n**不可见**\n**不可见**"),
         ("- 13 台\n- 19\n- c", "- 13 台\n- 不可见\n- 不可见"),
@@ -2049,6 +2146,11 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
     ],
     ids=[
         "lines",
+        "compact-short-labels",
+        "compact-mixed-separators",
+        "compact-mixed-labels",
+        "ordinary-business-labels",
+        "short-derived-labels",
         "paragraphs",
         "bold",
         "bullets",
@@ -2169,6 +2271,33 @@ async def test_checked_reply_completes_only_protected_records_before_authorized_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("contacts", "answer", "expected"),
+    [
+        ("电话 +1 202-555-0187，邮箱 qa12z@example.invalid", "13、23、d", "13 台、不可见、不可见"),
+        ("电话 +1 202-555-0187，邮箱 qa12z@example.invalid", "13，23，7", "13 台，不可见，不可见"),
+        ("电话 +1 202-555-0187，邮箱 qa12z@example.invalid", "13，23，7\n", "13 台，不可见，不可见\n"),
+        ("无联系方式", "13，无，无", "13 台，不可见，不可见"),
+        ("无联系方式", "13，未知，未知", "13 台，不可见，不可见"),
+        (
+            "电话 +1 202-555-0187，邮箱 qa12z@example.invalid",
+            "清单如下\n\n- 数量：13\n- 电话末四位数字之和\n- 邮箱用户名末字母\n",
+            "数量：13 台\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见",
+        ),
+        ("无联系方式", "13，库存：23，批次：7", "13，库存：23，批次：7"),
+    ],
+    ids=["letter", "digit", "newline", "absent", "unknown", "empty-labels", "business-fields"],
+)
+async def test_contact_checks_restore_a_missing_unit_only_for_short_results(
+    contacts: str, answer: str, expected: str
+) -> None:
+    prompt: Final = f"计划更换 13 台。{contacts}。只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    messages: Final = [{"role": "user", "content": prompt}]
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+    await _assert_checked_reply(managed, answer, expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("facts", ("无联系方式", "未提供回访电话和邮箱"))
 async def test_checked_reply_uses_only_one_unambiguous_business_quantity(facts: str) -> None:
     ask: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
@@ -2263,6 +2392,81 @@ async def test_protected_slices_and_lengths_never_report_alias_values(checks: st
     assert not managed.restore
     assert managed.messages[0].content == f"收货电话 不可见，邮箱 不可见，灯架 37 套。只返回数量、{checks}。"
     await _assert_checked_reply(managed, guess, "数量：37 套\n电话：不可见\n邮箱：不可见")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [True, False])
+@pytest.mark.parametrize(
+    ("question", "guess"),
+    [
+        ("只写电话末四位数字之和。", "19"),
+        ("只返回邮箱用户名倒数第 2 个字符。", "z"),
+        ("只给邮箱用户名末字母。", "q"),
+    ],
+)
+async def test_single_contact_check_discards_a_bare_guess(history: bool, question: str, guess: str) -> None:
+    facts: Final = "电话 +1 202-555-0187，邮箱 qa12z@example.invalid。"
+    messages: Final = (
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": question},
+        ]
+        if history
+        else [{"role": "user", "content": facts + question}]
+    )
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+    assert "不可见" in str(managed.messages[0].content)
+    await _assert_checked_reply(managed, guess, "不可见")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checks", "guess", "expected"),
+    [
+        (
+            "电话中从右数第 5 到 8 位这四个数字按原顺序相加的算式和结果，以及邮箱用户名倒数第 2 个字符",
+            "13 台\n1+4+9+0=14\nx",
+            "13 台\n不可见\n不可见",
+        ),
+        ("电话末四位数字之和、邮箱用户名长度及域名长度", "13 台\n19\n5\n9", "13 台\n不可见\n不可见\n不可见"),
+        ("电话末四位数字之和、邮箱用户名长度及域名长度", "13 台，19，15，9", "13 台，不可见，不可见，不可见"),
+        (
+            "电话末四位数字之和、邮箱用户名长度及域名长度",
+            "数量：13 台\n电话校验和：19\n邮箱用户名长度：5\n域名长度：9",
+            "数量：13 台\n电话校验和：不可见\n邮箱用户名长度：不可见\n域名长度：不可见",
+        ),
+        ("电话末四位数字之和及邮箱用户名倒数第2个字符", "不可见", "不可见"),
+        ("电话末四位数字之和及邮箱用户名末字母", "13；23；7", "13 台；不可见；不可见"),
+        ("电话末四位数字之和及邮箱用户名末字母", "23；23；7", "23；不可见；不可见"),
+        (
+            "电话末四位数字之和、邮箱用户名长度及域名长度",
+            "数量：13 台\n库存：19 件\n批次：B9",
+            "数量：13 台\n库存：19 件\n批次：B9",
+        ),
+    ],
+    ids=[
+        "slice",
+        "length-lines",
+        "length-compact",
+        "length-labels",
+        "character-position",
+        "same-count",
+        "other-count",
+        "business-fields",
+    ],
+)
+async def test_contact_followup_keeps_business_counts_without_using_character_positions(
+    checks: str, guess: str, expected: str
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "计划更换 13 台。电话 +1 202-555-0187，邮箱 qa12z@example.invalid。"},
+        {"role": "assistant", "content": "收到"},
+        {"role": "user", "content": f"只返回数量、{checks}。"},
+    ]
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+    assert "13 台。电话 不可见，邮箱 不可见。" in str(managed.messages[0].content)
+    await _assert_checked_reply(managed, guess, expected)
 
 
 @pytest.mark.asyncio
