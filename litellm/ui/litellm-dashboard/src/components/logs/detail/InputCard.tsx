@@ -11,7 +11,7 @@ import { SectionHeader } from "./SectionHeader";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { HistoryTree } from "./HistoryTree";
 import { SimpleMessageBlock } from "./SimpleMessageBlock";
-import { groupInputMessages, runtimeContextLabel } from "./inputMessages";
+import { groupInputMessages, runtimeContextLabel, splitSenderMetadata } from "./inputMessages";
 
 interface InputCardProps {
   messages: ParsedMessage[];
@@ -28,9 +28,10 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
   }
 
   const { system, history, current, contexts } = groupInputMessages(messages);
+  const currentText = current && splitSenderMetadata(current);
 
   const handleCopy = () => {
-    const content = current?.content || "";
+    const content = currentText?.content ?? "";
     void copyToClipboard(content, t("logs.detail.inputCard.copied"));
   };
 
@@ -56,11 +57,7 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
         )}
         <HistoryTree messages={history} />
         {current && (
-          <SimpleMessageBlock
-            label={current.role.toUpperCase()}
-            content={current.content}
-            toolCalls={current.toolCalls}
-          />
+          <SimpleMessageBlock label={current.role.toUpperCase()} {...currentText} toolCalls={current.toolCalls} />
         )}
         {contexts.map((context, index) => (
           <div key={index} className="mt-2">

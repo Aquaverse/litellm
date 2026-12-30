@@ -10,7 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ParsedMessage } from "./prettyMessagesTypes";
 import { SimpleMessageBlock } from "./SimpleMessageBlock";
 import { CollapsibleMessage } from "./CollapsibleMessage";
-import { isRuntimeContext, runtimeContextLabel } from "./inputMessages";
+import { isRuntimeContext, runtimeContextLabel, splitSenderMetadata } from "./inputMessages";
 
 interface HistoryTreeProps {
   messages: ParsedMessage[];
@@ -45,7 +45,7 @@ export function HistoryTree({ messages }: HistoryTreeProps) {
             <SimpleMessageBlock
               key={index}
               label={msg.role.toUpperCase()}
-              content={msg.content}
+              {...splitSenderMetadata(msg)}
               toolCalls={msg.toolCalls}
               isCompact={true}
             />

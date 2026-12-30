@@ -1,32 +1,40 @@
 /**
- * SimpleMessageBlock - Simple message display without collapsing
+ * SimpleMessageBlock - Message body with optional sender metadata
  * Used for messages in tree view and last user message
  */
 
 import { cn } from "@/lib/cva.config";
 import { ToolCall } from "./prettyMessagesTypes";
 import { SimpleToolCallBlock } from "./SimpleToolCallBlock";
+import { CollapsibleMessage } from "./CollapsibleMessage";
+import { senderLabel } from "./inputMessages";
 
 interface SimpleMessageBlockProps {
   label: string;
   content?: string;
+  senderMetadata?: string;
   toolCalls?: ToolCall[];
   isCompact?: boolean;
 }
 
-export function SimpleMessageBlock({ label, content, toolCalls, isCompact = false }: SimpleMessageBlockProps) {
-  // Don't show "null" for empty content
-  const displayContent = content && content !== "null" && content.length > 0 ? content : null;
+export function SimpleMessageBlock({
+  label,
+  content,
+  senderMetadata,
+  toolCalls,
+  isCompact = false,
+}: SimpleMessageBlockProps) {
+  const displayContent = content === "null" && !senderMetadata ? null : content;
   const hasToolCalls = toolCalls && toolCalls.length > 0;
 
-  // If no content and no tool calls, don't render
-  if (!displayContent && !hasToolCalls) {
+  if (!displayContent && !senderMetadata && !hasToolCalls) {
     return null;
   }
 
   return (
     <div className={cn(isCompact && "mb-2")}>
       <span className="mb-[3px] block text-[10px] uppercase tracking-[0.5px] text-muted-foreground">{label}</span>
+      {senderMetadata && <CollapsibleMessage label={senderLabel} content={senderMetadata} />}
 
       {displayContent && (
         <div

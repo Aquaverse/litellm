@@ -10,6 +10,31 @@ vi.mock("@/utils/dataUtils", () => ({ copyToClipboard: vi.fn() }));
 const context = (text: string) => `OpenClaw runtime context:\n${text}\nEnd OpenClaw runtime context.`;
 
 describe("OpenClaw log inputs", () => {
+  it("shows and copies only the body while keeping each sender and runtime block independently accessible", async () => {
+    const user = userEvent.setup();
+    const earlier = 'Sender (untrusted metadata):\n```json\n{\n  "label": "Earlier sender"\n}\n```\n\nEarlier request';
+    const latest =
+      '[Wed 2026-12-30 11:25 GMT+8] Conversation info: ⟦openclaw:ctx⟧\n```json\n{"sender":{"id":"Current sender"}}\n```\n\nhello';
+    const messages = [earlier, latest, context("Current context")].map((content) => ({ role: "user", content }));
+    render(<PrettyMessagesView request={{ messages }} response={null} />);
+
+    expect(screen.getByText("hello")).toBeVisible();
+    expect(screen.getByText(/Current sender/)).not.toBeVisible();
+    expect(screen.getByText(/GMT\+8/)).not.toBeVisible();
+    const sender = /Sender \(untrusted metadata\)/i;
+    await user.click(screen.getByRole("button", { name: sender }));
+    expect(screen.getByText(/Current sender/)).toBeVisible();
+    expect(screen.getByText(/Current context/)).not.toBeVisible();
+    await user.click(screen.getByRole("button", { name: /copy input/i }));
+    expect(copyToClipboard).toHaveBeenLastCalledWith("hello", "Input copied");
+    await user.click(screen.getByRole("button", { name: /history \(1 message\)/i }));
+    expect(screen.getByText("Earlier request")).toBeVisible();
+    expect(screen.getByText(/Earlier sender/)).not.toBeVisible();
+    await user.click(screen.getByRole("button", { name: sender, expanded: false }));
+    expect(screen.getByText(/Earlier sender/)).toBeVisible();
+    expect(screen.getByText(/Current sender/)).toBeVisible();
+  });
+
   it("shows and copies the actual input and keeps each turn's context independently expandable", async () => {
     const user = userEvent.setup();
     const messages = [
