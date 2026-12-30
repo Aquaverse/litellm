@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.router_utils.pre_call_checks.chatgpt_capacity import Admission
     from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
     from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
@@ -209,7 +210,7 @@ class OptionalChecks:
         return group is not None and group.routing_strategy == "priority"
 
     def _group_has_alternatives(self, model: str) -> bool:
-        return len(self._hosted._core_deployments_named(model) or ()) > 1  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+        return len(self._deployments_named(model)) > 1
 
     async def repin_session_after_success(
         self, litellm_params: Mapping[str, object], response: object, cooldowns: "CooldownCache"
@@ -232,7 +233,8 @@ class OptionalChecks:
             if model_group is None or self._is_priority_group(model_group):
                 return
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
-                model=model_group, team_id=get_request_team_id(litellm_params)
+                model=model_group,
+                team_id=callback.get_served_team_id(litellm_params) or get_request_team_id(litellm_params),
             )
             cooldown_ids: Final = frozenset(
                 model_id
@@ -240,8 +242,12 @@ class OptionalChecks:
                     model_ids=list(registered_ids), parent_otel_span=None
                 )
             )
+            deployment_name: Final = callback.get_served_deployment_name(litellm_params)
             await callback.async_repin_session_after_success(
-                litellm_params, model_group, registered_ids - cooldown_ids - _declined_session_pin(litellm_params)
+                litellm_params,
+                model_group,
+                registered_ids - cooldown_ids - _declined_session_pin(litellm_params),
+                () if deployment_name is None else self._deployments_named(deployment_name),
             )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)
@@ -257,7 +263,17 @@ class OptionalChecks:
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
             session_pin_admits=self._session_pin_admits,
+            registered_deployment_ids=self._registered_deployment_ids,
+            deployments_named=self._deployments_named,
         )
+
+    def _deployments_named(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        return self._hosted._core_deployments_named(model_name) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+
+    def _registered_deployment_ids(self, model_group: str, team_id: str | None) -> Sequence[str]:
+        if team_id is None:
+            return self._hosted._core_get_model_ids(model_group)  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+        return tuple(self._hosted._core_get_candidate_model_ids_for_route(model=model_group, team_id=team_id))  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
 
     async def _session_pin_admits(
         self,
@@ -304,6 +320,8 @@ class OptionalChecks:
         existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
         existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
         existing.session_pin_admits = self._session_pin_admits
+        existing.registered_deployment_ids = self._registered_deployment_ids
+        existing.deployments_named = self._deployments_named
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 
@@ -356,9 +374,13 @@ class OptionalChecks:
         if checks is None:
             return
         if "chatgpt_quota" in checks and self.chatgpt_quota is None:
-            from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota, RedisQuotaStore
+            from litellm.router_utils.pre_call_checks.chatgpt_quota import ChatGPTQuota
+            from litellm.router_utils.pre_call_checks.chatgpt_store import SharedQuotaStore
 
-            self.chatgpt_quota = ChatGPTQuota(RedisQuotaStore(self._cache))
+            ttl: Final = self.deployment_affinity_ttl_seconds
+            self.chatgpt_quota = ChatGPTQuota(
+                SharedQuotaStore(self._cache), affinity_ttl=ttl if isinstance(ttl, int) else 3600
+            )
         self._add_affinity(checks)
         self._add_encrypted_content_affinity("encrypted_content_affinity" in checks)
         for name in checks:
@@ -898,7 +920,12 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
+        self,
+        step: Mapping[str, object],
+        request: Mapping[str, object],
+        messages: object,
+        input: object,
+        admission: "Admission | None" = None,
     ) -> tuple[object, BaseException | None]:
         """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
         filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
@@ -924,6 +951,7 @@ class RustOptionalChecks:
                     tuple(d for item in remaining if (d := as_str_mapping(item)) is not None),
                     narrowed,
                     preferred,
+                    admission,
                 )
                 if quota is not None
                 else (frozenset[str](), preferred)

@@ -439,6 +439,66 @@ async def test_gateway_reserves_once_and_bills_only_delivered_tokens(
     assert (balance.spent, balance.reserved, balance.available) == (2100, 0, 7900)
 
 
+@pytest.mark.parametrize(
+    "model,spend,cache_hit",
+    [
+        ("gpt-6-luna", 0.0, False),
+        ("gpt-6.3-astra", 0.0, False),
+        ("gpt-6.3-astra", 0.0, True),
+        ("gpt-6.3-astra", 0.00042, False),
+    ],
+)
+async def test_subscription_reserves_and_settles_once_with_the_admission_price(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch, model: str, spend: float, cache_hit: bool
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import balances, entries, publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Budget, Budgets, Revision
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, Message, admit
+
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "5")
+    router: Final = Router(model_list=[{"model_name": "demo", "litellm_params": {"model": f"chatgpt/{model}"}}])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    store: Final = await _managed_chat_store(db, Privacy(scope="user"))
+    conn: Final = store.gateway_reader()
+    budget: Final = Budget(scope="organization", period="monthly", amount_micros=1_000_000, mode="block")
+    revision: Final = Revision(operation_id="budget", expected_version=0)
+    await publish(conn, "org", "budgets", "operator", revision, Budgets(rules=(budget,)))
+    chat: Final = Chat(model="demo", messages=(Message(role="user", content="Hello"),), max_tokens=64)
+    call: Final = await admit(store, "org", "bound", chat, None)
+    pending: Final = (await entries(conn, "org"))[0]
+    rate: Final = pending.snapshot.rate
+    assert rate is not None and pending.reserved > 0
+    assert (await balances(conn, "org"))[0].reserved == pending.reserved
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "9")
+    for status in ("failure", "success"):
+        await db.litellm_spendlogs.create(
+            data={
+                "request_id": uuid4().hex,
+                "litellm_call_id": call.call_id,
+                "organization_id": "org",
+                "api_key": "bound",
+                "spend": spend,
+                "cache_hit": str(cache_hit),
+                "prompt_tokens": 20,
+                "completion_tokens": 30,
+                "total_tokens": 50,
+                "status": status,
+                "model": model,
+                "call_type": "completion",
+                "startTime": _START,
+                "endTime": _START,
+            }
+        )
+    expected: Final = 2100 if spend else 0 if cache_hit else rate.price(20, 30)
+    settled: Final = await entries(conn, "org")
+    assert settled == await entries(conn, "org")
+    assert [(row.status, row.amount, row.reserved) for row in settled] == [("settled", expected, 0)]
+    balance: Final = (await balances(conn, "org"))[0]
+    assert (balance.spent, balance.reserved, balance.available) == (expected, 0, budget.amount_micros - expected)
+
+
 async def _console_client(db: Prisma, scopes: tuple[str, ...]) -> AsyncClient:
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient

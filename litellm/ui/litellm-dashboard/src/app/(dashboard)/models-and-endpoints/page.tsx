@@ -13,6 +13,7 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { useUrlTab } from "@/hooks/useUrlTab";
+import ConnectCodex from "@/components/codex-accounts/ConnectCodex";
 import { all_admin_roles, internalUserRoles } from "@/utils/roles";
 import { autoRouterCreationScope, canCreateModels } from "@/utils/modelPermissions";
 import BetaBadge from "@/components/BetaBadge";
@@ -20,7 +21,7 @@ import ModelInfoView from "@/components/model_info_view";
 import TeamInfoView from "@/components/team/TeamInfo";
 import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/detailNavigation";
 import { useModelDashboardData } from "@/app/(dashboard)/models-and-endpoints/useModelDashboardData";
-import AllModelsPanel from "@/app/(dashboard)/models-and-endpoints/panels/AllModelsPanel";
+import ModelsViewSwitcher from "./panels/model-groups/ModelsViewSwitcher";
 import AutoRoutersTabPanel from "@/app/(dashboard)/models-and-endpoints/panels/AutoRoutersTabPanel";
 import AddModelPanel from "@/app/(dashboard)/models-and-endpoints/panels/AddModelPanel";
 import LlmCredentialsPanel from "@/app/(dashboard)/models-and-endpoints/panels/LlmCredentialsPanel";
@@ -79,7 +80,7 @@ const TAB_LABELS: Record<ModelTabSlug, ParseKeys> = {
 const renderPanel = (key: string) => {
   switch (key) {
     case BASE_TAB_KEY:
-      return <AllModelsPanel />;
+      return <ModelsViewSwitcher />;
     case "auto-routers":
       return <AutoRoutersTabPanel />;
     case "add":
@@ -169,9 +170,7 @@ export default function ModelsAndEndpointsPage() {
 
   const handleAddModel = () => handleTabChange("add");
 
-  const allModelsLabel = isAdmin
-    ? t("modelsAndEndpoints.page.tabs.deployedModels")
-    : t("modelsAndEndpoints.page.tabs.yourModels");
+  const allModelsLabel = t("modelsAndEndpoints.page.tabs.models");
   const tabLabel = (slug: "" | ModelTabSlug): React.ReactNode => {
     if (!slug) return allModelsLabel;
     if (slug === "access-group-budgets") {
@@ -208,10 +207,13 @@ export default function ModelsAndEndpointsPage() {
       <PageHeader
         aside={
           !modelId && canCreate ? (
-            <Button onClick={handleAddModel} aria-pressed={activeKey === "add"}>
-              <Plus />
-              {t("modelsAndEndpoints.page.tabs.add")}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <ConnectCodex role={userRole} readOnly={isViewOnly} controlPlane={Boolean(controlPlane)} />
+              <Button onClick={handleAddModel} aria-pressed={activeKey === "add"}>
+                <Plus />
+                {t("modelsAndEndpoints.page.tabs.add")}
+              </Button>
+            </div>
           ) : undefined
         }
       >

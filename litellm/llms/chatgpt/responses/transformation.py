@@ -5,7 +5,7 @@ import httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 from pydantic import TypeAdapter
 
-from litellm.exceptions import AuthenticationError
+from litellm.exceptions import AuthenticationError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.core_helpers import process_response_headers, require_get
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
@@ -72,6 +72,31 @@ def _system_item_as_developer(item: ResponseInputItemParam) -> ResponseInputItem
     )
 
 
+def _check_continuation(model: str, previous_id: object, request_input: object) -> None:
+    if not previous_id:
+        return
+    from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
+    from litellm.responses.litellm_completion_transformation.transformation import resent_reply_count
+
+    if resent_reply_count(request_input) or holds_compaction_summary(request_input):
+        return
+    message: Final = (
+        "ChatGPT Codex does not store previous responses. Send the full conversation in input "
+        "and omit previous_response_id."
+    )
+    raise UnresolvablePreviousResponseError(
+        message=message,
+        model=model,
+        llm_provider="chatgpt",
+        body={
+            "type": "invalid_request_error",
+            "param": "previous_response_id",
+            "code": "previous_response_not_found",
+            "message": message,
+        },
+    )
+
+
 class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def __init__(self, authenticator: Authenticator | None = None) -> None:
         super().__init__()
@@ -125,6 +150,7 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, object],
     ) -> dict[str, object]:
+        _check_continuation(model, response_api_optional_request_params.get("previous_response_id"), input)
         request: Final = super().transform_responses_api_request(
             model,
             [{"role": "user", "content": input}]
@@ -159,7 +185,6 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             "tool_choice",
             "parallel_tool_calls",
             "reasoning",
-            "previous_response_id",
             "truncation",
             "text",
             "max_output_tokens",
@@ -179,6 +204,19 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             **({"service_tier": service_tier} if service_tier is not None else {}),
             **lite_overrides,
         }
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: GenericLiteLLMParams,
+    ) -> Mapping[str, object]:
+        _check_continuation(
+            model, extra_body.get("previous_response_id"), extra_body.get("input", request.get("input"))
+        )
+        fields: Final = super().transform_extra_body(extra_body, request, model, litellm_params)
+        return {k: v for k, v in fields.items() if k != "previous_response_id"}
 
     def transform_response_api_response(
         self,

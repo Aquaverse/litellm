@@ -173,6 +173,7 @@ class Managed:
     allow_message_logging: bool = False
     hidden_checks: frozenset[str] = frozenset()
     reply_fields: ReplyFields | None = field(default=None, repr=False)
+    spend_masking_policy: Privacy | None = field(default=None, repr=False)
 
     @property
     def needs_restoration(self) -> bool:
@@ -730,6 +731,7 @@ async def admit(
             raise HTTPException(422, reason)
         raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason)
     metadata: Final = chat.metadata or {}
+    permits_logging: Final = not metadata.get("turn_off_message_logging") and not _no_retention(metadata)
     return Managed(
         call_id,
         chat.model,
@@ -742,11 +744,8 @@ async def admit(
         privacy_notice=protected.privacy_notice,
         hidden_checks=protected.hidden_checks,
         reply_fields=protected.reply_fields,
-        allow_message_logging=(
-            protected.allow_message_logging
-            and not metadata.get("turn_off_message_logging")
-            and not _no_retention(metadata)
-        ),
+        allow_message_logging=protected.allow_message_logging and permits_logging,
+        spend_masking_policy=privacy if permits_logging and protected.mask_logs_separately else None,
         tool_restore=protected.tool_restore if chat.tools and chat.tool_choice != "none" else {},
         legacy_binding=entry.snapshot.provider_id is not None or owner.member_id in catalog.member_providers,
         phone_tail_requested=chat.phone_tail_requested() and protected.can_restore_phone_tail(),

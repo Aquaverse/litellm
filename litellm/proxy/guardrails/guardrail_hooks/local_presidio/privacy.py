@@ -64,6 +64,7 @@ from .recognizers import (
     remote_analysis_budget,
 )
 from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, contact_fields, requested_fields
+from .restorer import stream_restorer
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
 from .vision_pixels import compact
@@ -143,23 +144,22 @@ _MAX_FILE_BLOCKS: Final = 512
 _CARD_SEPARATOR: Final = r"(?:[ \t\u00a0\u202f\u3000]+|[-\u2010\u2011\uff0d])"
 _CARD_QUADS: Final = rf"(?:\d{{4}}{_CARD_SEPARATOR}){{3}}\d{{4}}"
 _FOLLOWING_CARD: Final = re.compile(rf"{_CARD_SEPARATOR}{_CARD_QUADS}")
-_EMAIL_DOMAIN: Final = r"[\w.-]{1,253}\.[a-zA-Z]{2,}"
+_HAN: Final = r"[\u3400-\u4dbf\u4e00-\u9fff]"
+_EMAIL_DOMAIN: Final = rf"(?:[\w.-]{{1,253}}?\.[a-zA-Z]{{2,}}(?={_HAN})|[\w.-]{{1,253}}\.[a-zA-Z]{{2,}})"
 _MAILBOX_CHAR: Final = re.compile(r"[a-zA-Z0-9._%+-]")
+_ASCII_LOCAL: Final = rf"{_MAILBOX_CHAR.pattern}{{1,64}}"
+_MAILBOX_BOUNDARY: Final = re.compile(rf"{_HAN}+(?=[a-zA-Z0-9_]{_MAILBOX_CHAR.pattern}*\Z)")
 _CONTACT_JOIN: Final = r"以及|或者|还有|[和与及或]"
 _CONTACT_GAP: Final = re.compile(rf"\s*(?:{_CONTACT_JOIN}|and|or|[,，;；、_/|&])\s*|\s+", re.I)
 _CONTACT_TYPES: Final = frozenset(("EMAIL", "PHONE", "CARD", "ID", "IP", "ADDRESS", "PERSON"))
 _MASKED_MOBILE: Final = re.compile(r"(?:\+?86)?1[3-9][0-9]\*{4}[0-9]{4}")
 _EMAIL_CONNECTOR: Final = re.compile(
     rf"(?:(?P<domain>(?<=[\w.%+-]){EMAIL_AT}{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
-    rf"(?=[a-zA-Z0-9._%+-]{{1,64}}{EMAIL_AT}{_EMAIL_DOMAIN})"
+    rf"(?={_ASCII_LOCAL}{EMAIL_AT}{_EMAIL_DOMAIN})"
 )
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
-        "EMAIL": re.compile(
-            r"(?:[\u4e00-\u9fff]{0,40}(?:给|是|为|将|把|发到|发往|联系|登录|邮箱(?:地址)?|收件人|记下|记住|抄送|密送)"
-            r"(?=[a-zA-Z0-9]))?"
-            rf"(?P<email>[\w.%+-]{{1,64}}{EMAIL_AT}{_EMAIL_DOMAIN})"
-        ),
+        "EMAIL": re.compile(rf"(?P<local>[\w.%+-]{{1,64}}){EMAIL_AT}{_EMAIL_DOMAIN}"),
         "PHONE": CN_MOBILE_RE,
         "PERSON": re.compile(
             r"(?:(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为]|联系)[ \t]*"
@@ -332,6 +332,7 @@ class Protection:
     reply_fields: ReplyFields | None = field(default=None, repr=False)
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
+    mask_logs_separately: bool = False
 
     def block_error(self) -> HTTPException:
         reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
@@ -376,9 +377,25 @@ def _card_spans(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
             yield m.start(), cursor
 
 
+def _email_bounds(m: re.Match[str]) -> tuple[int, int]:
+    if m.start() and m.string[m.start() - 1] == "<" and m.string.startswith(">", m.end()):
+        return m.span()
+    boundary: Final = _MAILBOX_BOUNDARY.search(m.string, m.start(), m.end("local"))
+    # Only _email_ranges can establish a conjunction between two complete contacts.
+    if not boundary or _CONTACT_GAP.fullmatch(boundary[0]):
+        return m.span()
+    return boundary.end(), m.end()
+
+
+def _detected_email(text: str, start: int, end: int, action: Action) -> Match:
+    email: Final = _PATTERNS["EMAIL"].fullmatch(text, start, end)
+    bounds: Final = _email_bounds(email) if email else (start, end)
+    return Match(*bounds, "EMAIL", "EMAIL", action)
+
+
 def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
     if cat == "EMAIL":
-        return m.span("email")
+        return _email_bounds(m)
     if cat == "PERSON":
         name: Final = m["name"]
         start, end = m.span("name")
@@ -657,8 +674,8 @@ def _detected(text: str, sample: str, detector: PiiDetector, analysis: OnnxAnaly
             category = _CATEGORIES.get(kind)
             if category is None or category == "TERM":
                 continue
-            if category == "EMAIL" and (email := _PATTERNS["EMAIL"].fullmatch(text, start, end)):
-                yield Match(*email.span("email"), category, category, "replace")
+            if category == "EMAIL":
+                yield _detected_email(text, start, end, "replace")
                 continue
             row = remote.get((start, end, kind))
             if category in {"ADDRESS", "ORGANIZATION"}:
@@ -928,7 +945,10 @@ def _visual_matches(text: str, policy: Privacy, spans: tuple[SpanTuple, ...], en
             if action == "replace" and category == "PHONE" and _MASKED_MOBILE.fullmatch(compact(text[start:end])):
                 continue
             if action == "block" or (enabled and action != "off"):
-                yield Match(start, end, category, category, action)
+                if category == "EMAIL":
+                    yield _detected_email(text, start, end, action)
+                else:
+                    yield Match(start, end, category, category, action)
 
 
 def _scan(
@@ -1265,6 +1285,31 @@ def managed_tier(cfg: LocalPresidioConfig, metadata: Mapping[str, object] | None
     return evaluate_policy_intersection({"metadata": restrictions}, cfg)
 
 
+def mask_spend_texts(texts: tuple[str, ...], policy: Privacy, detector: PiiDetector) -> tuple[str, ...]:
+    categories: Final[tuple[Category, ...]] = (*_ENTITIES, "SECRET", *_CREDENTIALS.values())
+    masking: Final = Privacy(
+        scope="all",
+        rules={category: "mask" for category in categories},
+        keywords=policy.keywords,
+        identifiers=policy.identifiers,
+    )
+    checked: Final = protect(tuple(("body", text) for text in texts), masking, Preferences(), detector=detector)
+    if checked.blocked or not checked.allow_message_logging:
+        return ()
+    if not checked.hits:
+        return checked.texts
+
+    # A reply may repeat a name or credential without the label that identified it in the request.
+    def values() -> Iterator[str]:
+        for text, edits in zip(texts, checked.edits, strict=True):
+            if edits:
+                yield from (text[start:end] for start, end, _ in edits)
+                yield from (text[hit.start : hit.end] for hit in iter_execution_secret_candidates(text))
+
+    matcher: Final = stream_restorer(dict.fromkeys(values(), "[REDACTED]"))
+    return tuple(matcher.feed("", text, True)[0] for text in checked.texts)
+
+
 def vision_categories(kinds: tuple[str, ...]) -> Mapping[str, str]:
     return {c: k for c, k in _ENTITIES.items() if c not in ("TERM", "OTHER_IP") and k in kinds}
 
@@ -1569,6 +1614,9 @@ def protect(
         privacy_notice=privacy_notice,
         hidden_checks=hidden,
         reply_fields=_reply_fields(parts, scan, output, merged, changes_by_part, hidden),
+        mask_logs_separately=(
+            not tier.no_retention and not policy.enabled("body", prefs) and not policy.enabled("attachment", prefs)
+        ),
         allow_message_logging=(
             not tier.no_retention
             and policy.enabled("body", prefs)

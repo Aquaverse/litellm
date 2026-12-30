@@ -356,6 +356,13 @@ def _stream_restored(result: privacy.Protection, text: str) -> str:
     return "".join(stream(char) for char in text) + stream("")
 
 
+def test_remote_email_cannot_expand_over_chinese_prose() -> None:
+    email: Final = "v.lee+qa@example.org"
+    result: Final = _analyze_entity("EMAIL_ADDRESS", f"请转告{email}", Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (email,)
+    assert result.texts == ("请转告" + next(iter(result.restore)),)
+
+
 def test_remote_email_may_include_the_conjunction_but_not_the_preceding_phone() -> None:
     prefix: Final = "手机号：13800001111"
     result: Final = _analyze_entity("EMAIL_ADDRESS", "和qa@example.org", Privacy(scope="all"), prefix)

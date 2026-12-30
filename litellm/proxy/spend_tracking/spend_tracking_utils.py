@@ -8,7 +8,7 @@ from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -61,10 +61,17 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
+from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+from litellm.litellm_core_utils.provider_error_fields import map_nested_error_strings as _map_nested_error_strings
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.litellm_core_utils.served_output_texts import (
+    MASKED_SPEND_TEXTS_KEY,
+    MaskedSpendTexts,
+    keeps_provider_text_for_logging,
+)
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -697,6 +704,39 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
 
 
+def _protected_spend_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    request: Final = as_str_mapping(params.get("proxy_server_request"))
+    if request is None:
+        return params
+    body: Final = as_str_mapping(request.get("body")) or {}
+    # Only these fields were inspected. Caller metadata and extensions can repeat the original prompt.
+    protected: Final = {key: body[key] for key in ("messages", "input", "model", "stream") if key in body}
+    return {**params, "proxy_server_request": {**request, "body": protected}}
+
+
+def _spend_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    masked: Final = kwargs.get(MASKED_SPEND_TEXTS_KEY)
+    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    if not isinstance(masked, MaskedSpendTexts):
+        if params and keeps_provider_text_for_logging(kwargs):
+            return {**kwargs, "litellm_params": _protected_spend_params(params)}
+        return kwargs
+
+    # The proxy keeps generic callbacks redacted. Only the isolated, scanned text goes to the row builders.
+    standard: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+    dynamic: Final = as_str_mapping(kwargs.get("standard_callback_dynamic_params")) or {}
+    messages: Final = [{"role": role, "content": text} for role, text in masked.messages]
+    choices: Final = [
+        {"index": i, "message": {"role": "assistant", "content": text}} for i, text in enumerate(masked.outputs)
+    ]
+    return {
+        **kwargs,
+        "litellm_params": {**params, "proxy_server_request": {"body": {"messages": messages}}},
+        "standard_logging_object": {**standard, "messages": messages, "response": {"choices": choices}},
+        "standard_callback_dynamic_params": {**dynamic, "turn_off_message_logging": not messages},
+    }
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -704,7 +744,7 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    call_kwargs: Final = kwargs if kwargs is not None else {}
+    call_kwargs: Final = dict(_spend_kwargs(kwargs or {}))
 
     if uses_spend_logs_ledger():
         return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
@@ -792,6 +832,26 @@ async def _query_raw_rows(
     return await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
 
 
+class SpendLogEqualityFilters(NamedTuple):
+    sql: str
+    params: tuple[str, ...]
+
+
+def spend_log_equality_filters(
+    team_id: str | None, customer_id: str | None, first_param: int
+) -> SpendLogEqualityFilters:
+    """Leaves an unset filter out of the SQL, since Postgres keeps planning around a `$n IS NULL OR` it cannot drop."""
+    chosen: Final = tuple(
+        (column, value)
+        for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id))
+        if value is not None
+    )
+    return SpendLogEqualityFilters(
+        sql="".join(f"AND {column} = ${index} " for index, (column, _) in enumerate(chosen, start=first_param)),
+        params=tuple(value for _, value in chosen),
+    )
+
+
 async def get_spend_by_team(
     start_date: dt,
     end_date: dt,
@@ -799,7 +859,8 @@ async def get_spend_by_team(
     prisma_client: PrismaClient,
     customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
-    sql_query: Final = """
+    filters: Final = spend_log_equality_filters(team_id, customer_id, first_param=3)
+    sql_query: Final = f"""
     WITH SpendByModelApiKey AS (
         SELECT
             date_trunc('day', sl."startTime") AS group_by_day,
@@ -817,8 +878,7 @@ async def get_spend_by_team(
         WHERE
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-            AND ($3::text IS NULL OR sl.team_id = $3)
-            AND ($4::text IS NULL OR sl.end_user = $4)
+            {filters.sql}
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -855,7 +915,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, *filters.params)
     if db_response is None:
         return []
 
@@ -1341,8 +1401,8 @@ def sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    if not isinstance(error_information, Mapping):
+        return error_information
 
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}
@@ -1358,8 +1418,6 @@ def sanitize_error_information_for_spend_logs(
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
-            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
-
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
                 _OBJECT_MAPPING.validate_python(provider_fields),
                 _redact_prompt_leaks_in_error_string,
@@ -1442,57 +1500,6 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
-def _map_nested_error_strings(
-    value: object,
-    transform: Callable[[str], str],
-    *,
-    redacted_keys: frozenset[str] = frozenset(),
-) -> object:
-    if isinstance(value, str):
-        return transform(value)
-    if not isinstance(value, (Mapping, list)):
-        return value
-    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
-        {} if isinstance(value, Mapping) else []
-    )
-    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
-        (value, root)
-    ]
-    while stack:
-        current, target = stack.pop()
-        if isinstance(current, Mapping) and isinstance(target, dict):
-            for key, item in _OBJECT_MAPPING.validate_python(current).items():
-                if isinstance(key, str) and key.lower() in redacted_keys:
-                    target[key] = REDACTED_BY_LITELM_STRING
-                elif isinstance(item, str):
-                    target[key] = transform(item)
-                elif isinstance(item, Mapping):
-                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
-                    target[key] = child_dict
-                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
-                elif isinstance(item, list):
-                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
-                    target[key] = child_list
-                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
-                else:
-                    target[key] = item
-        elif isinstance(current, list) and isinstance(target, list):
-            for item in _OBJECT_LIST.validate_python(current):
-                if isinstance(item, str):
-                    target.append(transform(item))
-                elif isinstance(item, Mapping):
-                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
-                    target.append(child_dict_item)
-                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
-                elif isinstance(item, list):
-                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
-                    target.append(child_list_item)
-                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
-                else:
-                    target.append(item)
-    return root
-
-
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
     """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
@@ -1551,9 +1558,11 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
 
 def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if litellm_params is None:
+        return False
     return (
-        litellm_params is not None and litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
-    )
+        litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
+    ) or is_redacted_no_log_call(litellm_params)
 
 
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:

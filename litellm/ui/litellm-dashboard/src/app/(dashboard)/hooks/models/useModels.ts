@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
+import type { RuntimePricing } from "@/components/model_dashboard/types";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
 import useAuthorized from "../useAuthorized";
 import { EndpointType, isModeCompatibleWithEndpoint } from "@/components/chat_ui/mode_endpoint_mapping";
@@ -112,10 +113,14 @@ export interface AutoRouterCandidateDeployment {
 }
 
 export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
+  runtime_pricing?: RuntimePricing | null;
   litellm_params?: {
     model?: string | null;
     base_model?: string | null;
+    input_cost_per_token?: number | null;
+    output_cost_per_token?: number | null;
     custom_llm_provider?: string | null;
+    litellm_credential_name?: string | null;
     switchyard_router_config?: unknown;
     complexity_router_config?: unknown;
     complexity_router_default_model?: string | null;
@@ -132,11 +137,15 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     /** False for config.yaml-defined deployments, which the update and delete routes refuse. */
     db_model?: boolean | null;
     base_model?: string | null;
+    input_cost_per_token?: number | null;
+    output_cost_per_token?: number | null;
+    pricing_overrides?: string[];
     blocked?: boolean | null;
     mode?: string | null;
     created_at?: string | null;
     updated_at?: string | null;
     team_id?: string | null;
+    team_public_model_name?: string | null;
     created_by?: string | null;
     access_groups?: string[] | null;
   } | null;
@@ -213,7 +222,7 @@ export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
-  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean; teamId?: string },
 ): Promise<AutoRouterDeployment[]> => {
   const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
     options === undefined
@@ -226,7 +235,7 @@ export const fetchAllModelDeployments = async (
           AUTO_ROUTER_LOOKUP_PAGE_SIZE,
           undefined,
           undefined,
-          undefined,
+          options.teamId,
           undefined,
           undefined,
           undefined,
@@ -264,13 +273,15 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
 
 export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
 
-const useDeployments = <TSelected>(
+export const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
+  teamId?: string,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
+  const listKey = autoRouterListKey(userId, userRole);
   const options: UseQueryOptions<AutoRouterDeployment[], Error, TSelected> = {
-    queryKey: autoRouterListKey(userId, userRole),
-    queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
+    queryKey: teamId ? [...listKey, { teamId }] : listKey,
+    queryFn: () => fetchAllModelDeployments(accessToken!, userId!, userRole!, teamId ? { teamId } : undefined),
     enabled: Boolean(accessToken && userId && userRole),
     select,
     staleTime: AUTO_ROUTER_LIST_STALE_MS,

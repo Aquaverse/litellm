@@ -22,6 +22,19 @@ vi.mock("@/components/model_dashboard/ModelSettingsModal/ModelSettingsModal", ()
   },
 }));
 
+vi.mock("@/components/codex-accounts/useCodexAccounts", () => ({
+  useCodexAccounts: (enabled: boolean) => ({
+    canFetch: enabled,
+    accounts: {
+      data: [
+        { id: "first", email: "alice@example.com", deployment_ids: ["codex-one"] },
+        { id: "second", email: "beth@example.com", deployment_ids: ["codex-two"] },
+      ],
+      refetch: vi.fn(),
+    },
+  }),
+}));
+
 const mockInvalidateQueries = vi.fn();
 vi.mock("@tanstack/react-query", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-query")>();
@@ -540,6 +553,21 @@ describe("AllModelsTab", () => {
     await waitFor(() => {
       expect(lastModelsInfoCall().teamId).toBeUndefined();
     });
+  });
+
+  it("identifies same-name Codex deployments by account and deletes only the selected deployment", async () => {
+    const user = userEvent.setup();
+    setModelsInfo([makeRow({ model_info: { id: "codex-two" } }), makeRow({ model_info: { id: "codex-one" } })]);
+    renderWithProviders(<AllModelsTab {...defaultProps} />);
+    const row = await screen.findByRole("row", { name: /beth@example.com/ });
+    expect(screen.getByText("alice@example.com")).toBeInTheDocument();
+    await user.click(within(row).getByTestId("model-delete-codex-two"));
+    const dialog = within(await screen.findByRole("dialog", { name: "Delete deployment" }));
+    expect(dialog.getByText("beth@example.com")).toBeInTheDocument();
+    expect(dialog.getByText("codex-two")).toBeInTheDocument();
+    expect(dialog.queryByText("alice@example.com")).not.toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: /^delete$/i }));
+    await waitFor(() => expect(mockModelDeleteCall).toHaveBeenCalledWith(MOCK_AUTHORIZED.accessToken, "codex-two"));
   });
 
   it("opens the delete modal from the row and deletes the model", async () => {

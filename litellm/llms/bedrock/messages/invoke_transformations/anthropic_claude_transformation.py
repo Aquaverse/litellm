@@ -51,6 +51,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
+    task_budget_betas,
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
@@ -121,6 +122,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return True
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return False
+
     def supports_diagnostics(self) -> bool:
         return False
 
@@ -134,6 +138,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             )
             if model_supports_beta(model, model_info)
         )
+
+    def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
+        return task_budget_betas(optional_params.get("output_config"))
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
@@ -404,25 +411,6 @@ class AmazonAnthropicClaudeMessagesConfig(
             model,
         )
 
-    def _is_claude_opus_4_5(self, model: str) -> bool:
-        """
-        Check if the model is Claude Opus 4.5.
-
-        Args:
-            model: The model name
-
-        Returns:
-            True if the model is Claude Opus 4.5
-        """
-        model_lower: Final = model.lower()
-        opus_4_5_patterns: Final = [
-            "opus-4.5",
-            "opus_4.5",
-            "opus-4-5",
-            "opus_4_5",
-        ]
-        return any(pattern in model_lower for pattern in opus_4_5_patterns)
-
     def _supports_prompt_cache_ttl(self, model: str) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
         return supports_bedrock_prompt_cache_ttl(model)
@@ -592,7 +580,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
         beta_set.update(auto_betas)
 
-        if injected_thinking_for_clear_thinking:
+        if injected_thinking_for_clear_thinking and self.adds_interleaved_beta_for_injected_thinking():
             beta_set.add("interleaved-thinking-2025-05-14")
 
         if anthropic_model_info.is_eager_input_streaming_used(tools):
@@ -627,7 +615,10 @@ class AmazonAnthropicClaudeMessagesConfig(
         if "tool-search-tool-2025-10-19" in beta_set:
             beta_set.add("tool-examples-2025-10-29")
 
-        model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
+        model_supported_betas: Final = (
+            self.model_specific_anthropic_betas(model, litellm_params)
+            | self.request_specific_anthropic_betas(anthropic_messages_request)  # pyright: ignore[reportUnknownArgumentType]  # built from the base signature's bare dict
+        ) & user_beta_set
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
             {

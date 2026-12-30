@@ -8,6 +8,7 @@ Handles:
 - Combining guardrails from multiple matching policies
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import HTTPException
@@ -33,7 +34,7 @@ class PolicyResolver:
     @staticmethod
     def resolve_inheritance_chain(
         policy_name: str,
-        policies: dict[str, Policy],
+        policies: Mapping[str, Policy],
         visited: set[str] | None = None,
     ) -> list[str]:
         """
@@ -71,7 +72,7 @@ class PolicyResolver:
     @staticmethod
     def resolve_policy_guardrails(
         policy_name: str,
-        policies: dict[str, Policy],
+        policies: Mapping[str, Policy],
         context: PolicyMatchContext | None = None,
         *,
         strict_non_overridable: bool = False,

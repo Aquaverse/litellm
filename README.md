@@ -6,13 +6,17 @@
         </p>
         <p align="center">Open Source AI Gateway for 100+ LLMs. Self-hosted. Enterprise-ready. Call any LLM in OpenAI format.</p>
         <p align="center">
-        <a href="https://render.com/deploy?repo=https://github.com/BerriAI/litellm&amp;blueprintPath=litellm/deploy/render/render.yaml" target="_blank" rel="nofollow"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="40"></a>
-        <a href="https://railway.com/deploy/RhvhdC?referralCode=7mRv9K&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="40"></a>
-        <a href="https://console.aws.amazon.com/cloudshell/home" target="_blank" rel="nofollow"><img src="./.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
-        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="./.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=run-locally" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/run-locally.png" alt="Run Locally" height="40"></a>
+        <a href="https://docs.litellm.ai/docs/proxy/deploy/terraform?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=deploy-aws#aws" target="_blank"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-aws.png" alt="Deploy on AWS" height="40"></a>
+        <a href="https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2FBerriAI%2Fterraform-google-litellm&cloudshell_git_branch=v1.105.0&cloudshell_workspace=examples%2Fdefault&cloudshell_tutorial=TUTORIAL.md&cloudshell_image=gcr.io/ds-artifacts-cloudshell/deploystack_custom_image&shellonly=true" target="_blank" rel="nofollow"><img src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/deploy-on-gcp.png" alt="Deploy on GCP" height="40"></a>
+        </p>
+        <p align="center">
+        <a href="https://railway.com/deploy/RhvhdC?referralCode=7mRv9K&utm_medium=integration&utm_source=template&utm_campaign=generic"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="30"></a>
+        <a href="https://render.com/deploy?repo=https://github.com/BerriAI/litellm&amp;blueprintPath=litellm/deploy/render/render.yaml" target="_blank" rel="nofollow"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="30"></a>
         </p>
     </p>
-<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/enterprise#hosted-litellm-proxy" target="_blank"> Hosted Proxy</a> | <a href="https://litellm.ai/enterprise"target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway" target="_blank">Website</a></h4>
+<h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=proxy-docs" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/python_sdk?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=python-sdk" target="_blank">Python SDK</a> | <a href="https://www.litellm.ai/enterprise?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=enterprise-tier" target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=website" target="_blank">Website</a></h4>
+<p align="center"><b>English</b> | <a href="./.github/README_zh.md">简体中文</a> | <a href="./.github/README_ja.md">日本語</a></p>
 <h4 align="center">
     <a href="https://pypi.org/project/litellm/" target="_blank">
         <img src="https://img.shields.io/pypi/v/litellm.svg" alt="PyPI Version">
@@ -29,7 +33,7 @@
     <a href="https://discord.gg/wuPM9dRgDw">
         <img src="https://img.shields.io/static/v1?label=Chat%20on&message=Discord&color=blue&logo=Discord&style=flat-square" alt="Discord">
     </a>
-    <a href="https://www.litellm.ai/support">
+    <a href="https://www.litellm.ai/support?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=readme-hero&amp;utm_content=slack-badge">
         <img src="https://img.shields.io/static/v1?label=Chat%20on&message=Slack&color=black&logo=Slack&style=flat-square" alt="Slack">
     </a>
     <a href="https://x.com/LiteLLM">
@@ -40,7 +44,7 @@
     </a>
 </h4>
 
-<img alt="LiteLLM AI Gateway" src="https://github.com/user-attachments/assets/c5ee0412-6fb5-4fb6-ab5b-bafae4209ca6" />
+<img alt="LiteLLM AI Gateway" src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/litellm-ai-gateway.jpg" />
 
 ---
 
@@ -101,17 +105,38 @@ points, or bundled dashboard. Install one SDK distribution per environment becau
 `litellm` and `litellm-core` own overlapping Python files. Use `litellm` for the
 proxy, CLI, and optional extras
 
-Build and install core from this checkout while its release integration is pending:
+To build core from this checkout, use Git, `uv`, and a Rust toolchain.
+Install both wheels in a fresh environment.
 
 ```shell
-python litellm/scripts/build_core_distribution.py --out-dir dist/core
-python -m pip install dist/core/litellm_core-*.whl
+uv build --package litellm-runtime --out-dir dist/runtime
+uv build litellm/packaging/litellm-core --out-dir dist/core
+python -m pip install dist/runtime/litellm_runtime-*.whl dist/core/litellm_core-*.whl
 ```
 
-The builder requires Git, `uv` and the Rust build toolchain. It reads the release version
-from the root `pyproject.toml`, leaves source files unchanged, and produces a wheel
-and a self-contained sdist in `dist/core`. Run installation in a fresh environment
-without `litellm`
+Both SDKs pin the same version of `litellm-runtime` as their own release.
+The runtime wheel contains the native extension. The SDK wheels are pure Python.
+For development, `uv sync --frozen` rebuilds the local runtime when Rust or the
+model catalog changes. Python edits take effect without reinstalling.
+For pip development, install both projects from the repository root and rerun
+the command after changing Rust or the catalog.
+
+```shell
+python -m pip install -e . -e ./litellm/packaging/litellm-runtime
+```
+
+Both editable and release builds keep the same runtime pin. With only
+`pip install -e .`, pip looks for that version in the environment or on the
+index and can miss local Rust changes.
+
+For a prerelease, use pip or uv 0.13.10 or newer. Older uv versions can skip
+the matching runtime when a stable release is available. If that happens,
+request both packages explicitly with the same version. For core, replace
+`litellm` with `litellm-core`.
+
+```shell
+uv pip install "litellm==$VERSION" "litellm-runtime==$VERSION"
+```
 
 ```python
 from litellm import completion
@@ -440,7 +465,7 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [Moonshot (`moonshot`)](https://docs.litellm.ai/docs/providers/moonshot) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Morph (`morph`)](https://docs.litellm.ai/docs/providers/morph) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Nace (`nace`)](https://console.nace.ai/docs/drex) |  |  |  |  |  |  |  |  |  |  |
-| [Nebius AI Studio (`nebius`)](https://docs.litellm.ai/docs/providers/nebius) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
+| [Nebius Token Factory (`nebius`)](https://docs.litellm.ai/docs/providers/nebius) | ✅ | ✅ | ✅ | ✅ |  |  |  |  |  |  |
 | [NLP Cloud (`nlp_cloud`)](https://docs.litellm.ai/docs/providers/nlp_cloud) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Novita AI (`novita`)](https://novita.ai/models/llm?utm_source=github_litellm&utm_medium=github_readme&utm_campaign=github_link) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 | [Nscale (`nscale`)](https://docs.litellm.ai/docs/providers/nscale) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
@@ -527,15 +552,58 @@ Support for more providers. Missing a provider or LLM Platform, raise a [feature
 
 ### Route Codex requests by ChatGPT allowance
 
-[Example proxy configuration](chatgpt_quota_config.yaml) exposes three deployments as `my-codex`. Use a dedicated group of subscriptions authorized for the same workload. Keep personal logins separate and restrict access to the group. Follow the [OpenAI terms](https://openai.com/policies/terms-of-use/) on account sharing and usage limits.
+Use a dedicated group of subscriptions authorized for the same workload. Restrict access to the group and follow the [OpenAI terms](https://openai.com/policies/terms-of-use/) on account sharing and usage limits.
 
-For each subscription, complete the [LiteLLM device login](https://docs.litellm.ai/docs/providers/chatgpt) outside the proxy. Set `CHATGPT_TOKEN_DIR` to the mounted directory and `CHATGPT_AUTH_FILE` to a distinct filename for each login. Every worker needs the same writable files at the same absolute paths. Configure router Redis and add `chatgpt_quota` to `router_settings.optional_pre_call_checks`. Preserve existing checks when merging the example. Restrict Redis access and use a separate namespace per environment.
+**Dashboard enrollment.** Start the proxy with the [database example](chatgpt_quota_db_config.yaml) and a dashboard built from this branch. Set the same `DATABASE_URL`, `LITELLM_MASTER_KEY`, and `LITELLM_SALT_KEY` on every worker. Keep the gateway behind HTTPS. Use an existing installation's encryption key. Changing it without migrating stored credentials can make them unreadable.
 
-Send requests to the group on `/v1/responses` or `/v1/chat/completions`. The async router weights each deployment by the smaller remaining percentage across its reported windows. A weekly-only plan uses its weekly percentage. Existing session pins take priority among eligible deployments. For weighted selection, leave `order` unset and use only `chatgpt/` deployments with explicit `chatgpt_auth_file` paths. Mixed groups and explicit ordering keep their normal selection after quota filtering. Client-supplied ChatGPT OAuth, direct deployment IDs, and synchronous SDK calls bypass group selection.
+**Shared state.** All workers must use the same storage settings. The proxy coordinates quota snapshots, encrypted device challenges, and token refresh leases in one place.
 
-The first request checks usage through the [Codex client's backend](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs). This backend can change independently of the public OpenAI API. Response headers update usage between checks. New requests refresh active snapshots after at most 60 seconds and paused ones at the reported reset or within five minutes, whichever comes first. Idle groups send no probes. A paused subscription rejoins only after a successful usage check. Redis holds quota data and refresh leases keyed by a digest of the file path. No login tokens are stored by this check.
+- With router Redis configured, workers use Redis. Use the same Redis instance and database on all workers and allow Lua scripts. If Redis goes offline, workers keep using that backend to avoid granting a second lease elsewhere.
+- Without router Redis, workers use the PostgreSQL primary automatically. Omit `redis_host`, `redis_port`, `redis_password`, and `redis_url` from the router settings. Apply the [Codex state migration](litellm/proxy-extras/litellm_proxy_extras/migrations/20261228160000_add_codex_shared_state/migration.sql) through the usual proxy migrations before using this mode. Expired rows in `LiteLLM_CodexState` stop matching immediately and are removed in batches on new claims.
 
-If every subscription is exhausted, the group returns HTTP 429. If Redis or usage checks leave no verified subscription, the group returns HTTP 503. Check the router Redis connection, permission to execute Redis scripts, and each login. Explicitly configured fallbacks can still send requests to other groups.
+Keep `chatgpt_quota` in `router_settings.optional_pre_call_checks` and `general_settings.store_model_in_db` enabled in either mode. To switch backends, drain active requests and switch all workers together. Restart any pending device login. Quota snapshots are refreshed on demand.
+
+As a proxy admin, open **Codex accounts** or **Model Management** and choose **Connect Codex**. Select a group or enter a new name such as `my-codex` and a supported upstream model with the `chatgpt/` prefix. Generate a device code, open the official OpenAI page, and approve the login there. Keep the dialog open until it confirms the connection. Only enter codes you requested on your own gateway. Repeat for other subscriptions with the same group name. The current worker reloads through LiteLLM's model management API. Other workers pick up deployments on their regular database sync. No YAML edits or restarts are needed for subsequent logins.
+
+The proxy stores encrypted OAuth credentials in PostgreSQL in `LiteLLM_UserProviderCredentials`. Each database deployment holds a `db://codex/` reference. Workers resolve it at request time. Manual pause settings stay with the credential across backend changes. The browser only receives a user code and a temporary session handle. Signing in again with the same account renews its credentials across groups. Removing a deployment stops routing to it after sync and leaves the shared credential in the database. Revoke access at the provider when retiring a login.
+
+**Use one login for multiple models.** In **Codex accounts**, choose **Add model** under the account you connected. Enter a new group name and the `chatgpt/` model your subscription can access. Clients call the group name. Use a distinct group for each upstream model, or select an existing group to share its traffic with another subscription. Adding a group uses the existing login and shares its quota and pause setting. It requires no new device code. The admin API accepts the same `model_name` and `model` fields at `POST /codex/accounts/{account_id}/groups`, using the row ID from `GET /codex/accounts`.
+
+**Group pricing.** A subscription joining an existing group through **Connect Codex** or **Add model** inherits the group's base model and custom rates, including zero prices. Automatic pricing stays tied to the catalog. If some deployments use **Automatic** and the rest name the corresponding API model, the new deployment uses that explicit model. If base models or pricing overrides conflict, align them in **Model Management → Models → Pricing** before adding the account. Reconnecting an existing deployment keeps its settings. A group with no deployments starts with the defaults.
+
+**Continue a conversation.** For Codex groups, Playground sends the earlier turns with each Responses request. API clients should include the prior user and assistant messages, tool calls and tool results in `input` and omit `previous_response_id`. The Codex endpoint uses `store: false`. If a client sends an ID without the conversation, the gateway returns a 400 with `param: previous_response_id` so the client can resend its history.
+
+**Keep a conversation on one subscription.** With `chatgpt_quota` enabled, send a stable `x-litellm-session-id` header or `metadata.session_id` for each conversation. Playground sets the header for ChatGPT groups and rotates it on **New chat**. Without an explicit session, the router can use `prompt_cache_key`. Use a separate key per conversation if you rely on this fallback. Requests with neither identifier keep the usual weighted selection. No additional `session_affinity` check is needed for these groups.
+
+Workers share the binding in the quota store, scoped to the caller and model group. Each successful turn renews it for `router_settings.deployment_affinity_ttl_seconds` (default 3600, set to 0 to disable). A paused or exhausted subscription loses priority immediately. After a rate limit, timeout, or server error, the router prefers another eligible subscription for 30 seconds. A successful replacement takes over the conversation. This does not add retries or override the group's retry policy. Keep sending the conversation history even while the same subscription serves every turn.
+
+**Balance new conversations.** For database-backed Codex accounts, set `LITELLM_CODEX_ADAPTIVE_ROUTING=true` on every worker and restart the workers. Keep `chatgpt_quota` enabled. By default, new conversations use the existing quota weights. Adaptive divides each eligible account's weight by one plus its current in-flight count. For example, with equal remaining quotas an idle account gets twice the weight of an account serving one request. A turn with an existing binding still prefers that account while it has room. This policy applies to async Chat Completions and Responses in quota-routed groups. Explicit deployment order and client-supplied credentials retain their existing routing rules.
+
+**Set an account limit.** In **Codex accounts**, open **Concurrency** and save a positive integer or choose **Clear limit**. Admins can also send `PUT /codex/accounts/{account_id}/concurrency` with `{"max_concurrency": 2}` or `{"max_concurrency": null}`. The limit defaults to unlimited and is independent of Adaptive. It is stored with the encrypted subscription in PostgreSQL and survives reauthorization. Changes apply to new attempts across all models and workers. Lowering a limit lets existing calls finish. A stream holds its slot until it ends or closes.
+
+Workers must share the same router Redis, or all use PostgreSQL when Redis is unconfigured. A full account yields to another eligible account in the group, including on a follow-up. A successful replacement inherits the conversation. If every eligible account is full the gateway returns HTTP 429 with `Retry-After: 1`. Back off before retrying. A worker that cannot confirm capacity returns HTTP 503. Workers renew slots every 30 seconds. If a worker exits, its slots expire 90 seconds after the last renewal. Keep worker clocks synchronized and the shared state available. Losing the store or missing renewals for an entire lease can lose track of live requests.
+
+**Roll back routing.** Unset `LITELLM_CODEX_ADAPTIVE_ROUTING` and restart all workers to restore quota weighting. Clear any limits separately to restore unlimited capacity. Drain in-flight requests before switching stores or rolling back the binary. Older workers cannot enforce the cap. Upgrade all workers before enabling limits. No additional database migration is required on a gateway already using managed Codex accounts and the Codex state table.
+
+**Test a deployment.** In **Model Management**, open the deployment and choose **Test connection**. The proxy checks that specific subscription's allowance and sends a short Responses request using its saved credentials. A successful test consumes some quota. Paused or exhausted accounts do not send a model request.
+
+**Manage accounts.** Open **Codex accounts** (`/ui/codex-accounts`) to see each database login once across all its model groups. The page reads shared quota snapshots every 30 seconds and shows reset times in your browser's time zone. Missing windows and unknown reset times are marked separately. **Pause** stops new requests across groups until you choose **Enable**. While paused, the page can show the last cached usage until it expires. **Reauthorize** requires the same subscription and preserves the pause setting. **Delete account** removes the gateway credential and its linked Codex deployments after confirmation. Your OpenAI account and subscription remain intact.
+
+**Monitor concurrency.** On **Codex accounts**, choose **Concurrency** under a login. The panel refreshes every five seconds while open. The admin endpoint is `GET /codex/accounts/{account_id}/concurrency` with an optional `model` query parameter such as `chatgpt/gpt-6.3-astra`. Each async Chat Completions or Responses attempt counts the requests in flight on that subscription when it starts, including itself. All groups, models and workers share the count. Filtering changes only the results. Streams stay active through completion or close. Retries count separately. Cached results and cancellations are excluded from the rates.
+
+The table groups the latest 500 completed attempts from the last 24 hours by starting concurrency. It shows successful-request P95 latency and separates HTTP 429, timeouts (including 504), other 5xx responses and other errors. The panel highlights the lowest level with at least 10 attempts, at least two 429s, timeouts or server errors combined, and a combined rate of 5% or higher. A 429 can also indicate a quota or request-rate limit. Compare several levels before setting a concurrency cap.
+
+Concurrency measurements start after deployment and use the quota store without generating traffic. These measurements are best effort and independent of slot enforcement. Storage failures can leave gaps, and an unfinished measurement expires after one hour.
+
+**Read prompt cache usage.** The account row shows the last hour. In **Concurrency**, select 5 minutes, 1 hour, or 24 hours. These account-wide totals use one-minute buckets, including the current minute, and refresh with the account list every 30 seconds. A model filter on the concurrency table does not affect them. The hit rate is total cached input tokens divided by total input tokens across the same successful attempts. Uncached input is the difference. The sample count excludes missing or invalid token details, gateway response cache hits, cancellations and failures. A reported zero counts as a sample. **No data** means no usable samples are available. Check sample counts before comparing accounts. A stable session alone cannot guarantee an upstream cache hit. Cache statistics store only minute totals, with no prompts or messages.
+
+**File-based deployments.** The [file example](chatgpt_quota_config.yaml) still works. For those entries only, complete [device login](https://docs.litellm.ai/docs/providers/chatgpt) outside the proxy and mount each writable `chatgpt_auth_file` at the same absolute path on every worker. Dashboard enrollment never imports existing files. When merging either example into your config, keep existing checks and add `chatgpt_quota` to `router_settings.optional_pre_call_checks`.
+
+Send requests to the group on `/v1/responses` or `/v1/chat/completions`. The async router weights each deployment by the smaller remaining percentage across its reported windows. A weekly-only plan uses its weekly percentage. Existing session pins take priority among eligible deployments. For weighted selection, leave `order` unset and use only `chatgpt/` deployments with database references or explicit `chatgpt_auth_file` paths. Mixed groups and explicit ordering keep their normal selection after quota filtering. Client-supplied ChatGPT OAuth, direct deployment IDs, and synchronous SDK calls bypass group selection.
+
+The first request checks usage through the [Codex client's backend](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs). This backend can change independently of the public OpenAI API. Response headers update usage between checks. Requests and dashboard reads refresh active snapshots after at most 60 seconds and exhausted ones at the reported reset or within five minutes, whichever comes first. An exhausted subscription rejoins only after a successful usage check. Workers share quota data using a digest of the credential reference or file path. The quota check stores no OAuth tokens.
+
+If every subscription is exhausted, the group returns HTTP 429. If shared storage or usage checks leave no verified subscription, the group returns HTTP 503. Check the selected backend and each login. Explicitly configured fallbacks can still send requests to other groups.
 
 ### Deploy on AWS or GCP with Terraform
 
@@ -684,9 +752,19 @@ The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litell
 1. Navigate to `litellm/ui/litellm-dashboard` (dependencies were already installed w/ `make bootstrap`)
 2. Start dashboard: `npm run dev`
 
-### Verify Docker Image Signatures
+### Supply-Chain Security & Release Verification
 
-All LiteLLM Docker images published to GHCR are signed with [cosign](https://docs.sigstore.dev/cosign/). Releases published since November 15, 2026 use keyless signing tied to our release workflow:
+Official LiteLLM releases are built and published from our isolated release repository (`BerriAI/project-releaser`) using short-lived OIDC identities rather than stored release keys. See the [Supply-Chain Security Guide](https://docs.litellm.ai/docs/proxy/security/supply_chain) for full PyPI, Docker, and Helm verification instructions, the wheel-vs-tag audit script, and our hardening status.
+
+**PyPI packages** carry [PEP 740](https://peps.python.org/pep-0740/) Trusted Publishing attestations bound to `BerriAI/project-releaser`:
+
+```bash
+uvx pypi-attestations==0.0.32 verify pypi \
+  --repository https://github.com/BerriAI/project-releaser \
+  litellm-<version>-<wheel-or-sdist>
+```
+
+**Docker images and Helm charts** published to GHCR since November 15, 2026 are signed with keyless [cosign](https://docs.sigstore.dev/cosign/) (Docker images also carry Buildx provenance and SBOMs; pin by `@sha256:<digest>` in production):
 
 ```bash
 cosign verify \

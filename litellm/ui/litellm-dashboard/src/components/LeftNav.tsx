@@ -1,3 +1,4 @@
+import { codexAccountsNav } from "@/components/codex-accounts/CodexAccountsNav";
 import { SidebarBrand } from "@/components/shared/SidebarBrand";
 import { GatewayLensNavigation } from "@/components/lens/GatewayLensNavigation";
 import { canViewProjectsPage, projectReaderRoles } from "@/app/(dashboard)/hooks/projects/projectAccess";
@@ -191,7 +192,7 @@ const menuItemIsVisible = (item: MenuItem, context: MenuVisibilityContext, isAdm
   if (item.key === "apps" && context.hasAppGrant) return true;
   if (item.key === "lens-settings-personal" && !context.lensConnected) return false;
   if (context.isViewOnly && CUSTOMER_PORTAL_ADMIN_KEYS.has(item.key)) return false;
-  if (item.key === "llm-playground" && context.isViewOnly) return false;
+  if ((item.key === "llm-playground" || item.key === codexAccountsNav.key) && context.isViewOnly) return false;
   const adminVisibility = adminPageVisibility(item, context, isAdmin);
   if (adminVisibility !== null) return adminVisibility;
   if (!projectPageIsVisible(item, context)) return false;
@@ -284,6 +285,7 @@ const menuGroups: MenuGroup[] = [
         icon: <Network {...ICON} />,
         roles: rolesAllowedToViewWriteScopedPages,
       },
+      codexAccountsNav,
       {
         key: "agentic",
         page: "agentic",

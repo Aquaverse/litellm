@@ -331,7 +331,7 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
     updated: Final = await db.query_raw(
         """WITH attempts AS (
         SELECT c.call_id,s.request_id,s.prompt_tokens,s.completion_tokens,s.total_tokens,
-            s.custom_llm_provider,s.model,s.request_duration_ms,s.status,s.spend,
+            s.custom_llm_provider,s.model,s.request_duration_ms,s.status,s.spend,lower(s.cache_hit)='true' AS cache_hit,
             row_number() OVER (PARTITION BY c.call_id ORDER BY (s.status='success') DESC NULLS LAST,
               s."endTime" DESC,s.request_id) AS n
         FROM "AskPepio_GatewayCall" c JOIN "LiteLLM_SpendLogs" s ON
@@ -351,7 +351,7 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
             'billable_tokens',CASE WHEN a.status='success' THEN a.total_tokens ELSE 0 END,
             'billable_input',CASE WHEN a.status='success' THEN a.prompt_tokens ELSE 0 END,
             'billable_output',CASE WHEN a.status='success' THEN a.completion_tokens ELSE 0 END) AS usage,
-            a.status='success' AS success, a.prompt_tokens,a.completion_tokens,a.total_tokens,a.spend
+            a.status='success' AS success, a.prompt_tokens,a.completion_tokens,a.total_tokens,a.spend,a.cache_hit
         FROM totals t JOIN attempts a ON a.call_id=t.call_id AND a.n=1
     )
     UPDATE "AskPepio_GatewayCall" c SET usage=x.usage,
@@ -362,6 +362,7 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
         amount=CASE WHEN c.snapshot->>'manual_amount'='true' THEN c.amount
             WHEN x.success AND c.snapshot->>'usd_cny_rate' IS NOT NULL
                 AND (x.spend>0 OR (c.snapshot->'rate'->>'version' IS NOT NULL
+                    AND (c.snapshot->'rate'->>'source' IS DISTINCT FROM 'openai_api' OR x.cache_hit)
                     AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)))
             THEN round(x.spend::numeric*(c.snapshot->>'usd_cny_rate')::numeric*1000000)::bigint
             WHEN x.success AND (x.total_tokens=0 OR x.prompt_tokens+x.completion_tokens>0)

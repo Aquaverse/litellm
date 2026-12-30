@@ -1,7 +1,9 @@
 "use client";
 
 import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
-import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { useModelsTeams } from "../panels/model-groups/ModelsTeamSelect";
+import { sharedFilters } from "../panels/model-groups/useModelsView";
+import { useDeploymentAccounts } from "../panels/model-groups/useDeploymentAccounts";
 import { useCredentials } from "@/app/(dashboard)/hooks/credentials/useCredentials";
 import { credentialLabelsByName } from "@/components/shared/credentialOptions";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -56,9 +58,8 @@ const boundedInteger = (min: number, max: number, fallback: number) =>
   }).withDefault(fallback);
 
 const TABLE_STATE = {
-  model_search: parseAsString.withDefault(""),
+  ...sharedFilters,
   view_mode: parseAsStringLiteral(MODEL_VIEW_MODES).withDefault("current_team"),
-  filter_team: parseAsString.withDefault(PERSONAL_TEAM_VALUE),
   access_group: parseAsString.withDefault(""),
   status: parseAsString.withDefault(""),
   sort_by: parseAsStringLiteral(MODEL_TABLE_SORT_COLUMN_IDS),
@@ -90,7 +91,7 @@ const AllModelsTab = ({
   const { t } = useTranslation();
   const { data: modelCostMapData, isLoading: isLoadingModelCostMap } = useModelCostMap();
   const { accessToken, userId, userRole, isViewOnly, premiumUser } = useAuthorized();
-  const { data: teams, isLoading: isLoadingTeams } = useTeams();
+  const { teams, teamOptions, isLoadingTeams } = useModelsTeams();
   const { data: credentialsResponse } = useCredentials({ enabled: isProxyAdminRole(userRole ?? "") });
   const credentialLabels = useMemo(
     () => credentialLabelsByName(credentialsResponse?.credentials ?? []),
@@ -183,6 +184,10 @@ const AllModelsTab = ({
     return transformModelData(rawModelData, getProviderFromModel);
   }, [rawModelData, getProviderFromModel]);
 
+  const { labels: deploymentLabels, refreshAccounts } = useDeploymentAccounts(
+    modelData.data.some((deployment) => deployment.model_info?.id?.startsWith("codex-")),
+  );
+
   const columnFilters = useMemo<ColumnFiltersState>(
     () =>
       [
@@ -245,16 +250,6 @@ const AllModelsTab = ({
     void setTableState(null);
   };
 
-  const teamOptions = useMemo(
-    () => [
-      { value: PERSONAL_TEAM_VALUE, label: i18n.t("modelsAndEndpoints.allModelsTab.personalTeam") },
-      ...(teams ?? [])
-        .filter((team) => team.team_id)
-        .map((team) => ({ value: team.team_id, label: team.team_alias ? team.team_alias : team.team_id })),
-    ],
-    [teams],
-  );
-
   const selectedTeam = useMemo(
     () => (teams ?? []).find((team) => team.team_id === selectedTeamValue) ?? null,
     [teams, selectedTeamValue],
@@ -264,6 +259,9 @@ const AllModelsTab = ({
     if (!deleteModalModelId || !modelData?.data) return null;
     return modelData.data.find((model: ModelData) => model.model_info.id === deleteModalModelId);
   }, [deleteModalModelId, modelData]);
+
+  const deletingCodex = deleteModalModelId?.startsWith("codex-");
+  const accountLabel = deleteModalModelId && deploymentLabels.get(deleteModalModelId);
 
   const handleDeleteModel = async () => {
     if (!accessToken || !deleteModalModelId) return;
@@ -308,7 +306,8 @@ const AllModelsTab = ({
 
   const handleRefresh = useCallback(() => {
     void refetchModels();
-  }, [refetchModels]);
+    refreshAccounts();
+  }, [refetchModels, refreshAccounts]);
 
   const handleDeleteClick = useCallback((modelId: string) => {
     setDeleteModalModelId(modelId);
@@ -357,6 +356,7 @@ const AllModelsTab = ({
           onTogglePauseClick={handleTogglePause}
           pausingModelId={pausingModelId}
           credentialLabels={credentialLabels}
+          deploymentLabels={deploymentLabels}
         />
 
         {modelViewMode === "current_team" && (
@@ -388,9 +388,17 @@ const AllModelsTab = ({
 
       <DeleteResourceModal
         isOpen={!!deleteModalModelId}
-        title={t("modelsAndEndpoints.allModelsTab.deleteModal.title")}
+        title={
+          deletingCodex
+            ? t("modelsAndEndpoints.groups.deleteTitle")
+            : t("modelsAndEndpoints.allModelsTab.deleteModal.title")
+        }
         alertMessage={t("modelsAndEndpoints.allModelsTab.deleteModal.alert")}
-        message={t("modelsAndEndpoints.allModelsTab.deleteModal.message")}
+        message={
+          deletingCodex
+            ? t("modelsAndEndpoints.groups.deleteMessage")
+            : t("modelsAndEndpoints.allModelsTab.deleteModal.message")
+        }
         resourceInformationTitle={t("modelsAndEndpoints.allModelsTab.deleteModal.informationTitle")}
         resourceInformation={
           modelToDelete
@@ -399,6 +407,10 @@ const AllModelsTab = ({
                   label: t("modelsAndEndpoints.allModelsTab.deleteModal.modelName"),
                   value: modelToDelete.model_name || t("modelsAndEndpoints.allModelsTab.deleteModal.notSet"),
                 },
+                ...(accountLabel ? [{ label: t("modelsAndEndpoints.groups.account"), value: accountLabel }] : []),
+                ...(deleteModalModelId
+                  ? [{ label: t("modelsAndEndpoints.groups.deploymentId"), value: deleteModalModelId }]
+                  : []),
                 {
                   label: t("modelsAndEndpoints.allModelsTab.deleteModal.litellmModelName"),
                   value: modelToDelete.litellm_model_name || t("modelsAndEndpoints.allModelsTab.deleteModal.notSet"),

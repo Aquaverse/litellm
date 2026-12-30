@@ -376,6 +376,7 @@
     "changes": {
       "differences": "变更内容",
       "previous": "变更前",
+      "noValue": "无值",
       "notSet": "未设置",
       "proposedValue": "提案值",
       "destination": "目标地址",
@@ -391,6 +392,14 @@
       "loading": "加载中…",
       "emptyQueue": "这里没有变更。",
       "emptyHistory": "此智能体没有已保存的版本。",
+      "emptyHint": "提议的变更会显示在这里。",
+      "emptyHistoryHint": "此智能体的已保存版本会显示在这里。",
+      "columns": {
+        "change": "变更",
+        "state": "状态",
+        "by": "提交人",
+        "date": "日期"
+      },
       "deletedAgent": "已删除的智能体",
       "version": "版本 {{version}}",
       "author": "{{author}}，{{time}}",
@@ -499,7 +508,8 @@
         "skills": "技能",
         "options": "其他模型设置",
         "headers": "要发送的请求头",
-        "forward": "要转发的请求头"
+        "forward": "要转发的请求头",
+        "temperature": "温度"
       },
       "submit": "提交审核",
       "propose": "提议修改",
@@ -516,16 +526,15 @@
       "title": "已发现",
       "registered": "已注册",
       "search": "搜索智能体或账户",
-      "views": {
+      "filters": {
+        "status": "状态",
+        "cloud": "云",
         "all": "全部",
-        "unmatched": "未匹配",
-        "removed": "已移除"
+        "added": "已添加",
+        "removed": "已从云端移除"
       },
-      "accounts": "账户",
-      "accountsFailed_one": "账户，{{count}} 个失败",
-      "accountsFailed_other": "账户，{{count}} 个失败",
-      "sync": "同步",
-      "syncAccount": "同步 {{name}}",
+      "accounts": "云账户",
+      "sync": "立即扫描",
       "pause": "暂停",
       "resume": "恢复",
       "scanning": "扫描",
@@ -538,17 +547,22 @@
         "lastSeen": "上次发现",
         "actions": "操作"
       },
-      "noneFound": "未找到",
-      "possible": "可能",
+      "model": "模型",
       "unchecked": "无法检查",
       "versioned": "{{name}}（版本 {{version}}）",
       "listSeparator": "、",
       "add": "添加",
       "addAgent": "添加 {{name}}",
       "actionsFor": "{{name}} 的操作",
-      "copyId": "复制 ID",
-      "copied": "ID 已复制",
       "openAgent": "打开智能体",
+      "added": "已添加 {{name}}",
+      "nameTaken": "已存在名为 {{name}} 的智能体",
+      "typesUnavailable": "无法加载智能体类型",
+      "name": "名称",
+      "callKey": "凭据（可选）",
+      "callKeyHint": "LiteLLM 用它调用此智能体。如果跳过，LiteLLM 将使用服务器自己的 {{cloud}} 访问权限。",
+      "mayBe": "LiteLLM 中可能已有此智能体：{{names}}。",
+      "moreOptions": "更多选项",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -556,29 +570,29 @@
         "days": "{{count}} 天前"
       },
       "status": {
-        "synced": "{{ago}}已同步",
-        "syncing": "正在同步",
+        "synced": "{{ago}}已扫描",
+        "syncing": "正在扫描",
         "paused": "已暂停",
-        "neverSynced": "尚未同步",
-        "cancelled": "同步已取消",
+        "neverSynced": "尚未扫描",
+        "cancelled": "扫描已取消",
         "throttled": "请求受限，{{time}} 重试",
         "autoPaused": {
           "limit": "已暂停：智能体过多",
-          "crash": "已暂停：同步反复崩溃"
+          "crash": "已暂停：扫描反复崩溃"
         }
       },
       "failure": {
         "denied": "访问被拒绝",
         "throttled": "请求受限",
-        "timeout": "同步超时",
+        "timeout": "扫描超时",
         "invalid": "无法读取云端响应",
         "scope": "未找到账户或项目",
         "limit": "智能体过多",
-        "crash": "同步崩溃",
+        "crash": "扫描崩溃",
         "internal": "网关错误",
         "transient": "云服务不可用"
       },
-      "queued": "将于 {{time}} 同步",
+      "queued": "将于 {{time}} 扫描",
       "errors": {
         "invalid_input": "网关拒绝了请求",
         "scanning_stopped": "扫描已关闭",
@@ -595,12 +609,23 @@
         "noAccountsHint": "通过 API 连接一个账户。",
         "docs": "查看文档",
         "noAgents": "未发现智能体",
-        "allMatched": "所有智能体均已匹配",
+        "allMatched": "所有智能体都已在 LiteLLM 中",
         "noRemoved": "没有已移除的智能体",
         "noMatch": "没有匹配的智能体",
         "scanning": "正在扫描你的账户",
         "scanFailed": "无法扫描你的账户"
-      }
+      },
+      "notAdded": "未添加",
+      "accountsHint": "LiteLLM 会扫描这些账户中的智能体。",
+      "problem": {
+        "one": "无法扫描 {{name}}",
+        "many": "无法扫描 {{count}} 个账户",
+        "denied": "访问被拒绝。请检查凭据 {{credential}} 是否有权列出智能体。",
+        "view": "查看账户"
+      },
+      "addTitle": "添加智能体",
+      "from": "来自 {{account}} 的 {{name}}",
+      "callKeyPlaceholder": "选择凭据"
     },
     "killSwitchConfig": {
       "authTypes": {
@@ -3295,6 +3320,7 @@
           "organization": "组织预算",
           "user": "用户预算"
         },
+        "windowScope": "{{scope}}（每 {{duration}}）",
         "throttlesInstead": "{{scope}}，限流而非拦截",
         "throttled": "已限流",
         "blocking": "正在拦截请求",
@@ -5525,7 +5551,7 @@
       },
       "globalScope": "全局（*）",
       "defaultBadge": "默认",
-      "defaultHint": "仅在没有非默认关联匹配时应用",
+      "defaultHint": "仅在同一钩子上没有非默认关联匹配时应用",
       "configHint": "配置关联定义在配置文件中，无法在控制台中删除。",
       "actions": {
         "open": "打开关联操作菜单",
@@ -5675,7 +5701,7 @@
         "priorityDescription": "可选。留空保留默认顺序：全局、团队、密钥、标签、模型。",
         "priorityPlaceholder": "例如 10",
         "default": "默认（兜底）",
-        "defaultHint": "仅在没有其他非默认关联匹配请求时，才应用默认关联。",
+        "defaultHint": "仅在同一钩子上没有其他非默认关联匹配请求时，才应用默认关联。若策略的所有护栏都是其流水线的步骤且只在流水线的模式上运行，则该策略只在该模式上运行。其他策略视为在所有钩子上运行，因此匹配时会跳过所有钩子上的默认关联。",
         "defaultDescription": "用于所有人默认使用的护栏，除非其选择其他关联。"
       },
       "scopeTypes": {
@@ -5718,7 +5744,7 @@
       "keyCount_other": "{{count}} 个密钥",
       "teamCount_one": "{{count}} 个团队",
       "teamCount_other": "{{count}} 个团队",
-      "defaultNote": "默认关联仅用于未匹配任何非默认关联的请求，因此实际影响的请求可能更少。",
+      "defaultNote": "默认关联仅用于在同一钩子上未匹配任何非默认关联的请求，因此实际影响的请求可能更少。",
       "sampleKeys": "密钥",
       "sampleTeams": "团队",
       "more": "以及另外 {{remaining}} 个…"
@@ -6074,7 +6100,8 @@
         "title": "确认删除",
         "message": "确定要删除 IP 地址 <ip/> 吗？",
         "confirm": "是",
-        "close": "关闭"
+        "close": "关闭",
+        "lastIpWarning": "这是最后一个允许的 IP 地址。删除后，所有 IP 地址都可以访问代理。"
       },
       "uiAccessControlModal": {
         "title": "UI 访问控制设置"
@@ -10210,7 +10237,8 @@
         "user": "用户"
       },
       "memberAlias": "{{team}} 中的 {{member}}",
-      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算：",
+      "introWithKeyBudget": "此密钥的费用还计入以下预算："
     },
     "appliedBudgets": {
       "title": "适用的预算",
@@ -10321,7 +10349,9 @@
         "memberBudget": "· {{spend}} / ${{budget}}（团队成员）",
         "ofBudget": "/ ${{budget}}",
         "meterValue": "{{spend}} / ${{budget}}",
-        "memberSpend": "团队成员费用 {{spend}}"
+        "memberSpend": "团队成员费用 {{spend}}",
+        "windowBudget": "· {{spend}} / ${{budget}}（每 {{duration}}）",
+        "windowLimit": "· ${{budget}}（每 {{duration}}）"
       },
       "userPopoverCell": {
         "userAlias": "用户别名",
@@ -14045,7 +14075,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
+      "roleNotice": "你的角色涵盖其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
         "noChanges": "没有需要保存的更改",
@@ -14488,7 +14518,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
-      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
+      "permissionsUnavailable": "无法加载您的权限。某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {
@@ -15449,6 +15479,7 @@
       "authRequired": "需要身份认证",
       "authenticateToView": "认证后查看可用工具",
       "authenticateUpstream": "通过上游提供商认证后查看可用工具",
+      "viewOnly": "你可以查看此工具，但不能调用。调用它需要有此服务器的访问权限。",
       "authorize": "授权",
       "searchPlaceholder": "搜索工具…",
       "loading": "正在加载工具…",
@@ -18060,6 +18091,8 @@
         "memberRemoveFailed": "移除团队成员失败，请重试",
         "settingsUpdated": "团队设置已更新",
         "invalidSecretManagerJson": "密钥管理器设置不是有效的 JSON，请检查格式",
+        "reenterMaskedSecret": "此修改会发送已遮蔽的密钥管理器凭据。请重新输入该凭据后再保存",
+        "nullMetadataValue": "无法为此团队保存元数据中新增的 null。请移除该字段或填写一个值",
         "invalidPerModelEstimatesJson": "各模型预计输出 Token 配置不是有效的 JSON，请检查格式",
         "adminEditingDisabledTitle": "此代理不允许团队管理员编辑团队设置",
         "adminEditingDisabledDescription": "请联系代理管理员，在“设置 > UI > 团队管理员可编辑字段”中启用可编辑项。"
@@ -20353,8 +20386,8 @@
       "cacheWriteCost": "缓存写入成本（每百万 Token）",
       "cacheWriteCostHint": "留空时使用输入成本，未设置缓存写入费率时，后端回退到 input_cost_per_token。",
       "cacheWriteCost1h": "缓存写入成本（1 小时，每百万 Token）",
-      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则使用缓存写入成本。",
-      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
+      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。",
+      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
       "costPerSecond": "每秒成本",
       "useInPassThrough": "用于透传路由",
       "useInPassThroughHint": "允许在透传路由中使用这些凭据。<docs>了解更多</docs>",
@@ -20716,6 +20749,17 @@
       "disconnect": "断开连接",
       "connect": "连接"
     },
+    "claudeSubscription": {
+      "connectHelp": "在你的电脑上运行此命令，使用 Claude Code 登录并添加模型。无需复制任何内容回来。",
+      "reconnectHelp": "在你的电脑上运行此命令以重新登录。模型保持不变。",
+      "manualHelp": "或者在下方粘贴 claude setup-token 生成的令牌。",
+      "copyCommand": "复制命令",
+      "commandCopied": "命令已复制",
+      "copyReconnect": "复制重新连接命令",
+      "copyDisconnect": "复制断开连接命令",
+      "expired": "已过期，请重新连接",
+      "expiresBy": "最晚于 {{date}} 过期"
+    },
     "credentialsTableColumns": {
       "federated": "工作负载身份联合",
       "openActions": "打开凭据操作菜单",
@@ -20859,7 +20903,184 @@
       "saveChanges": "保存更改"
     }
   },
+  "codexAccounts": {
+    "capacity": {
+      "active": "并发",
+      "lastHour": "缓存命中 (1h)",
+      "missing": "暂无数据",
+      "maximum": "最大并发数",
+      "unlimited": "不限",
+      "save": "保存上限",
+      "clear": "清除上限",
+      "saved": "已保存",
+      "invalid": "请输入正整数。如需取消限制，请点击“清除上限”。",
+      "failed": "未能确认并发上限，请刷新后查看保存结果。",
+      "scope": "此账号下的所有模型组和 Worker 共享该上限。调低上限不会中断正在处理的请求。",
+      "cache": "提示词缓存 · 全部模型",
+      "window": "缓存统计时间范围",
+      "window5": "5 分钟",
+      "window60": "1 小时",
+      "window1440": "24 小时",
+      "hit": "Token 命中率",
+      "read": "缓存命中 Token",
+      "uncached": "未缓存 Token",
+      "samples": "有效样本",
+      "method": "命中率为缓存命中的输入 Token 总数除以输入 Token 总数。仅统计上游同时返回两项数据的成功请求。账号数据每 30 秒刷新。"
+    },
+    "traffic": {
+      "trigger": "并发统计",
+      "title": "账号并发统计",
+      "description": "{{name}} · 近 24 小时内最近完成的 500 次请求，每 5 秒刷新",
+      "model": "上游模型",
+      "all": "全部模型",
+      "refresh": "刷新",
+      "active": "当前并发",
+      "peak": "并发峰值",
+      "attempts": "请求次数",
+      "rate": "异常率",
+      "level": "并发数",
+      "success": "成功",
+      "timeouts": "超时",
+      "other": "其他错误",
+      "p95": "P95（秒）",
+      "signal": "并发达到 {{level}} 时多次出现异常",
+      "first": "观察到异常的最低并发数为 {{level}}",
+      "detail": "该档共 {{total}} 次请求，其中 {{errors}} 次出现限流、超时或服务端错误，异常率为 {{rate}}。",
+      "weak": "目前没有并发档位同时达到下方三项高亮条件。",
+      "quiet": "当前样本中未出现 429、超时或 5xx 错误。",
+      "empty": "暂无已完成的请求。通过该账号调用模型后，这里会显示统计。",
+      "failed": "并发统计加载失败，请刷新重试。",
+      "scope": "并发数按请求发出时该账号所有模型正在处理的请求计算，包含本次请求。筛选只影响结果。重试单独计数，已排除 {{cancelled}} 次取消。",
+      "rule": "同一档至少有 10 次请求、2 次异常且异常率达到 5% 时高亮。这只是观测结果，不能据此确定并发上限。额度和请求频率也可能触发 429。",
+      "latency": "P95 为成功请求的第 95 百分位耗时，流式请求计至结束。504 计入超时，其他错误不计入异常次数。"
+    },
+    "title": "Codex 账号",
+    "description": "管理网关中的 Codex 订阅，查看剩余额度。重置时间按浏览器所在时区显示。",
+    "refresh": "刷新",
+    "updated": "更新于 {{time}}",
+    "failed": "无法加载账号，请检查网关连接。",
+    "access": "仅代理管理员可以管理订阅。",
+    "empty": "尚未连接 Codex 账号",
+    "emptyHint": "点击「连接 Codex」授权第一个订阅。",
+    "account": "账号与模型组",
+    "status": "状态",
+    "short": "5 小时剩余额度",
+    "week": "每周剩余额度",
+    "reset": "{{time}} 重置",
+    "noReset": "暂无重置时间",
+    "missing": "暂无数据",
+    "unknown": "账号 {{id}}",
+    "noGroup": "未关联模型组",
+    "actions": "操作",
+    "total": "全部账号",
+    "available": "可用",
+    "depleted": "额度用尽",
+    "stopped": "手动暂停",
+    "issues": "需处理",
+    "pause": "暂停",
+    "enable": "启用",
+    "remove": "删除账号",
+    "confirm": "确认删除 {{email}}？",
+    "warning": "将从此网关删除加密凭据及所有关联部署。此操作不会注销 OpenAI 账号，删除后无法撤销。",
+    "linked": "受影响的模型组",
+    "cancel": "取消",
+    "actionFailed": "操作未完成，请刷新列表后重试。",
+    "pausedHint": "手动暂停后需手动启用。暂停期间仅显示上次查询的额度，缓存过期后显示「暂无数据」。",
+    "active": "可用",
+    "paused": "已暂停",
+    "exhausted": "额度用尽",
+    "unassigned": "未分配",
+    "unavailable": "状态未知",
+    "reauthorize": "需重新授权"
+  },
   "modelsAndEndpoints": {
+    "groups": {
+      "view": "模型视图",
+      "deploymentView": "部署",
+      "modelHint": "展开模型可查看为该模型提供服务的各个部署。",
+      "deploymentHint": "每行代表一个部署，操作仅影响该部署。",
+      "modelCount_one": "{{count}} 个模型",
+      "modelCount_other": "{{count}} 个模型",
+      "deploymentCount_one": "{{count}} 个部署",
+      "deploymentCount_other": "{{count}} 个部署",
+      "deleteTitle": "删除部署",
+      "deleteMessage": "确定删除此部署吗？该 Codex 账号及其其他部署会保留。",
+      "name": "模型名称",
+      "deployments": "部署数",
+      "enabled": "已启用",
+      "account": "账号或凭据",
+      "deploymentId": "部署 ID",
+      "empty": "没有匹配的模型",
+      "pricing": {
+        "column": "输入 / 输出（每百万 Token）",
+        "action": "组价格",
+        "title": "{{name}} 的组价格",
+        "mixed": "单价不一致",
+        "different": "定价配置不一致",
+        "unit": "美元 / 百万 Token",
+        "deployment": "部署",
+        "base": "基础模型",
+        "source": "价格来源",
+        "input": "输入",
+        "output": "输出",
+        "auto": "自动匹配",
+        "default": "默认",
+        "partial": "部分自定义",
+        "set": "统一设置组价格",
+        "setBase": "设置基础模型",
+        "baseScope": "按上游模型设置当前组的基础模型，包括已暂停的部署。已有的自定义价格会继续生效，除非你选择清除。",
+        "baseFor": "{{model}} 的基础模型",
+        "catalogRates": "目录价 · 输入 {{input}} / 输出 {{output}}",
+        "chooseBase": "搜索有输入和输出单价的模型",
+        "noCatalog": "未能加载有 Token 单价的模型。",
+        "basesMatch": "所有部署均已使用所选基础模型。",
+        "useBaseRates": "清除自定义输入价和输出价，使用所选基础模型的单价",
+        "baseSaved": "已更新 {{name}} 的基础模型设置",
+        "scope": "仅修改当前组所有已有部署的基础输入价和输出价，包括已暂停的部署。保留基础模型、缓存价格和阶梯价配置。",
+        "reset": "清除自定义输入价和输出价，恢复各部署的默认单价",
+        "readonly": "需要拥有组内所有部署的编辑权限。此处仅支持存储在数据库中的 Token 计价模型。",
+        "apply_other": "应用到 {{count}} 个部署",
+        "saving": "正在保存…",
+        "saved": "已更新 {{name}} 的组价格",
+        "failed": "更新失败",
+        "failure": "共 {{total}} 个部署，{{failed}} 个更新失败。已成功的更改已保存。",
+        "retry": "重试失败项",
+        "refresh": "无法确认当前部署和价格是否有变更，请刷新模型组后再试。"
+      }
+    },
+    "codex": {
+      "renew": "重新授权",
+      "sameAccount": "请使用 {{name}} 对应的原账号登录。授权后保留模型组与手动暂停设置。",
+      "renewed": "已更新 {{name}} 的登录凭据。",
+      "mismatch": "未能更新此账号。请刷新后使用原订阅账号重新授权。",
+      "title": "连接 Codex",
+      "addModel": "添加模型",
+      "reuse": "复用 {{name}} 的授权，无需重新登录。每个上游模型使用独立的模型组，所有组共享此账号的额度。",
+      "alreadyLinked": "此账号已加入该模型组。",
+      "summary": "为网关授权一个 ChatGPT 订阅。凭据将加密保存在网关数据库中。",
+      "instructions": "请在 {{minutes}} 分钟内打开官方登录页并输入设备码，等待授权时保持此窗口打开。",
+      "saved": "订阅已接入 {{name}}。其他 Worker 将在下一次模型同步时自动加载。",
+      "success": "账号连接成功",
+      "group": "模型组名称",
+      "model": "上游模型",
+      "hint": "选择已有模型组可在多个订阅间分流，并继承组内的基础模型和自定义价格。输入新组名则使用默认定价。",
+      "warning": "请勿分享设备码。仅批准您为此网关主动发起的登录请求。",
+      "waiting": "正在等待 {{name}} 的登录授权",
+      "generate": "生成设备码",
+      "regenerate": "重新生成设备码",
+      "deviceHelp": "提示需要启用设备码登录？",
+      "securitySettings": "打开 <settings>ChatGPT 安全设置</settings>，使用授权页显示的同一账号登录。",
+      "enableDeviceCode": "在「设置 → 安全」中打开 <setting>Enable device code sign-in for Codex, Excel, PowerPoint, and Word</setting> 开关。",
+      "retryLogin": "回到此窗口，点击「{{generate}}」，再点击「{{verify}}」，输入新设备码完成授权。",
+      "copy": "复制",
+      "copied": "已复制",
+      "copyFailed": "请选中设备码并手动复制。",
+      "verify": "前往 OpenAI 登录",
+      "cancel": "取消",
+      "done": "完成",
+      "failed": "连接失败，请检查网关配置后重试。",
+      "expired": "设备码已过期，请重新生成。"
+    },
     "autoRouterRows": {
       "types": {
         "llm": "LLM 分类器",
@@ -20915,6 +21136,7 @@
       "lastRefreshed": "上次刷新：{{time}}",
       "refreshModels": "刷新模型",
       "tabs": {
+        "models": "模型",
         "deployedModels": "已部署模型",
         "yourModels": "您的模型",
         "add": "添加模型",
@@ -21521,8 +21743,8 @@
       },
       "cacheWriteCost1h": {
         "label": "缓存写入成本（1 小时，每百万 Token）",
-        "placeholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
-        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型使用缓存写入成本。"
+        "placeholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
+        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。"
       },
       "apiBase": {
         "label": "API 基础地址",
@@ -22372,7 +22594,8 @@
         "unknown": "不可用",
         "licenseNeeded": "添加角色需要企业许可证。",
         "unsupportedId": "无法为此用户 ID 管理角色。",
-        "name": "角色名称"
+        "name": "角色名称",
+        "noneToGive": "尚无任何角色。请在“内部用户”下的“角色”选项卡中创建。"
       }
     },
     "editView": {
@@ -22421,14 +22644,12 @@
     "roles": {
       "gone": "此角色已不存在。",
       "intro": "可在用户页面分配的权限组合。仅在用户处于登录状态时生效，绝不通过 API 密钥生效。",
-      "trusted": "高信任",
-      "trustedHint": "高信任权限可实际控制网关，请谨慎授予。",
+      "sensitive": "敏感",
+      "sensitiveHint": "敏感权限可实际控制网关，请谨慎授予。",
       "loading": "正在加载角色",
-      "builtIn": "内置",
       "delete": "删除",
       "columns": {
         "role": "角色",
-        "type": "类型",
         "permissions": "权限",
         "actions": "操作"
       },
@@ -22457,13 +22678,13 @@
         "reload": "重新加载角色",
         "cancel": "取消",
         "save": "保存",
-        "selected": "已选 {{selected}} / {{total}}"
+        "selected": "已选 {{selected}} / {{total}}",
+        "startFrom": "起始模板",
+        "blank": "空白"
       },
       "title": "角色",
-      "custom": "自定义",
       "actions": "打开 {{name}} 的操作菜单",
       "view": "查看",
-      "newer": "由更新版本的 LiteLLM 添加",
       "areas": {
         "servers": "MCP 服务器",
         "toolsets": "工具集",
@@ -22474,7 +22695,7 @@
       },
       "empty": {
         "title": "暂无角色",
-        "body": "可分配给用户的角色会显示在这里。"
+        "body": "角色是一组权限，让非代理管理员的用户执行特定的管理任务。"
       }
     }
   },

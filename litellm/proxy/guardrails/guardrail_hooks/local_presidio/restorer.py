@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import re
 import threading
@@ -15,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded, set_item
+from litellm.litellm_core_utils.redact_messages import copy_for_logging
 from litellm.rust_bridge import _rust
 
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
@@ -687,10 +687,7 @@ def _get_choice_text_container(choice: object) -> tuple[object | None, str]:
 
 
 def detach_response(response: object) -> object:
-    try:
-        return copy.deepcopy(response)
-    except (TypeError, copy.Error):
-        return response
+    return copy_for_logging(response)
 
 
 def attach_privacy_receipt(response: object, receipt: PrivacyPolicyReceipt) -> None:

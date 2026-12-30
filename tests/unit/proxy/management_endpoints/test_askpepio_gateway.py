@@ -189,6 +189,92 @@ def test_router_group_prices_distinguish_free_missing_and_multiple_deployments(m
     assert router_model("absent", fx).rate is None
 
 
+@pytest.mark.asyncio
+async def test_subscription_catalog_and_admission_share_the_matching_api_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import router_model, router_models
+
+    model: Final = "gpt-6.3-astra"
+    router: Final = Router(
+        model_list=[
+            {"model_name": "subscription", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "api", "litellm_params": {"model": f"openai/{model}"}},
+            {"model_name": f"custom/{model}", "litellm_params": {"model": "chatgpt/unknown-test-model"}},
+            {"model_name": "pool", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "pool", "litellm_params": {"model": "chatgpt/gpt-6-luna"}},
+            {"model_name": "mixed", "litellm_params": {"model": f"chatgpt/{model}"}},
+            {"model_name": "mixed", "litellm_params": {"model": f"openai/{model}"}},
+            {
+                "model_name": "free",
+                "litellm_params": {"model": "chatgpt/gpt-6-luna"},
+                "model_info": {"input_cost_per_token": 0, "output_cost_per_token": 0},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    fx: Final = Decimal("6.85")
+    subscription, api, unknown, pool, mixed, free = await router_models(
+        ("subscription", "api", f"custom/{model}", "pool", "mixed", "free"), fx
+    )
+    rate: Final = subscription.rate
+    assert rate is not None and api.rate is not None
+    assert (rate.input_price, rate.output_price) == (api.rate.input_price, api.rate.output_price)
+    assert rate.provider == "chatgpt" and rate.source == "openai_api"
+    assert rate == router_model("subscription", fx).rate
+    assert rate.price(400, 180) == api.rate.price(400, 180) > 0
+    assert api.rate.source is None
+    assert all(item.rate is None for item in (unknown, pool, mixed))
+    assert free.rate is not None and free.rate.source is None and free.rate.price(100, 100) == 0
+
+
+@pytest.mark.asyncio
+async def test_subscription_pools_fill_missing_rates_only_when_deployments_agree_with_the_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_providers import router_model, router_models
+
+    model: Final = "gpt-6.3-astra"
+    pools: Final = {
+        "cache-only": {"cache_read_input_token_cost": 1e-7},
+        "api-base": {"base_model": model},
+        "free-override": {"input_cost_per_token": 0, "output_cost_per_token": 0},
+        "custom-override": {"input_cost_per_token": 2e-6, "output_cost_per_token": 3e-6},
+    }
+    router: Final = Router(
+        model_list=[
+            {"model_name": "api", "litellm_params": {"model": f"openai/{model}"}},
+            *(
+                {
+                    "model_name": group,
+                    "litellm_params": {"model": f"chatgpt/{model}"},
+                    "model_info": {"id": f"{group}-{index}", **(override if index == 0 else {})},
+                }
+                for group, override in pools.items()
+                for index in range(3)
+            ),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    fx: Final = Decimal("7.2")
+    api, cache, base, free, custom = await router_models(("api", *pools), fx)
+    assert api.rate is not None
+    for group in (cache, base):
+        rate: Final = group.rate
+        assert rate is not None and rate.source == "openai_api"
+        assert (rate.input_price, rate.output_price) == (api.rate.input_price, api.rate.output_price)
+        assert rate == router_model(group.model, fx).rate
+    assert free.rate is None and custom.rate is None
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity", "invalid", "0.0000001"])
 def test_invalid_conversion_is_not_silently_applied(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.management_endpoints.askpepio.gateway_providers import usd_cny_rate
@@ -1062,6 +1148,45 @@ def test_opted_in_chinese_mail_request_round_trips_only_the_contact_details(spac
     assert restore_sensitive_text(reply, result.restore) == f"收件人是 **{email}**，联系电话是 {phone}。"
 
 
+def test_chinese_followup_keeps_the_instruction_out_of_the_recipient_and_notice() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+    from litellm.proxy.management_endpoints.askpepio.gateway_tools import Message, protect_chat
+
+    first: Final = "first@example.org"
+    second: Final = "Vivian@example.org"
+    messages: Final = (
+        Message(role="user", content=f"写一封邮件给{first}"),
+        Message(role="assistant", content=f"收件人：{first}"),
+        Message(role="user", content=f"让他通知{second}，一同参加"),
+    )
+    result, sent, _ = protect_chat(
+        messages,
+        None,
+        ("body",) * 3,
+        Privacy(),
+        Preferences(body_opt_in=True),
+        metadata={"pii_show_replacements": True},
+    )
+    assert tuple(result.restore.values()) == (first, second)
+    original, added = result.restore
+    assert sent[-1].content == f"让他通知{added}，一同参加"
+    assert result.privacy_notice == {
+        "replacements": [{"source": "body", "type": "EMAIL", "original": second, "surrogate": added}]
+    }
+    assert restore_sensitive_text(f"收件人：{original}、{added}", result.restore) == f"收件人：{first}、{second}"
+
+
+def test_wrapped_recipients_preserve_chinese_instructions_and_stay_out_of_spend_logs() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+
+    text: Final = "让他通知first@\nexample.org以及second.name@\u00a0\r\n\texample.org核实 8 件"
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == ("first@example.org", "second.name@example.org")
+    first, second = result.restore
+    assert result.texts == (f"让他通知{first}以及{second}核实 8 件",)
+    assert mask_spend_texts((text,), Privacy(), gateway_detector()) == ("让他通知[REDACTED]以及[REDACTED]核实 8 件",)
+
+
 def test_overlapping_term_cannot_survive_in_the_domain_of_an_email_alias() -> None:
     policy: Final = Privacy(scope="all", keywords=(Keyword(term="example.org", rule_id="domain"),))
     result: Final = protect((("body", "one@example.org"),), policy, Preferences())
@@ -1285,7 +1410,11 @@ async def test_managed_image_reaches_the_model_with_only_the_required_ocr_passes
 
 
 def _admission_store(
-    changed: str | None, events: MutableSequence[str], monkeypatch: pytest.MonkeyPatch
+    changed: str | None,
+    events: MutableSequence[str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    optional_privacy: bool = False,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -1304,7 +1433,7 @@ def _admission_store(
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[deployment]))
     monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "1")
     settings: Final[Mapping[str, object]] = {
-        "privacy": {"scope": "all", "rules": {"EMAIL": "mask"}},
+        "privacy": {"scope": "user" if optional_privacy else "all", "rules": {"EMAIL": "mask"}},
         "preferences": {},
         "models": {
             "default": "demo",
@@ -1351,7 +1480,8 @@ def _admission_store(
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
-        assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text="[REDACTED]") + 2 * 10)
+        expected: Final = "mail@example.org" if optional_privacy else "[REDACTED]"
+        assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text=expected) + 2 * 10)
         return ({"call_id": args[0]},)
 
     @asynccontextmanager
@@ -2244,6 +2374,11 @@ def test_private_key_block_takes_precedence_inside_a_password_field() -> None:
         ("请将报告发到qa@example.org。", "请将报告发到[REDACTED]。"),
         ("邮箱地址info@example.org", "邮箱地址[REDACTED]"),
         ("请登录reader@gmail.com", "请登录[REDACTED]"),
+        ("麻烦转达_v.lee+qa@example.org明天参会", "麻烦转达[REDACTED]明天参会"),
+        ("请在下午3点提醒12345@example.org", "请在下午3点提醒[REDACTED]"),
+        ("给qa@example.org再通知v.lee@example.net", "给[REDACTED]再通知[REDACTED]"),
+        ("转告qa@例子.com再提醒v.lee@example.net", "转告[REDACTED]再提醒[REDACTED]"),
+        ("邮箱：用户@例子.com，müller@example.org", "邮箱：[REDACTED]，[REDACTED]"),
         ("发给a@example.org和b@example.org。", "发给[REDACTED]和[REDACTED]。"),
         ("a@team.example.org与b.qa+tag@example.org或c@example.org", "[REDACTED]与[REDACTED]或[REDACTED]"),
         ("a@example.org 以及_b@example.org", "[REDACTED] 以及[REDACTED]"),
@@ -3046,6 +3181,74 @@ async def test_managed_admission_respects_stricter_request_privacy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "team_flag", "keep"),
+    [
+        ({}, None, True),
+        ({}, "True", False),
+        ({"pii_replace_body": False, "pii_replace_attachment": False}, "False", True),
+        ({"no_retention": True}, None, False),
+        ({"turn_off_message_logging": True}, None, False),
+        ({"request_privacy_policy": {"no_retention": True}}, None, False),
+    ],
+)
+async def test_managed_chat_without_user_masking_only_stores_scanned_text(
+    monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, object], team_flag: str | None, keep: bool
+) -> None:
+    import json
+    from datetime import datetime, timezone
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import configure_proxy_spend_masking
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelResponse
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    email: Final = "mail@example.org"
+    messages: Final = [{"role": "user", "content": email}]
+    chat: Final = Chat.model_validate({"model": "demo", "messages": messages, "metadata": metadata, "max_tokens": 10})
+    managed: Final = await gateway_runtime.admit(
+        _admission_store(None, [], monkeypatch, optional_privacy=True), "org", "bound", chat, "context"
+    )
+    body: Final = managed.sanitized()
+    assert body["messages"] == messages
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = Logging(
+        model="demo",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=now,
+        litellm_call_id=managed.call_id,
+        function_id="test",
+        kwargs=dict(body),
+    )
+    trusted: Final = {"turn_off_message_logging": team_flag} if team_flag is not None else {}
+    configure_proxy_spend_masking(
+        {**body, "litellm_logging_obj": logger, TRUSTED_CALLBACK_VARS_FIELD: trusted}, managed
+    )
+    logger.update_environment_variables(
+        optional_params={},
+        custom_llm_provider="openai",
+        litellm_params={"proxy_server_request": {"body": body}, "metadata": body["metadata"]},
+    )
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": f"Send to {email}"}}])
+    await logger.async_success_handler(result=response, start_time=now, end_time=now)
+    row: Final = get_logging_payload(logger.model_call_details, response, now, now)
+    assert email not in str(row)
+    assert response.choices[0].message.content == f"Send to {email}"
+    assert json.loads(row["proxy_server_request"])["messages"][0]["content"] == (
+        "[REDACTED]" if keep else "redacted-by-litellm"
+    )
+    choices: Final = json.loads(row["response"])["choices"]
+    if team_flag == "True":
+        assert choices == []
+    else:
+        assert choices[0]["message"]["content"] == ("Send to [REDACTED]" if keep else "redacted-by-litellm")
+
+
+@pytest.mark.asyncio
 async def test_count_only_reply_has_no_replacement_log() -> None:
     from litellm.types.utils import ModelResponse
 
@@ -3122,6 +3325,21 @@ _CONTACT_SEPARATORS: Final = (
     + (" and ", " or ", ", and ", "; and ")
     + _CHINESE_JOINS
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "email"),
+    (
+        ("邮箱：{}。", "用户+work@example.org"),
+        ("邮箱：{}。", "用户.lee@example.org"),
+        ("邮箱：{}。", "team@sub.dept.例子.com"),
+        ("收件人：<{}>", "用户123@example.org"),
+        ("转告{}明天参会", "v.lee+qa@example.org"),
+    ),
+)
+async def test_mailbox_boundaries_survive_streaming_replies(template: str, email: str) -> None:
+    await _assert_recipient_round_trip(template, (email,))
 
 
 @pytest.mark.asyncio

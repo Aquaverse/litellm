@@ -4,26 +4,19 @@ Streaming utilities for ChatGPT provider.
 Normalizes non-spec-compliant tool_call chunks from the ChatGPT backend API.
 """
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import Final, Protocol
 
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.types.utils import (
     ChatCompletionDeltaCustomToolCall,
     ChatCompletionDeltaToolCall,
     Delta,
     ModelResponseStream,
 )
-
-
-class ChatGPTChunkStream(Protocol):
-    """A ChatGPT chunk source driven either synchronously or asynchronously."""
-
-    def __next__(self) -> ModelResponseStream: ...
-
-    def __anext__(self) -> Awaitable[ModelResponseStream]: ...
 
 
 class _SyncChunkStream(Protocol):
@@ -62,6 +55,8 @@ class ChatGPTToolCallNormalizer:
 
     def __init__(self, stream: object):
         self._stream: Final = stream
+        self._last_chunk: ModelResponseStream | None = None
+        self.on_stream_end: Callable[[object], Awaitable[None]] | None = None
         self._seen_ids: dict[str, int] = {}  # tool_call_id -> assigned_index
         self._next_index: int = 0
         self._last_id: str | None = None  # tracks which tool call the next delta belongs to
@@ -82,7 +77,31 @@ class ChatGPTToolCallNormalizer:
             if result is not None:
                 return result
 
+    async def _notify_end(self, result: object) -> None:
+        callback: Final = self.on_stream_end
+        if callback is not None:
+            self.on_stream_end = None
+            await callback(result)
+
+    async def aclose(self) -> None:
+        try:
+            await aclose_if_supported(self._stream)
+        finally:
+            await self._notify_end(GeneratorExit())
+
     async def __anext__(self) -> ModelResponseStream:
+        try:
+            chunk: Final = await self._next_normalized()
+        except StopAsyncIteration:
+            await self._notify_end(self._last_chunk)
+            raise
+        except BaseException as error:
+            await self._notify_end(error)
+            raise
+        self._last_chunk = chunk
+        return chunk
+
+    async def _next_normalized(self) -> ModelResponseStream:
         while True:
             chunk = await require_attributes(self._stream, _AsyncChunkStream, "__anext__").__anext__()
             result = self._normalize(chunk)

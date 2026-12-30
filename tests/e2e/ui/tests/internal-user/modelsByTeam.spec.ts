@@ -124,9 +124,11 @@ test.describe("Models and Endpoints for an internal user", () => {
     await navigateToPage(page, Page.Models);
 
     await expect(
-      page.getByRole("tab", { name: "Your Models" }),
-      "an internal user lands on their own models tab, not an admin-only view",
+      page.getByRole("tab", { name: "Models", exact: true }),
+      "an internal user lands on the Models tab",
     ).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("button", { name: "Models", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await page.getByRole("button", { name: "Deployments", exact: true }).click();
     await expect(
       viewSelector(page),
       "the models table opens scoped to the selected team",
