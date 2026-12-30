@@ -5,12 +5,10 @@ from __future__ import annotations
 import base64
 import io
 import re
-import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Final, Literal, TypeAlias, TypeVar
+from typing import Final, TypeAlias, TypeVar
 
 import httpx
 from fastapi import HTTPException
@@ -22,8 +20,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 
 from .config import AttachmentVision, LocalPresidioConfig
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
+from .qwen_text import QwenResult, qwen_slots
 from .recipient_policy import RequestPrivacyConstraints
 from .recognizers import find_execution_secrets, iter_execution_secret_candidates
+from .tiered_policy import EffectiveRequestPolicy
 from .vision_pixels import Scan, compact, deskew, encode, normalize, recognize, redraw, remaining
 
 LocalCheck: TypeAlias = Callable[[str], tuple[SpanTuple, ...]]
@@ -159,26 +159,6 @@ class _Content(_Strict):
     entities: tuple[Candidate, ...] = Field(max_length=256)
 
 
-class _Message(BaseModel, frozen=True):
-    content: str = Field(max_length=65536, repr=False)
-
-
-class _Choice(BaseModel, frozen=True):
-    finish_reason: Literal["stop"]
-    message: _Message
-
-
-class _Result(BaseModel, frozen=True):
-    model: str
-    choices: tuple[_Choice]
-    usage: Mapping[str, object] = Field(default_factory=dict)
-
-
-@lru_cache(maxsize=16)
-def _slots(limit: int) -> threading.BoundedSemaphore:
-    return threading.BoundedSemaphore(limit)
-
-
 def check_target(model: object) -> None:
     """Reject known text-only deployments without consulting a remote model catalog."""
     import litellm
@@ -200,6 +180,27 @@ def restrict_external(cfg: LocalPresidioConfig, limits: RequestPrivacyConstraint
     )
 
 
+def text_endpoint(
+    cfg: LocalPresidioConfig, limits: RequestPrivacyConstraints, policy: EffectiveRequestPolicy
+) -> AttachmentVision | None:
+    endpoint: Final = cfg.attachment_vision
+    if not cfg.qwen_text_enabled or not cfg.remote_analyzer_url or not endpoint:
+        return None
+    if policy.local_only or policy.no_retention or restrict_external(cfg, limits):
+        return None
+    if limits.require_authorization or limits.disallowed_entity_types or cfg.disallowed_entity_types:
+        return None
+    for spec in (policy.tenant, policy.app, policy.request):
+        if spec and (
+            endpoint.model in spec.forbidden_recipients
+            or any(
+                rule.allowed_recipients and endpoint.model not in rule.allowed_recipients for rule in spec.scoped_rules
+            )
+        ):
+            return None
+    return endpoint
+
+
 def image_url(raw: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
@@ -215,7 +216,7 @@ def _extract(
         '无命中返回 {"entities":[]}。仅允许以下类别：' + ", ".join(categories)
     )
     content: Final = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url(png)}}]
-    slots: Final = _slots(cfg.concurrency)
+    slots: Final = qwen_slots(cfg.concurrency)
     if not slots.acquire(timeout=remaining(deadline)):
         raise HTTPException(504, "attachment_timeout")
     try:
@@ -236,7 +237,7 @@ def _extract(
                 },
             )
             response.raise_for_status()
-            result: Final = _Result.model_validate_json(response.content)
+            result: Final = QwenResult.model_validate_json(response.content)
         remaining(stop)
     finally:
         slots.release()

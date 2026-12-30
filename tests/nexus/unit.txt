@@ -5,6 +5,7 @@ tests/unit/proxy/auth/test_enterprise_iam_governance.py
 tests/unit/proxy/credential_endpoints/test_byok_state_machine.py
 tests/unit/proxy/guardrails/guardrail_hooks/test_legacy_presidio_detection.py
 tests/unit/proxy/guardrails/guardrail_hooks/test_local_presidio.py
+tests/unit/proxy/guardrails/guardrail_hooks/test_local_presidio_qwen_text.py
 tests/unit/proxy/guardrails/guardrail_hooks/test_local_presidio_vision.py
 tests/unit/proxy/guardrails/guardrail_hooks/test_local_presidio_wave1.py
 tests/unit/proxy/guardrails/guardrail_hooks/test_presidio_analysis_history.py

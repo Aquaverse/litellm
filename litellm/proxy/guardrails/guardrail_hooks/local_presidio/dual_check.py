@@ -20,7 +20,7 @@ from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .chat_analysis import SHORT_DIALOGUE_CHARS, pack_short_dialogue
-from .config import LocalPresidioConfig
+from .config import AttachmentVision, LocalPresidioConfig
 from .errors import (
     DetectorExecutionError,
     DetectorTimeoutFailure,
@@ -40,6 +40,7 @@ from .recognizers import (
     PHONE_PATTERN,
     PiiDetector,
     find_execution_secrets,
+    qwen_route,
     remote_analysis_budget,
     resolve_overlaps,
 )
@@ -680,17 +681,18 @@ class DualCheckEngine:
         if not unique_texts:
             return {}
         separate: Final = frozenset(seg.text for seg in segments if seg.analyze and not seg.dialogue)
+        onnx_texts: Final = tuple(txt for txt in unique_texts if not qwen_route(txt))
         limit: Final = min(SHORT_DIALOGUE_CHARS, self._config.remote_analyzer_chunk_chars)
         dialogue: Final = frozenset(
             txt
-            for txt in unique_texts
+            for txt in onnx_texts
             if self._config.remote_analyzer_url
             and txt not in separate
             and len(txt) <= limit
             and all(isinstance(part, str) for part in analysis_parts(txt))
         )
         analyses: Final[Mapping[str, OnnxAnalysis]] = (
-            await history.load(unique_texts, dialogue=dialogue) if history else {}
+            await history.load(onnx_texts, dialogue=dialogue) if history and onnx_texts else {}
         )
         cold: Final = tuple(txt for txt in unique_texts if txt in dialogue and (not history or analyses[txt].pending))
 
@@ -703,11 +705,15 @@ class DualCheckEngine:
                 analysis=analysis,
                 use_local_cache=not self._config.remote_analyzer_url,
             )
-            if history is not None and analysis is not None and analysis.completed is not None:
+            if history is not None and txt in analyses and analysis is not None:
+                if analysis.completed is None:
+                    return txt, res
                 await history.save(txt, analysis.completed)
             return txt, res
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
+            if qwen_route(txt):
+                return await detect(txt, OnnxAnalysis(chunks=history))
             if txt in packed:
                 row: Final = packed[txt]
                 _, (lang, spans, _) = await detect(txt, row)
@@ -751,13 +757,14 @@ class DualCheckEngine:
         payload_version: str,
         is_internal_call: bool,
         history: AnalysisCache | None = None,
+        qwen: AttachmentVision | None = None,
     ) -> tuple[int, int, int, int]:
         cfg: Final = self._config
         rule_span_count = 0  # rebind-ok: counts raw rule spans
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
-        with remote_analysis_budget(cfg):
+        with remote_analysis_budget(cfg, qwen=qwen):
             try:
                 detected_by_text: Final = await asyncio.wait_for(
                     self._detect_unique_texts(segments, history),

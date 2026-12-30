@@ -39,6 +39,7 @@ from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLM
 
 from . import vision_inputs
 from .analysis_cache import AnalysisCache
+from .attachment_vision import text_endpoint
 from .config import LocalPresidioConfig
 from .contact_checks import hide_check_results, requested_checks
 from .dual_check import (
@@ -1297,6 +1298,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 payload_version=payload_version,
                 is_internal_call=is_internal_call,
                 history=history,
+                qwen=None if is_internal_call else text_endpoint(cfg, constraints, policy),
             )
             if dialogue
             else (0, 0, 0, 0)
@@ -1578,10 +1580,20 @@ class LocalPresidioGuardrail(CustomGuardrail):
         analyzed: Final[list[tuple[str, str, tuple[tuple[int, int, str, float], ...]]]] = (  # mutable-ok: local batch
             []
         )
-        with remote_analysis_budget(self._config):
+        cfg: Final = self._config
+        policy: Final = evaluate_policy_intersection(request_data, cfg)
+        constraints: Final = self._merge_policy_constraints(request_data, policy)
+        enforce_local_only_boundaries(
+            request_data, cfg, local_only=constraints.local_only, has_external_model_provider=False
+        )
+        with remote_analysis_budget(cfg, qwen=text_endpoint(cfg, constraints, policy)):
             for txt in texts:
                 cleaned_txt, _ = await asyncio.to_thread(self._redact_and_detect_single, txt)
-                lang, spans, _ = await asyncio.to_thread(self._detector.detect_pii_spans, cleaned_txt)
+                lang, spans, _ = await asyncio.to_thread(
+                    self._detector.detect_pii_spans,
+                    cleaned_txt,
+                    use_local_cache=not (cfg.qwen_text_enabled or constraints.no_retention),
+                )
                 ensure_credentials_isolated(cleaned_txt, spans)
                 analyzed.append((cleaned_txt, lang, spans))
 

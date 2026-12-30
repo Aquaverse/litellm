@@ -19,7 +19,23 @@ guardrails:
       remote_analyzer_max_retries: 0
       remote_analyzer_fallback_to_local: false
       remote_analyzer_version: cluener-v2
+      qwen_text_enabled: false
+      qwen_text_min_chars: 1200
 ```
+
+## Optional Qwen text analysis
+
+Enable `qwen_text_enabled` only when the deployment may send unmasked text to the configured Qwen endpoint.
+The text route uses the validated `attachment_vision` endpoint, model, key, and shared concurrency limit.
+It requires a remote ONNX analyzer for ordinary fields. Authorizing image analysis alone leaves text routing off.
+The environment settings are `PII_QWEN_TEXT_ENABLED` and `PII_QWEN_TEXT_MIN_CHARS`. Explicit YAML values take precedence.
+
+The gateway selects Qwen for individual analysis fields at or above the threshold in Unicode characters,
+or for shorter fields with birth date cues such as 生日, 出生于, or date of birth. It decides before packing dialogue.
+Local-only, no-retention, and incompatible recipient policies keep the existing restricted path.
+Credentials and excluded content are hidden before the request. Qwen returns verbatim values for local alignment,
+rule checks, and replacement. A timeout, truncated reply, or unaligned result fails the analysis.
+Set `qwen_text_enabled` to false and reload the proxy to restore ONNX routing.
 
 ## Opt-in Chat Completions privacy log
 

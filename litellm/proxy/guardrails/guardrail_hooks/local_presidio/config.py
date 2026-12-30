@@ -227,6 +227,8 @@ class LocalPresidioConfig:
     image_max_bytes: int = 10 * 1024 * 1024
     image_font: str = ""
     attachment_vision: AttachmentVision | None = None
+    qwen_text_enabled: bool = False
+    qwen_text_min_chars: int = 1200
     ocr_cache_size: int = 32
     analysis_cache_size: int = 256
     restore_map_ttl_seconds: int = 300
@@ -426,6 +428,8 @@ class LocalPresidioConfig:
             ocr_langs=pick_str("ocr_langs", "PII_OCR_LANGS", DEFAULT_OCR_LANGS),
             image_max_bytes=pick_int("image_max_bytes", "PII_IMAGE_MAX_BYTES", 10 * 1024 * 1024, 1),
             attachment_vision=_vision(params.get("attachment_vision")),
+            qwen_text_enabled=pick_bool("qwen_text_enabled", "PII_QWEN_TEXT_ENABLED", False),
+            qwen_text_min_chars=pick_int("qwen_text_min_chars", "PII_QWEN_TEXT_MIN_CHARS", 1200, 1),
             image_font=pick_str("image_font", "PII_IMAGE_FONT", ""),
             ocr_cache_size=pick_int("ocr_cache_size", "PII_OCR_CACHE_SIZE", 32, 1),
             analysis_cache_size=pick_int("analysis_cache_size", "PII_ANALYSIS_CACHE_SIZE", 256, 1),

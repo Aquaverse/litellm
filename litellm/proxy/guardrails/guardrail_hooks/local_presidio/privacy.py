@@ -31,6 +31,7 @@ from .attachment_vision import (
     ocr_credentials,
     prepare_pages,
     restrict_external,
+    text_endpoint,
 )
 from .business_context import is_generic_unit
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
@@ -73,6 +74,7 @@ from .recognizers import (
     detect_language,
     is_non_entity_label,
     iter_execution_secret_candidates,
+    qwen_route,
     remote_analysis_budget,
 )
 from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, contact_fields, requested_fields
@@ -807,7 +809,7 @@ def _analyze_fields(
     pack: Final = detector.config.remote_analyzer_url and optional
     separate: Final = frozenset(texts(context.dialogue, exclude=True))
     dialogue: Final = (
-        {text: sample for text, sample in needed.items() if text not in separate}
+        {text: sample for text, sample in needed.items() if text not in separate and not qwen_route(sample)}
         if pack and body_enabled and context.instructions
         else {}
     )
@@ -822,7 +824,10 @@ def _analyze_fields(
         keys: Final = {
             text: history.cache_key(sample)
             for text, sample in needed.items()
-            if history and text not in prepared and len(sample) <= detector.config.remote_analyzer_chunk_chars
+            if history
+            and text not in prepared
+            and not qwen_route(sample)
+            and len(sample) <= detector.config.remote_analyzer_chunk_chars
         }
         hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
             history.load_chunks(tuple(keys.values())) if history and len(keys) > 1 else {}
@@ -1675,7 +1680,9 @@ def mask_spend_texts(texts: tuple[str, ...], policy: Privacy, detector: PiiDetec
         keywords=policy.keywords,
         identifiers=policy.identifiers,
     )
-    checked: Final = protect(tuple(("body", text) for text in texts), masking, Preferences(), detector=detector)
+    checked: Final = protect(
+        tuple(("body", text) for text in texts), masking, Preferences(), detector=detector, allow_qwen=False
+    )
     if checked.blocked or not checked.allow_message_logging:
         return ()
     if not checked.hits:
@@ -1919,13 +1926,21 @@ def protect(
     metadata: Mapping[str, object] | None = None,
     word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
     ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
+    allow_qwen: bool = True,
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
-    tier: Final = managed_tier(cfg, metadata)
+    policy_tier: Final = managed_tier(cfg, metadata)
     base: Final = context or ScanContext()
     scan: Final = replace(base, ocr_ranges=ocr_ranges) if ocr_ranges else base
-    with remote_analysis_budget(cfg):
+    limits: Final = extract_privacy_constraints({"metadata": metadata or {}}, cfg)
+    tier: Final = replace(
+        policy_tier,
+        local_only=policy_tier.local_only or limits.local_only,
+        no_retention=policy_tier.no_retention or limits.no_retention,
+    )
+    endpoint: Final = text_endpoint(cfg, limits, tier) if allow_qwen else None
+    with remote_analysis_budget(cfg, qwen=endpoint):
         spans: Final = _scan_with_files(
             parts,
             policy,

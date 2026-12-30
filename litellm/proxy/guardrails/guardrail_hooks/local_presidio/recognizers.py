@@ -41,6 +41,7 @@ from .config import (
     DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
     DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
     DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
+    AttachmentVision,
     LocalPresidioConfig,
 )
 from .errors import DetectorExecutionError
@@ -94,6 +95,7 @@ from .person_rules import (
     looks_like_place,
     supplemental_chinese_names,
 )
+from .qwen_text import analyze_text, needs_qwen
 
 _REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
 _OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
@@ -1263,20 +1265,32 @@ _CHUNK_BREAK_CHARS: Final = " \t。！？.!?;；,，"
 class _RemoteBudget:
     deadline: float
     cancelled: threading.Event
+    qwen: AttachmentVision | None
+    threshold: int
 
 
 _REMOTE_BUDGET: Final[ContextVar[_RemoteBudget | None]] = ContextVar("presidio_remote_budget", default=None)
 
 
+def qwen_route(text: str) -> AttachmentVision | None:
+    budget: Final = _REMOTE_BUDGET.get()
+    return budget.qwen if budget and budget.qwen and needs_qwen(text, budget.threshold) else None
+
+
 @contextmanager
-def remote_analysis_budget(config: LocalPresidioConfig) -> Generator[None, None, None]:
+def remote_analysis_budget(
+    config: LocalPresidioConfig, *, qwen: AttachmentVision | None = None
+) -> Generator[None, None, None]:
     if not config.remote_analyzer_url:
         yield
         return
     outer: Final = _REMOTE_BUDGET.get()
     limit: Final = time.monotonic() + config.remote_analyzer_deadline_seconds
     budget: Final = _RemoteBudget(
-        min(outer.deadline, limit) if outer else limit, outer.cancelled if outer else threading.Event()
+        min(outer.deadline, limit) if outer else limit,
+        outer.cancelled if outer else threading.Event(),
+        qwen,
+        config.qwen_text_min_chars,
     )
     token: Final = _REMOTE_BUDGET.set(budget)
     try:
@@ -1961,6 +1975,18 @@ class RemotePresidioOnnxAnalyzer:
         self._remaining(deadline)
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
+        if not packed and outer and (endpoint := qwen_route(text)):
+            excluded: Final = analysis.excluded if analysis else ()
+            secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
+            intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
+            sample: Final = _masked_intervals(text, intervals)
+            rows: Final = analyze_text(
+                sample, endpoint, entities, analysis.chunks if analysis else None, outer.deadline, cancelled
+            )
+            self._remaining(deadline)
+            if analysis is not None:
+                analysis.record(rows)
+            return rows
         if self._allow_fallback and self._fallback is not None and self._clock() < self._fallback_until:
             return self._analyze_with_fallback(
                 text=text,
@@ -2001,6 +2027,17 @@ class RemotePresidioOnnxAnalyzer:
         if analysis is not None:
             analysis.record(remote)
         return remote
+
+
+def _masked_intervals(text: str, intervals: tuple[tuple[int, int], ...]) -> str:
+    if intervals == ((0, len(text)),):
+        return text
+    parts: Final[list[str]] = []  # mutable-ok: preserve absolute positions while removing excluded content
+    start = 0  # rebind-ok: cursor through disjoint intervals
+    for left, right in intervals:
+        parts.extend((" " * (left - start), text[left:right]))
+        start = right
+    return "".join(parts).ljust(len(text))
 
 
 def _analyzer_entities(

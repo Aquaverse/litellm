@@ -47,6 +47,8 @@ _CONFIG_FIELDS: Final[tuple[str, ...]] = (
     "mixed_script_analysis",
     "doc_image_policy",
     "attachment_vision",
+    "qwen_text_enabled",
+    "qwen_text_min_chars",
     "image_font",
     "image_max_bytes",
     "non_text_policy",

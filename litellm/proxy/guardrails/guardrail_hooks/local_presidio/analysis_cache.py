@@ -100,6 +100,10 @@ class AnalysisCache:
         payload: Final = json.dumps(material, ensure_ascii=False).encode("utf-8", "surrogatepass")
         return "local_presidio:onnx:" + hmac.digest(self._key, payload, "sha256").hex()
 
+    def qwen_key(self, text: str, endpoint: str, model: str) -> str:
+        payload: Final = json.dumps((endpoint, model, text), ensure_ascii=False).encode("utf-8", "surrogatepass")
+        return "local_presidio:qwen:v1:" + hmac.digest(self._key, payload, "sha256").hex()
+
     @cached_property
     def _field_chunks(self) -> AnalysisCache:
         return AnalysisCache(self._backend, self._config, f"field-chunks:v1:{self._scope}")
