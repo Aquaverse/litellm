@@ -384,13 +384,13 @@ async def reconcile(db: GatewayDB, org: str, *, request_id: str | None = None) -
     return len(updated)
 
 
-async def balances(db: GatewayDB, org: str) -> tuple[Balance, ...]:
+async def balances(db: GatewayDB, org: str, *, transferring_call: str | None = None) -> tuple[Balance, ...]:
     rules: Final = await revision(db, org, "budgets")
     if not rules.version:
         return ()
     rows: Final = await db.query_raw(
         """SELECT r.value AS rule, coalesce(sum(c.amount),0)::bigint AS spent,
-        coalesce(sum(c.reserved),0)::bigint AS reserved
+        coalesce(sum(c.reserved) FILTER (WHERE c.call_id IS DISTINCT FROM $3::text),0)::bigint AS reserved
         FROM jsonb_array_elements($2::jsonb) r LEFT JOIN "AskPepio_GatewayCall" c ON c.org_id=$1
         AND c.created_at >= date_trunc(CASE r.value->>'period' WHEN 'daily' THEN 'day' ELSE 'month' END,
             now() AT TIME ZONE 'Asia/Shanghai') - interval '8 hours'
@@ -399,6 +399,7 @@ async def balances(db: GatewayDB, org: str) -> tuple[Balance, ...]:
         GROUP BY r.value""",
         org,
         json.dumps(rules.payload["rules"]),
+        transferring_call,
     )
     return tuple(_balance(r) for r in rows)
 
@@ -430,6 +431,7 @@ async def denial(
     estimate: int | None,
     *,
     missing_limit: bool = False,
+    transferring_call: str | None = None,
 ) -> str | None:
     await reconcile(db, org)
     if daily_limit:
@@ -442,7 +444,7 @@ async def denial(
         )
         if int(str(count[0]["n"])) >= daily_limit:
             return "daily_limit"
-    for budget in await balances(db, org):
+    for budget in await balances(db, org, transferring_call=transferring_call):
         if budget.mode == "block" and budget.applies(member, model):
             if estimate is None:
                 return "missing_output_limit" if missing_limit else "missing_price"
@@ -480,6 +482,10 @@ async def record(db: GatewayDB, entry: Entry) -> None:
         raise HTTPException(409, "request_already_admitted")
 
 
+def _dispatch_record(values: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in values.items() if value is not None or key == "http_status"}
+
+
 async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tuple[ChatAttempt, ...]) -> None:
     # SpendLogs aggregate logical calls. Keep HTTP dispatches independent of usage and reconciliation.
     updated: Final = await db.query_raw(
@@ -487,7 +493,7 @@ async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tup
         WHERE org_id=$1 AND call_id=$2 AND status NOT IN ('blocked','denied') RETURNING call_id""",
         org,
         call_id,
-        json.dumps(tuple(asdict(attempt) for attempt in attempts)),
+        json.dumps(tuple(_dispatch_record(asdict(attempt)) for attempt in attempts)),
     )
     if not updated:
         raise RuntimeError("managed_dispatch_audit_missing")

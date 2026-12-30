@@ -714,7 +714,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         start_time: Final = time.time()
         try:
             body, options = _request_without_sdk_transform(data, timeout)
-            with chat_post(getattr(logging_obj, "litellm_call_id", None)):
+            with chat_post(
+                logging_obj, getattr(openai_aclient, "_client", None), body.get("model"), bool(data.get("stream"))
+            ):
                 raw_response = _raw_chat_response(
                     await openai_aclient.post(
                         "/chat/completions",
