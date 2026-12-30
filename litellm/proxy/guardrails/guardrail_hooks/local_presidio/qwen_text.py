@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import date
 from functools import lru_cache
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
@@ -21,7 +22,13 @@ from .errors import DetectorExecutionError
 from .models import DetectedEntity
 
 _BIRTH: Final = re.compile(
-    r"(?<![发产])生于|出生(?:日期|时间|年月|在)|生日(?!志)|生辰|\b(?:born on|date of birth|birthday|dob)\b",
+    r"(?<![发产学先男女考医])生于|出生(?:日期|时间|年月|在)|(?<![发产])生日(?!志|期)|生辰|"
+    r"\b(?:born on|date of birth|birthday|dob)\b",
+    re.I,
+)
+_LABELED_BIRTH: Final = re.compile(
+    rf"(?:{_BIRTH.pattern})(?:[ \t]*(?:为|是|is))?(?:[ \t]*[:：])?[ \t]*"
+    r"(?P<value>[0-9]{4}(?:年[0-9]{1,2}月[0-9]{1,2}日|(?P<sep>[-/])[0-9]{1,2}(?P=sep)[0-9]{1,2}(?!\d)))",
     re.I,
 )
 _TAGS: Final = MappingProxyType(
@@ -47,6 +54,16 @@ _PROMPT: Final = (
 
 def needs_qwen(text: str, threshold: int) -> bool:
     return len(text) >= threshold or _BIRTH.search(text) is not None
+
+
+def labeled_birthdates(text: str) -> Iterator[DetectedEntity]:
+    for match in _LABELED_BIRTH.finditer(text):
+        year, month, day = re.split(r"[-/年月]", match["value"].removesuffix("日"))
+        try:
+            date(int(year), int(month), int(day))
+        except ValueError:
+            continue
+        yield DetectedEntity(*match.span("value"), "DATE_OF_BIRTH", 1.0, context_validated=True)
 
 
 class _Message(BaseModel, frozen=True):

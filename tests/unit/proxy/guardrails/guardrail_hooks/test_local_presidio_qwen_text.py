@@ -65,6 +65,11 @@ def _reply(*items: tuple[str, str], finish: str = "stop", model: str = "qwen3.8-
         ("交" * 3200, True),
         ("验收发生于" + _DATE, False),
         ("生产日期为" + _DATE, False),
+        ("学生于" + _DATE + "报到。", False),
+        ("陈先生于" + _DATE + "签收。", False),
+        ("产生日志：" + _DATE, False),
+        ("故障发生日期：" + _DATE, False),
+        ("出生日期：2025年2月29日", True),
         ("她的生日为" + _DATE, True),
         (_TEXT, True),
     ),
@@ -76,7 +81,10 @@ def test_individual_fields_use_only_the_selected_service(text: str, qwen: bool) 
         else:
             route = provider.post(_ONNX + "/analyze").respond(json=[])
         result: Final = protect((("body", text),), _POLICY, Preferences(), detector=PiiDetector(_config()))
-        assert result.texts == (text,)
+        if qwen and _DATE in text:
+            assert _DATE not in result.texts[0]
+        else:
+            assert result.texts == (text,)
         assert route.call_count == 1
 
 
@@ -117,7 +125,21 @@ def test_restricted_requests_never_use_qwen(metadata: Mapping[str, object]) -> N
         result: Final = protect(
             (("body", _TEXT),), _POLICY, Preferences(), detector=PiiDetector(_config()), metadata=metadata
         )
-        assert result.texts == (_TEXT,)
+        assert _DATE not in result.texts[0]
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    (("他生于", "1993年7月16日"), ("生日为", "1990-05-12"), ("出生日期：", "2000/2/29"), ("DOB: ", "1989-11-07")),
+)
+def test_restricted_birthdate_matches_only_the_labeled_date(label: str, value: str) -> None:
+    text: Final = f"验收发生于2025年5月12日。{label}{value}。交付日期为2026-03-07。"
+    with respx.mock as provider:
+        provider.post(_ONNX + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("body", text),), _POLICY, Preferences(), detector=PiiDetector(_config()), metadata={"no_retention": True}
+        )
+        assert tuple(text[start:end] for start, end, _ in result.edits[0]) == (value,)
 
 
 def test_qwen_reuses_signed_offsets_without_reusing_onnx_or_logging_results() -> None:
@@ -139,7 +161,7 @@ def test_qwen_reuses_signed_offsets_without_reusing_onnx_or_logging_results() ->
             result = protect((("body", text),), _POLICY, Preferences(), detector=PiiDetector(cfg), context=context)
             assert _DATE not in result.texts[0]
             assert tuple(text[start:end] for start, end, _ in result.edits[0]) == (_DATE, _DATE)
-        assert mask_spend_texts((text,), _POLICY, PiiDetector(cfg)) == (text,)
+        assert _DATE not in mask_spend_texts((text,), _POLICY, PiiDetector(cfg))[0]
         assert qwen.call_count == 1
         assert onnx.call_count == 2
 
@@ -192,12 +214,13 @@ async def test_apply_endpoint_obeys_request_restrictions_on_identical_text() -> 
     guard: Final = LocalPresidioGuardrail(config=_config())
     inputs: Final = GenericGuardrailAPIInputs(texts=[_TEXT])
     with respx.mock as provider:
-        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(("DATE_OF_BIRTH", _DATE)))
-        provider.post(_ONNX + "/analyze").respond(json=[])
+        qwen: Final = provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(("DATE_OF_BIRTH", _DATE)))
+        onnx: Final = provider.post(_ONNX + "/analyze").respond(json=[])
         masked: Final = await guard.apply_guardrail(inputs, {}, "request")
         assert _DATE not in str(masked["texts"])
         restricted: Final = await guard.apply_guardrail(inputs, {"metadata": {"no_retention": True}}, "request")
-        assert restricted["texts"] == [_TEXT]
+        assert _DATE not in str(restricted["texts"])
+        assert qwen.call_count == onnx.call_count == 1
 
 
 @pytest.mark.asyncio

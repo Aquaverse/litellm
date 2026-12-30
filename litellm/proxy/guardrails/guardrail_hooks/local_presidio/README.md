@@ -33,6 +33,8 @@ The environment settings are `PII_QWEN_TEXT_ENABLED` and `PII_QWEN_TEXT_MIN_CHAR
 The gateway selects Qwen for individual analysis fields at or above the threshold in Unicode characters,
 or for shorter fields with birth date cues such as 生日, 出生于, or date of birth. It decides before packing dialogue.
 Local-only, no-retention, and incompatible recipient policies keep the existing restricted path.
+When text routing is enabled and `DATE_OF_BIRTH` is selected, a local rule also detects explicitly labeled
+birth dates in Chinese and year-first numeric formats, even when the request cannot use Qwen.
 Credentials and excluded content are hidden before the request. Qwen returns verbatim values for local alignment,
 rule checks, and replacement. A timeout, truncated reply, or unaligned result fails the analysis.
 Set `qwen_text_enabled` to false and reload the proxy to restore ONNX routing.

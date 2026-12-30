@@ -95,7 +95,7 @@ from .person_rules import (
     looks_like_place,
     supplemental_chinese_names,
 )
-from .qwen_text import analyze_text, needs_qwen
+from .qwen_text import analyze_text, labeled_birthdates, needs_qwen
 
 _REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
 _OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
@@ -2118,6 +2118,8 @@ def _phone_candidates(text: str, *, is_remote: bool) -> Iterator[DetectedEntity]
 def _local_contact_candidates(
     text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool, signals: frozenset[_Signal]
 ) -> Iterator[DetectedEntity]:
+    if cfg.qwen_text_enabled and "DATE_OF_BIRTH" in cfg.entities:
+        yield from labeled_birthdates(text)
     if _Signal.IDENTIFIER in signals:
         yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
     if "PERSON" in cfg.entities:
