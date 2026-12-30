@@ -103,6 +103,9 @@ async def test_member_email_persists_on_creation_and_backfill_across_organizatio
 async def test_concurrent_rotations_without_budget_windows_and_binding_failure(db: Prisma) -> None:
     from prisma.errors import PrismaError
 
+    from litellm.proxy._types import Litellm_EntityType
+    from litellm.proxy.proxy_server import budget_windows_absent_cache, budget_windows_absent_cache_key
+
     store: Final = PrismaAskPepioStore(SimpleNamespace(db=db))
     config: Final = load_askpepio_config({"ASKPEPIO_TEMPLATE_KEY_ID": "test-template"})
     await store.create_organization_with_budget(
@@ -154,7 +157,14 @@ async def test_concurrent_rotations_without_budget_windows_and_binding_failure(d
             x_request_id=uuid4().hex,
         )
 
-    issued: Final = await asyncio.gather(rotate(), rotate(), rotate())
+    marker: Final = budget_windows_absent_cache_key(Litellm_EntityType.USER.value, "member")
+    budget_windows_absent_cache.set_cache(key=marker, value=True)
+    try:
+        assert budget_windows_absent_cache.get_cache(key=marker) is True
+        issued: Final = await asyncio.gather(rotate(), rotate(), rotate())
+        assert budget_windows_absent_cache.get_cache(key=marker) is None
+    finally:
+        budget_windows_absent_cache.delete_cache(key=marker)
     assert sorted(item.binding_version for item in issued) == [1, 2, 3]
     await db.execute_raw('ALTER TABLE "AskPepio_InstanceKeyBinding" ADD CHECK (binding_version < 4)')
     with pytest.raises(PrismaError):
