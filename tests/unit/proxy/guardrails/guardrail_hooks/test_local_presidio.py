@@ -4599,6 +4599,90 @@ async def test_stream_tail_cue_uses_only_authorized_output(allow_first: bool, ex
     assert "".join(json.loads(frame[5:])["choices"][0]["delta"]["content"] for frame in frames[:-1]) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "native", "trailer", "expected"),
+    [
+        ("stop", None, ": keepalive\n\n", True),
+        ("stop", None, 'data: {"error":{"message":"late error"}}\n\n', False),
+        ("stop", "error", "", False),
+        ("stop", "network_error", "", False),
+        ("stop", "end_turn", "", True),
+        ("error", None, "", False),
+        ("failed", None, "", False),
+        ("cancelled", None, "", False),
+        ("canceled", None, "", False),
+        ("tool_calls", None, "", True),
+    ],
+)
+async def test_stream_audit_distinguishes_terminal_errors_and_keepalives(
+    reason: str, native: str | None, trailer: str, expected: bool
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    results: Final[list[bool]] = []  # mutable-ok: verify the number and outcome of audit callbacks
+
+    async def on_complete(completed: bool) -> None:
+        results.append(completed)
+
+    async def allowed() -> bool:
+        return True
+
+    fields: Final = {"provider_specific_fields": {"native_finish_reason": native}} if native else {}
+    choice: Final = {"delta": {}, "finish_reason": reason, **fields}
+
+    async def source() -> AsyncGenerator[str, None]:
+        yield "data: " + json.dumps({"choices": [choice]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+        if trailer:
+            yield trailer
+
+    stream: Final = restore_stream(
+        source(), restore={}, tool_restore={}, phone_tail_requested=False, allowed=allowed, on_complete=on_complete
+    )
+    frames: Final = [part async for part in stream]
+    assert json.loads(frames[0][5:]) == {"choices": [choice]}
+    assert "".join(frames[1:]) == "data: [DONE]\n\n" + trailer
+    assert results == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["close", "after_done", "cancel"])
+async def test_stream_audit_records_failure_once_without_swallowing_source_errors(where: str) -> None:
+    import asyncio
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    results: Final[list[bool]] = []  # mutable-ok: observe completion across repeated close calls
+
+    async def on_complete(completed: bool) -> None:
+        results.append(completed)
+
+    async def allowed() -> bool:
+        return True
+
+    async def source() -> AsyncGenerator[str, None]:
+        try:
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield "data: [DONE]\n\n"
+        except GeneratorExit:
+            raise RuntimeError("source cleanup failed") from None
+        if where == "cancel":
+            raise asyncio.CancelledError("source cleanup failed")
+        raise RuntimeError("source cleanup failed")
+
+    stream: Final = restore_stream(
+        source(), restore={}, tool_restore={}, phone_tail_requested=False, allowed=allowed, on_complete=on_complete
+    )
+    assert "finish_reason" in await anext(stream)
+    assert await anext(stream) == "data: [DONE]\n\n"
+    action: Final = stream.aclose() if where == "close" else anext(stream)
+    with pytest.raises(asyncio.CancelledError if where == "cancel" else RuntimeError, match="source cleanup failed"):
+        await action
+    await stream.aclose()
+    assert results == [False]
+
+
 def test_overlap_priority_keeps_adjacent_entities_and_stable_ties() -> None:
     spans: Final = (
         (2, 7, "PERSON", 0.7),

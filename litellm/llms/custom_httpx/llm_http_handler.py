@@ -203,6 +203,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
+from litellm.llms.openai.chat_attempts import buffered_stream_result, chat_post
 from litellm.llms.openai.common_utils import read_create_answer
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -1159,14 +1160,17 @@ class BaseLLMHTTPHandler:
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
         for i in range(max_attempts):
             try:
-                response = await async_httpx_client.post(
-                    url=api_base,
-                    headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
-                    timeout=timeout,
-                    stream=stream,
-                    logging_obj=logging_obj,
-                )
+                with chat_post(
+                    logging_obj, getattr(async_httpx_client, "client", None), request_data.get("model"), stream
+                ):
+                    response = await async_httpx_client.post(
+                        url=api_base,
+                        headers=headers,
+                        data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
+                        timeout=timeout,
+                        stream=stream,
+                        logging_obj=logging_obj,
+                    )
             except httpx.HTTPStatusError as e:
                 hit_max_retry = i + 1 == max_retry_on_unprocessable_entity_error
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
@@ -4138,8 +4142,10 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            if is_stream_request:
-                response = await async_httpx_client.post(
+            with chat_post(
+                logging_obj, getattr(async_httpx_client, "client", None), data.get("model"), stream, custom_llm_provider
+            ):
+                response: Final = await async_httpx_client.post(
                     url=api_base,
                     headers=headers,
                     timeout=timeout or float(response_api_optional_request_params.get("timeout", 0)),
@@ -4147,7 +4153,7 @@ class BaseLLMHTTPHandler:
                     logging_obj=logging_obj,
                     **body_kwargs,
                 )
-
+            if is_stream_request:
                 if caller_requested_stream:
                     if fake_stream is True:
                         return replay_as_stream(response=response)
@@ -4167,14 +4173,6 @@ class BaseLLMHTTPHandler:
                             call_type=CallTypes.responses.value,
                         )
                 await response.aread()
-            else:
-                response = await async_httpx_client.post(
-                    url=api_base,
-                    headers=headers,
-                    timeout=timeout or float(response_api_optional_request_params.get("timeout", 0)),
-                    logging_obj=logging_obj,
-                    **body_kwargs,
-                )
 
         except Exception as e:
             raise self._handle_error(
@@ -4190,6 +4188,9 @@ class BaseLLMHTTPHandler:
             raw_response=response,
             logging_obj=logging_obj,
         )
+
+        if is_stream_request and not caller_requested_stream:
+            buffered_stream_result(response, initial_response.status)
 
         agentic_kwargs: Final = dict(litellm_params)
         chat_completion_loop_follows: Final = bridged_from_chat_completion(agentic_kwargs)

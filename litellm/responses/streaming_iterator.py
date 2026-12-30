@@ -94,6 +94,7 @@ from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL
 from litellm.llms.base_llm.responses.codex_compat import is_codex_responses_lite_metadata_key
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
+from litellm.llms.openai.chat_attempts import bind_response_receipt
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -523,6 +524,7 @@ class BaseResponsesAPIStreamingIterator:
         estimate_usage: UsageEstimator | None = None,
     ):
         self.response = response
+        self._response_receipt: Final = bind_response_receipt(response)
         self.model = model
         self._estimate_usage: Final = estimate_usage or _estimate_usage_safely
         self._usage_estimate: _UsageEstimate | None = None
@@ -610,6 +612,8 @@ class BaseResponsesAPIStreamingIterator:
 
             # Format as ResponsesAPIStreamingResponse
             if _is_json_object(parsed_chunk):
+                if self._response_receipt is not None:
+                    self._response_receipt.observe_event(parsed_chunk)
                 if self.responses_api_provider_config is None:
                     raise ValueError("responses_api_provider_config is required to process live streaming chunks")
                 typed_chunk: Final = (

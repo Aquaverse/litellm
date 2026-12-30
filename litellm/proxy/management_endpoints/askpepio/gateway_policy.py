@@ -56,6 +56,10 @@ class Revision(Contract):
     expected_version: int = Field(ge=0)
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class ModelRule(Contract):
     model: str = Field(min_length=1, max_length=256, pattern=r"^\S+$")
     name: str = Field(min_length=1, max_length=180)
@@ -64,6 +68,10 @@ class ModelRule(Contract):
     provider_id: Identifier | None = None
     code: str | None = Field(default=None, min_length=1, max_length=180, pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9._:/-]*$")
     daily_limit: int = Field(default=0, ge=0, le=999999999)
+
+    fallback_model: str | None = Field(
+        default=None, min_length=1, max_length=256, pattern=r"^\S+$", exclude_if=_is_none
+    )
 
     def allows(self, member: str) -> bool:
         return self.enabled and (self.members is None or member in self.members)
@@ -93,6 +101,15 @@ class Catalog(Contract):
             raise ValueError("Duplicate provider model")
         if any(m.members == () for m in self.models):
             raise ValueError("Select at least one member")
+        targets: Final = {row.model: row for row in self.models}
+        for row in self.models:
+            if row.fallback_model is None:
+                continue
+            target = targets.get(row.fallback_model)
+            if target is None or not target.enabled:
+                raise ValueError("Unknown or disabled backup model")
+            if target.fallback_model or target.provider_id != row.provider_id:
+                raise ValueError("Select one enabled backup from the same provider without a fallback chain")
         return self
 
 
@@ -122,10 +139,6 @@ class Budgets(Contract):
         if len({(r.scope, r.target, r.period) for r in self.rules}) != len(self.rules):
             raise ValueError("Duplicate budget")
         return self
-
-
-def _is_none(value: object) -> bool:
-    return value is None
 
 
 class Rate(Contract):

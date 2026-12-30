@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from typing import Final
@@ -219,6 +220,29 @@ class _ReplyBuffer:
         return ready + (self._fields.validate(safe) if complete and self._fields and not self.refused else safe)
 
 
+def _failed_finish(choice: Mapping[str, object]) -> bool:
+    fields: Final = as_str_mapping(choice.get("provider_specific_fields")) or {}
+    reasons: Final = (choice["finish_reason"], fields.get("native_finish_reason"))
+    return any(
+        isinstance(reason, str) and reason.casefold() in ("error", "network_error", "failed", "cancelled", "canceled")
+        for reason in reasons
+    )
+
+
+async def _close_stream(
+    source: AsyncGenerator[str | bytes, None],
+    on_complete: Callable[[bool], Awaitable[None]] | None,
+    completed: bool,
+) -> None:
+    closed = False  # rebind-ok: failed cleanup must still trigger the completion callback
+    try:
+        await source.aclose()
+        closed = True  # rebind-ok: only a clean close can confirm delivery
+    finally:
+        if on_complete is not None:
+            await on_complete(closed and completed)
+
+
 async def restore_stream(
     source: AsyncGenerator[str | bytes, None],
     *,
@@ -230,6 +254,7 @@ async def restore_stream(
     privacy_notice: Mapping[str, object] | None = None,
     hidden_checks: frozenset[str] = frozenset(),
     reply_fields: ReplyFields | None = None,
+    on_complete: Callable[[bool], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[str, None]:
     kernel: Final = stream_restorer(restore, managed=True, bare_tail=phone_tail_requested)
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
@@ -256,15 +281,20 @@ async def restore_stream(
             tool_names=tool_names,
         )
 
+    finished = False  # rebind-ok: a terminal choice and a DONE marker can arrive separately
+    failed = False  # rebind-ok: an error frame invalidates any subsequent synthetic end marker
+    done = False  # rebind-ok: cancellation may end iteration before the first frame
     try:
         async for chunk in source:
             line, event = _provider_event(chunk)
             choices = object_items(event.get("choices")) if event else ()
             choice = as_str_mapping(choices[0]) if len(choices) == 1 else None
+            failed = failed or (event is not None and event.get("error") is not None)
             if event is None or choice is None:
-                done = line.startswith("data:") and line[5:].strip() == "[DONE]"
+                marker = line.startswith("data:") and line[5:].strip() == "[DONE]"
+                done = done or marker
                 usage = event is not None and event.get("usage") is not None
-                if (done or usage) and (ending := await flush()):
+                if (marker or usage) and (ending := await flush()):
                     yield ending
                 yield line
                 continue
@@ -284,6 +314,8 @@ async def restore_stream(
                 else:
                     set_container_field(delta, "content", candidate)
             if choice.get("finish_reason") is not None:
+                finished = True
+                failed = failed or _failed_finish(choice)
                 if delta:
                     yield _event({k: v for k, v in event.items() if k != "usage"}, {**choice, "finish_reason": None})
                 if tail := await flush(complete=choice["finish_reason"] == "stop"):
@@ -302,5 +334,8 @@ async def restore_stream(
                 yield _event(event, choice)
         if remaining := await flush():
             yield remaining
+    except (Exception, asyncio.CancelledError):
+        failed = True  # rebind-ok: a read error invalidates even a previous DONE marker
+        raise
     finally:
-        await source.aclose()
+        await _close_stream(source, on_complete, completed=done and finished and not failed)

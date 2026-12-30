@@ -4727,3 +4727,53 @@ def test_ocr_label_after_empty_field_masks_the_value(label: str, gap: str) -> No
     messages: Final = (Message(role="user", content="check"),)
     result: Final = protect_chat(messages, None, ("body",), policy, Preferences(), (prefix + "demo_reader",))[0]
     assert result.texts[-1] == prefix + "[REDACTED]"
+
+
+@pytest.mark.parametrize("target", ["demo", "unknown", "disabled", "chained", "other-provider"])
+def test_backup_catalog_requires_one_enabled_target_on_the_same_provider(target: str) -> None:
+    with pytest.raises(ValidationError, match="backup"):
+        Catalog(
+            default="demo",
+            models=(
+                ModelRule(model="demo", name="Primary", fallback_model=target),
+                ModelRule(model="disabled", name="Disabled", enabled=False),
+                ModelRule(model="chained", name="Chain", fallback_model="last"),
+                ModelRule(model="last", name="Last"),
+                ModelRule(model="other-provider", name="Other", provider_id="other", code="other"),
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish,error,done", [(False, True, True), (False, False, True), (True, False, False), (True, False, True)]
+)
+async def test_a_done_marker_without_a_successful_finish_does_not_certify_delivery(
+    finish: bool, error: bool, done: bool
+) -> None:
+    from collections.abc import AsyncGenerator
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    results: Final[list[bool]] = []  # mutable-ok: capture the single stream completion callback
+
+    async def on_complete(completed: bool) -> None:
+        results.append(completed)
+
+    async def allowed() -> bool:
+        return True
+
+    async def source() -> AsyncGenerator[str, None]:
+        yield 'data: {"choices":[{"delta":{"content":"7"},"finish_reason":null}]}\n\n'
+        if error:
+            yield 'data: {"error":{"message":"interrupted"}}\n\n'
+        if finish:
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        if done:
+            yield "data: [DONE]\n\n"
+
+    stream: Final = restore_stream(
+        source(), restore={}, tool_restore={}, phone_tail_requested=False, allowed=allowed, on_complete=on_complete
+    )
+    assert [part async for part in stream]
+    assert results == [finish and not error and done]
