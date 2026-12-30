@@ -47,12 +47,14 @@ def _analyze_entities(
     *,
     part: privacy.Source = "attachment",
     score: float = 0.96,
+    search_from: tuple[int, ...] = (),
 ) -> privacy.Protection:
     def respond(request: httpx.Request) -> httpx.Response:
         text: Final = _Payload.model_validate_json(request.content).text
         hits: Final = [
-            dict(start=text.index(value), end=text.index(value) + len(value), entity_type=kind, score=score)
-            for value in values
+            dict(start=start, end=start + len(value), entity_type=kind, score=score)
+            for i, value in enumerate(values)
+            for start in (text.index(value, search_from[i] if search_from else 0),)
         ]
         return httpx.Response(200, json=hits)
 
@@ -141,6 +143,62 @@ def test_onnx_policy_fills_missing_name_characters(template: str, value: str, fr
     mask: Final = Privacy(scope="all", rules={"PERSON": "mask"})
     assert _analyze_entities("PERSON", source, fragments, mask).texts == (template.format("[REDACTED]"),)
     assert _analyze_entities("PERSON", source, fragments, Privacy(rules={"PERSON": "block"})).blocked
+
+
+@pytest.mark.parametrize("part", ("body", "attachment"))
+def test_field_context_preserves_storage_label_and_protects_contacts(part: privacy.Source) -> None:
+    source: Final = "交班联系 仓位 Z9\nshift08@\nexample.invalid\n批次 B7。请联系 王小明 Z9"
+    result: Final = _analyze_entities("PERSON", source, (), Privacy(scope="all"), part=part)
+    assert result.texts[0].startswith("交班联系 仓位 Z9\n")
+    assert "批次 B7" in result.texts[0]
+    assert "shift08" not in result.texts[0] and "王小明" not in result.texts[0]
+    assert {h.category for h in result.hits} == {"EMAIL", "PERSON"}
+
+
+def test_field_context_keeps_independent_person_evidence_and_mandatory_actions() -> None:
+    text: Final = "交班联系 仓位 Z9"
+    person: Final = _analyze_entities("PERSON", text, ("仓位",), Privacy(scope="all"))
+    assert "仓位" not in person.texts[0]
+    masked: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    assert _analyze_entities("PERSON", text, (), masked).texts == ("交班联系 [REDACTED] Z9",)
+    assert _analyze_entities("PERSON", text, (), Privacy(rules={"PERSON": "block"})).blocked
+    assert "仓位" not in _analyze_entities("PERSON", "姓名：仓位 Z9", (), Privacy(scope="all")).texts[0]
+
+
+@pytest.mark.parametrize("code", ("N12", "QA-907"))
+def test_field_context_distinguishes_order_codes_from_organizations(code: str) -> None:
+    source: Final = f"售后单 {code} 计划更换 13 台。"
+    policy: Final = Privacy(scope="all")
+    result: Final = _analyze_entities("ORGANIZATION", source, (code,), policy, part="body")
+    assert result.texts == (source,) and not result.hits
+    assert tuple(_analyze_entity("ORGANIZATION", code, policy, "公司名称：").restore.values()) == (code,)
+    mask: Final = Privacy(scope="all", rules={"ORGANIZATION": "mask"})
+    assert _analyze_entities("ORGANIZATION", source, (code,), mask).texts == (source.replace(code, "[REDACTED]"),)
+    block: Final = Privacy(rules={"ORGANIZATION": "block"})
+    assert _analyze_entities("ORGANIZATION", source, (code,), block).blocked
+
+
+def test_field_context_keeps_workflow_ids_reversible_under_term_policy() -> None:
+    account: Final = "Northstar-OPS-17"
+    source: Final = f"{account} 待复核"
+    result: Final = _analyze_entities("ORGANIZATION", source, (account,), Privacy(scope="all"))
+    assert [(h.category, h.rule_id) for h in result.hits] == [("TERM", "BUSINESS_ACCOUNT")]
+    assert account not in result.texts[0] and tuple(result.restore.values()) == (account,)
+    assert result.texts[0].endswith(" 待复核")
+    strict: Final = Privacy(scope="all", rules={"TERM": "block"})
+    assert _analyze_entities("ORGANIZATION", source, (account,), strict).blocked
+
+
+def test_field_context_aligns_partial_organization_hits_to_repeated_team_fields() -> None:
+    team: Final = "青栈展务采购组"
+    source: Final = f"记录如下。\n{team}，{team} 41 套"
+    result: Final = _analyze_entities(
+        "ORGANIZATION", source, ("栈展务采", "栈展"), Privacy(scope="all"), search_from=(0, source.rindex(team))
+    )
+    assert tuple(result.restore.values()) == (team,)
+    alias: Final = next(iter(result.restore))
+    assert result.texts == (f"记录如下。\n{alias}，{alias} 41 套",)
+    assert restore_sensitive_text(result.texts[0], result.restore) == source
 
 
 def test_onnx_policy_keeps_company_and_street_separate() -> None:

@@ -39,6 +39,9 @@ _NOTICE_RE: Final = re.compile(
     rf"(?:\A|(?:\r?\n){{1,2}})---\r?\n{_NOTICE_TITLE_PATTERN}(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?"
     rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?\s*\Z"
 )
+_NOTICE_START: Final = re.compile(
+    r"(?:\A|(?:\r?\n){1,2})(?:(?P<header>---\r?\n🔒)|(?:\r|-{0,2}|---(?:\r|\r?\n)?)\Z)|\r\Z"
+)
 
 _EMBEDDED_NOTICE_RE: Final = re.compile(
     rf"[ \t]*(?:\r?\n[ \t]*)*(?:---(?:[ \t]+|\r?\n[ \t]*))?"
@@ -815,6 +818,36 @@ def openclaw_runtime_session(messages: object) -> str:
 
 def strip_replacement_notice(text: str) -> str:
     return _NOTICE_RE.sub("", text)
+
+
+class NoticeBuffer:
+    def __init__(self) -> None:
+        self._initial = True
+        self._prefix = ""
+        self._footer: Final[list[str]] = []  # mutable-ok: defer a possible terminal footer until the final delta
+
+    def feed(self, content: str) -> str:
+        if self._footer:
+            self._footer.append(content)
+            return ""
+        text: Final = self._prefix + content
+        # A split inside a line must not turn an inline divider into a standalone footer.
+        offset: Final = 1 if not self._initial and text.startswith("-") else 0
+        match: Final = _NOTICE_START.search(text, offset)
+        ready: Final = text[: match.start()] if match else text
+        self._initial = self._initial and not ready
+        if match and match["header"]:
+            self._footer.append(text[match.start() :])
+            self._prefix = ""
+        else:
+            self._prefix = text[len(ready) :]
+        return ready
+
+    def finish(self) -> str:
+        text: Final = self._prefix + "".join(self._footer)
+        self._prefix = ""
+        self._footer.clear()
+        return strip_replacement_notice(text)
 
 
 def strip_notices_from_history(messages: Sequence[object]) -> int:

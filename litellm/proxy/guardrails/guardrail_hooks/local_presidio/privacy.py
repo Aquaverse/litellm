@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
-from itertools import groupby, islice
+from itertools import chain, groupby, islice
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
 
@@ -27,6 +27,7 @@ from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .attachment_vision import Page, ocr_credentials, prepare_pages, restrict_external
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
 from .config import LocalPresidioConfig
+from .contact_checks import UNAVAILABLE, requested_checks
 from .dual_check import enforce_local_only_boundaries
 from .errors import DetectorExecutionError
 from .guardrail import LocalPresidioGuardrail
@@ -54,12 +55,15 @@ from .recipient_policy import extract_privacy_constraints
 from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
+    EMAIL_AT,
     PiiDetector,
+    canonical_email,
     detect_language,
     is_non_entity_label,
     iter_execution_secret_candidates,
     remote_analysis_budget,
 )
+from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, contact_fields, requested_fields
 from .restorer import stream_restorer
 from .surrogates import ConversationAnonymizer, request_anonymizer
 from .tiered_policy import EffectiveRequestPolicy, evaluate_policy_intersection, tool_restore_authorized
@@ -150,12 +154,12 @@ _CONTACT_GAP: Final = re.compile(rf"\s*(?:{_CONTACT_JOIN}|and|or|[,，;；、_/|
 _CONTACT_TYPES: Final = frozenset(("EMAIL", "PHONE", "CARD", "ID", "IP", "ADDRESS", "PERSON"))
 _MASKED_MOBILE: Final = re.compile(r"(?:\+?86)?1[3-9][0-9]\*{4}[0-9]{4}")
 _EMAIL_CONNECTOR: Final = re.compile(
-    rf"(?:(?P<domain>(?<=[\w.%+-])@{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
-    rf"(?={_ASCII_LOCAL}@{_EMAIL_DOMAIN})"
+    rf"(?:(?P<domain>(?<=[\w.%+-]){EMAIL_AT}{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
+    rf"(?={_ASCII_LOCAL}{EMAIL_AT}{_EMAIL_DOMAIN})"
 )
 _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
-        "EMAIL": re.compile(rf"(?P<local>[\w.%+-]{{1,64}})@{_EMAIL_DOMAIN}"),
+        "EMAIL": re.compile(rf"(?P<local>[\w.%+-]{{1,64}}){EMAIL_AT}{_EMAIL_DOMAIN}"),
         "PHONE": CN_MOBILE_RE,
         "PERSON": re.compile(
             r"(?:(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为]|联系)[ \t]*"
@@ -324,6 +328,8 @@ class Protection:
     notice: str = field(default="", repr=False)
     privacy_notice: PrivacyNotice | None = field(default=None, repr=False)
 
+    hidden_checks: frozenset[str] = frozenset()
+    reply_fields: ReplyFields | None = field(default=None, repr=False)
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
     mask_logs_separately: bool = False
@@ -518,6 +524,34 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
                         yield Match(*bounds, cat, cat, action)
 
 
+# Only a structured workflow record qualifies for reversible protection. Keep the
+# original credential scan intact so the value is still isolated from remote NER.
+_WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
+_WORKFLOW_ACCOUNT: Final = re.compile(
+    r"(?:^|[：:；;。\n])[ \t]*(?i:Account)[ \t]*=[ \t]*"
+    rf"(?P<account>{_WORKFLOW_ID.pattern})"
+    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
+)
+_AUTH_CONTEXT: Final = re.compile(
+    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth|token|username",
+    re.I,
+)
+
+
+def _workflow_accounts(
+    text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
+) -> Iterator[tuple[int, int]]:
+    if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials) or _AUTH_CONTEXT.search(text):
+        return
+    if enabled:
+        yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
+    # Evaluate the same record boundaries as the attachment scan before a whole-message
+    # credential block can win. Keep the full message for authentication context.
+    for start, end in inline:
+        for match in _WORKFLOW_ACCOUNT.finditer(text[start:end]):
+            yield start + match.start("account"), start + match.end("account")
+
+
 def _matches(
     text: str,
     policy: Privacy,
@@ -525,14 +559,20 @@ def _matches(
     terms: _Terms,
     credentials: tuple[DetectedEntity, ...],
     ranges: InputRanges,
+    inline: InputRanges = (),
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
             if rule.enabled:
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
-        yield from _pattern_matches(text, policy, enabled, ranges)
+        yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
+        yield from _business_fields(text, policy, enabled, ranges)
+        accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
         for item in credentials:
+            if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
+                yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
+                continue
             category = _CREDENTIALS.get(item.entity_type, "SECRET")
             mode = policy.mode(category)
             if mode == "block" or (enabled and mode != "off"):
@@ -782,6 +822,79 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
     return False
 
 
+_FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
+_RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
+_TEAM_FIELD: Final = re.compile(
+    r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
+)
+
+
+_BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?={_RECORD_STATUS.pattern})")
+_TEAM_VALUE: Final = re.compile(r"[ \t]+[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)")
+
+
+def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
+    if not enabled and "block" not in (policy.mode("TERM"), policy.mode("ORGANIZATION"), policy.mode("ACCOUNT")):
+        return
+    if _WORKFLOW_ID.search(text):
+        category: Final = "ACCOUNT" if _AUTH_CONTEXT.search(text) else "TERM"
+        action: Final = policy.mode(category)
+        if action != "off":
+            for record in _BARE_WORKFLOW.finditer(text):
+                if action == "block" or (enabled and range_is_within_any(*record.span(), ranges)):
+                    rule = "BUSINESS_ACCOUNT" if category == "TERM" else "ACCOUNT"
+                    yield Match(*record.span(), category, rule, action)
+    mode: Final = policy.mode("ORGANIZATION")
+    if mode == "off" or (not enabled and mode != "block"):
+        return
+    for team in _TEAM_FIELD.finditer(text):
+        start, end = team.span("team")
+        if not (_RECORD_STATUS.match(text, end) or _TEAM_VALUE.match(text, end)):
+            continue
+        if mode == "block" or range_is_within_any(start, end, ranges):
+            yield Match(start, end, "ORGANIZATION", "ORGANIZATION", mode)
+
+
+def _storage_label(text: str, item: Match) -> bool:
+    if item.category != "PERSON" or item.action != "replace":
+        return False
+    if text[item.start : item.end] not in {"仓位", "库位", "货位", "工位"}:
+        return False
+    before: Final = text[max(0, item.start - 12) : item.start].rstrip(" \t")
+    after: Final = text[item.end : item.end + 32].lstrip(" \t")
+    return before.endswith("联系") and _FIELD_CODE.match(after) is not None
+
+
+def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
+    if item.category != "ORGANIZATION" or item.action != "replace":
+        return item
+    before: Final = text[max(0, item.start - 16) : item.start].rstrip(" \t:：")
+    if before.endswith(("订单", "工单", "售后单", "运单", "单号")):
+        code: Final = _FIELD_CODE.match(text, item.start)
+        if code and code.end() == item.end:
+            return None
+    if _WORKFLOW_ID.fullmatch(text, item.start, item.end) and _RECORD_STATUS.match(text, item.end):
+        action: Final = policy.mode("TERM")
+        if action != "off" and not _AUTH_CONTEXT.search(before):
+            return Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", action)
+    for field_match in _TEAM_FIELD.finditer(text, max(0, item.start - 41), min(len(text), item.end + 33)):
+        left, right = field_match.span("team")
+        if left <= item.start and item.end <= right:
+            return Match(left, right, item.category, item.rule, item.action, preferred=item.preferred)
+    return item
+
+
+def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
+    for item in extra:
+        candidate = _organization_field(text, item, policy)
+        if candidate is None:
+            continue
+        if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
+            yield item
+        else:
+            yield candidate
+
+
 def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
     starts: Final = frozenset(m.start for m in matches if m.category == "ADDRESS")
     for item in matches:
@@ -847,6 +960,7 @@ def _scan(
     tier: EffectiveRequestPolicy,
     ranges: Mapping[int, InputRanges],
     model_ranges: Mapping[int, InputRanges],
+    inline: Mapping[int, InputRanges] = MappingProxyType({}),
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -859,14 +973,17 @@ def _scan(
         text: ocr_credentials(text) if text in context.ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
+    match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
     matches_by_key: Final = {
-        (text, enabled, windows): _matches(text, policy, enabled, terms[enabled], secrets.get(text, ()), windows)
-        for text, enabled, windows in dict.fromkeys(keys)
+        (text, enabled, windows, files): _matches(
+            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files
+        )
+        for text, enabled, windows, files in dict.fromkeys(match_keys)
     }
 
     local: Final = tuple(
         (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
-        for i, key in enumerate(keys)
+        for i, key in enumerate(match_keys)
     )
     if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):
         return local
@@ -922,6 +1039,7 @@ def _scan(
         enabled: Final = policy.enabled(src, prefs)
         contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
         ends: Final = frozenset(m.end for m in contacts.values())
+        text: Final = parts[index][1]
         extra: Final = (
             m
             for m in detected(index)
@@ -944,7 +1062,8 @@ def _scan(
                 and policy.mode(m.category) == "replace"
             )
         )
-        return tuple(dict.fromkeys(_address_matches(parts[index][1], (*baseline, *extra))))
+        resolved: Final = _field_matches(text, extra, policy, ranges.get(index))
+        return tuple(dict.fromkeys(_address_matches(text, (*baseline, *resolved))))
 
     return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
 
@@ -1057,7 +1176,12 @@ def _scan_with_files(
             )
         },
     }
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows)
+    inline: Final = {
+        i: tuple(block.span(2) for _, block in group)
+        for i, group in groupby(blocks, key=lambda item: item[0])
+        if scan_files and policy.enabled("attachment", prefs)
+    }
+    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows, inline)
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
@@ -1270,6 +1394,117 @@ def _blocked_protection(
     return Protection((), tuple(hits), MappingProxyType({}), True, block_reasons=tuple(reasons))
 
 
+def _hidden_checks(
+    parts: tuple[tuple[Source, str], ...], merged: tuple[tuple[Match, ...], ...], context: ScanContext | None
+) -> frozenset[str]:
+    # Apply the current question to contacts throughout the resent conversation.
+    # Files, tool results and earlier questions cannot request a check.
+    contacts: Final = frozenset(m.category for m in chain.from_iterable(merged) if m.category in ("PHONE", "EMAIL"))
+    if not contacts:
+        return frozenset()
+    users: Final = context.users & context.notice_users if context else frozenset(range(len(parts)))
+
+    def questions() -> Iterator[str]:
+        for i in sorted(users):
+            source, text = parts[i]
+            if source != "body":
+                continue
+            direct = context.input_ranges.get(i) if context else None
+            ranges = direct if direct is not None else direct_user_notice_ranges(text)
+            files = tuple(m.span() for m in DESKTOP_FILE_RE.finditer(text)) if "<file " in text else ()
+            for start, end in without_ranges(ranges, files):
+                yield text[start:end]
+
+    return requested_checks("\n".join(questions())) & contacts
+
+
+def _batch_reply_fields(question: str, attachment: str | None, organizations: tuple[str, ...]) -> ReplyFields | None:
+    if attachment is not None:
+        return batch_fields(question, attachment.partition("\n")[2], organizations)
+    if question.startswith("批次"):
+        record_text, _, instruction = question.removesuffix("。").rpartition("。")
+        return batch_fields(instruction, record_text, organizations)
+    parts: Final = re.split(r"[。\n]", question, maxsplit=1)
+    return batch_fields(parts[0], parts[1], organizations) if len(parts) == 2 else None
+
+
+def _reply_fields(
+    parts: tuple[tuple[Source, str], ...],
+    scan: ScanContext,
+    output: Sequence[str],
+    matches: tuple[tuple[Match, ...], ...],
+    edits: tuple[tuple[ReplacementEdit, ...], ...],
+    hidden: frozenset[str],
+) -> ReplyFields | None:
+    current: Final = scan.notice_users & scan.users
+    # Tool definitions authorize argument restoration, not a tool turn. Actual tool
+    # calls are excluded by the response handlers, including fragmented deltas.
+    if len(current) != 1:
+        return None
+    index: Final = next(iter(current))
+    source, text = parts[index]
+    if source != "body" or "<file " in text:
+        return None
+    trailing: Final = frozenset(i for i in scan.dialogue if i > index)
+    if any(i not in scan.users or scan.input_ranges.get(i) != () for i in trailing - scan.completed_tool_turns):
+        return None
+    explicit: Final = scan.input_ranges.get(index)
+    direct: Final = explicit if explicit is not None else direct_user_notice_ranges(text)
+    if len(direct) != 1:
+        return None
+    start, end = direct[0]
+
+    # Input offsets refer to the original wire message. Project both boundaries
+    # into the sanitized text without slicing through a replacement.
+    def projected(offset: int) -> int | None:
+        shift = 0  # rebind-ok: accumulate length differences before this boundary
+        for left, right, replacement in edits[index]:
+            if left >= offset:
+                break
+            if right > offset:
+                return None
+            shift += len(replacement) - (right - left)
+        return offset + shift
+
+    first, last = projected(start), projected(end)
+    if first is None or last is None:
+        return None
+    question: Final = output[index][first:last].strip()
+    if trailing & scan.completed_tool_turns:
+        return contact_fields(question, hidden, after_tools=True)
+    if "批次" in question and "箱数" in question:
+        files: Final = scan.notice_users - current
+        if len(files) > 1:
+            return None
+        record: Final = next(iter(files), index)
+        if files and (parts[record][0] != "attachment" or record in scan.visual):
+            return None
+        organizations: Final = tuple(
+            change[2]
+            for match, change in zip(matches[record], edits[record], strict=True)
+            if match.category == "ORGANIZATION" and match.action == "replace" and change[2] != "[REDACTED]"
+        )
+        return _batch_reply_fields(question, output[record] if files else None, organizations)
+    aliases: Final = tuple(
+        edit[2]
+        for item, edit in zip(matches[index], edits[index], strict=True)
+        if item.rule == "BUSINESS_ACCOUNT" and item.action == "replace" and edit[2] != "[REDACTED]"
+    )
+    emails: Final = (
+        tuple(
+            edit[2]
+            for item, edit in zip(matches[index], edits[index], strict=True)
+            if item.category == "EMAIL"
+            and item.action == "replace"
+            and edit[2] not in ("[REDACTED]", UNAVAILABLE)
+            and start <= edit[0] < edit[1] <= end
+        )
+        if "岗位" in question and scan.notice_users == current
+        else ()
+    )
+    return requested_fields(question, aliases, hidden, emails)
+
+
 def protect(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1312,16 +1547,23 @@ def protect(
         replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
     )
 
+    hidden: Final = _hidden_checks(parts, merged, context)
+    mask_only: Final = _MASK_ONLY | hidden
+
+    def original(text: str, match: Match) -> str:
+        value: Final = text[match.start : match.end]
+        return canonical_email(value) if match.category == "EMAIL" else value
+
     def originals() -> Iterator[str]:
         for (_, text), matches in zip(parts, merged, strict=True):
-            yield from (text[m.start : m.end] for m in matches)
+            yield from (original(text, m) for m in matches)
 
     def segments() -> Iterator[tuple[str, tuple[SpanTuple, ...], str]]:
         for (_, text), matches in zip(parts, merged, strict=True):
             replace = tuple(
                 (m.start, m.end, _ENTITIES[m.category], 1.0)
                 for m in matches
-                if m.action == "replace" and m.category not in _MASK_ONLY
+                if m.action == "replace" and m.category not in mask_only
             )
             if replace:
                 yield text, replace, detect_language(text)
@@ -1345,11 +1587,11 @@ def protect(
         chunks: list[str] = []  # mutable-ok: assemble non-overlapping source slices
         cursor = 0
         for m in matches:
-            raw = text[m.start : m.end]
+            raw = original(text, m)
             origin: Source = "attachment" if m.embedded else source
             alias = (
                 engine.entity_map.get(engine.replacement_key(raw))
-                if m.action == "replace" and m.category not in _MASK_ONLY
+                if m.action == "replace" and m.category not in mask_only
                 else None
             )
             if alias and alias != raw and restore.get(alias, raw) == raw:
@@ -1357,7 +1599,7 @@ def protect(
                 changes.append((m.start, m.end, alias))
                 key = (origin, m.category, m.rule, "[REPLACED]", "replace")
             else:
-                changes.append((m.start, m.end, "[REDACTED]"))
+                changes.append((m.start, m.end, UNAVAILABLE if m.category in hidden else "[REDACTED]"))
                 key = (origin, m.category, m.rule, "[REDACTED]", "mask")
             chunks.extend((text[cursor : m.start], changes[-1][2]))
             cursor = m.end
@@ -1390,6 +1632,8 @@ def protect(
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
         notice=notice,
         privacy_notice=privacy_notice,
+        hidden_checks=hidden,
+        reply_fields=_reply_fields(parts, scan, output, merged, changes_by_part, hidden),
         mask_logs_separately=(
             not tier.no_retention and not policy.enabled("body", prefs) and not policy.enabled("attachment", prefs)
         ),

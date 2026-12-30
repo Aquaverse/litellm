@@ -4959,6 +4959,7 @@ class ProxyBaseLLMRequestProcessing:
         path_model_for_response: Final = (
             model if route_type == "acompletion" and body_model is body_model_missing else None
         )
+        from litellm.llms.openai.chat_attempts import ChatAttempts, observe_chat_attempts
         from litellm.proxy.management_endpoints.askpepio.gateway_runtime import current, enabled
 
         if not enabled(user_api_key_dict):
@@ -5049,12 +5050,16 @@ class ProxyBaseLLMRequestProcessing:
         if contents:
             self.data["contents"] = contents
 
+        attempts: Final = ChatAttempts(managed.call_id) if managed else None
         try:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             stamp: Final = getattr(request.state, "litellm_messages_key_hash_stamp", None)
             self.route_type_sent_to_provider = route_type
-            with messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None):
+            with (
+                messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None),
+                observe_chat_attempts(attempts),
+            ):
                 llm_call: Final = await route_request(
                     data=self.data,
                     route_type=route_type,
@@ -5093,6 +5098,8 @@ class ProxyBaseLLMRequestProcessing:
                 del llm_call_task
         finally:
             await _cancel_pending_gather_tasks(tasks)
+            if managed and attempts and attempts.events:
+                await managed.record_attempts(user_api_key_dict.org_id or "", tuple(attempts.events.values()))
             del tasks
 
         response = responses[1]
@@ -5305,9 +5312,7 @@ class ProxyBaseLLMRequestProcessing:
                     )
                 if selected_data_generator is not None:
                     return await create_response(
-                        generator=managed.stream(selected_data_generator)
-                        if managed and managed.needs_restoration
-                        else selected_data_generator,
+                        generator=managed.stream(selected_data_generator) if managed else selected_data_generator,
                         media_type="text/event-stream",
                         headers=custom_headers,
                         request=request,
@@ -5523,7 +5528,7 @@ class ProxyBaseLLMRequestProcessing:
             response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
                 response, computed_cost_for_headers, logging_obj
             )
-        if managed and managed.needs_restoration and isinstance(response, ModelResponse):
+        if managed and isinstance(response, ModelResponse):
             response = await managed.restored(response)  # rebind-ok: restore a client-only copy
         await check_response_size_is_safe(response=response)
 
