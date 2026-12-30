@@ -25,6 +25,7 @@ from litellm.rust_bridge import _rust
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .attachment_vision import Page, ocr_credentials, prepare_pages, restrict_external
+from .business_context import is_generic_unit
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
 from .config import LocalPresidioConfig
 from .contact_checks import UNAVAILABLE, requested_checks
@@ -825,10 +826,19 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
 
 _FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
 _SHORT_CODE: Final = re.compile(r"[A-Z]{1,3}-?[0-9]{1,4}[A-Z]?")
+_RECORD_HEADING: Final = re.compile(
+    rf"(?m)^[ \t]{{0,8}}(?P<code>{_SHORT_CODE.pattern})[:：][ \t]{{0,8}}"
+    r"(?=(?:[\u4e00-\u9fff]{0,16}(?:登记|受理|处理|完成|收到|签收|核对|发放|入库|出库)[\u4e00-\u9fff]{0,12}"
+    r"[ \t]{0,8}[0-9]{1,9}[ \t]{0,8}[件台套个箱份场条张单批项次册辆](?=[\s,，;；。]|$)"
+    r"|(?i:(?:[a-z][a-z -]{0,40} )?(?:received|processed|completed|registered|shipped|delivered)"
+    r"[ \t]{1,8}[0-9]{1,9}[ \t]{1,8}[a-z])))"
+)
 _RECORD_QUANTITY: Final = r"[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)"
 _RECORD_CONTENT: Final = re.compile(rf"[:：][^。；;\r\n]{{0,48}}?(?<![A-Za-z0-9]){_RECORD_QUANTITY}")
 _RECORD_TITLE: Final = re.compile(r"【(?:虚拟|模拟)?(?:演练|测试|用例|示例)[ \t]{1,8}")
-_RECORD_FIELD: Final = re.compile(r"(?:^|[\n,，;；。])[ \t]{0,8}(?:标记|题号|批次号?)[ \t:：]{1,8}\Z")
+_RECORD_LABEL: Final = r"[ \t]{0,8}(?:标记|题号|批次号?)[ \t:：]{1,8}"
+_RECORD_FIELD: Final = re.compile(rf"(?:^|[\n,，;；。]){_RECORD_LABEL}\Z")
+_RECORD_LINE: Final = re.compile(rf"{_RECORD_LABEL}{_SHORT_CODE.pattern}(?=[\r\n]|$)")
 _RECORD_END: Final = re.compile(r"(?:$|[\r\n,，;；。]|[ \t]{1,8}(?:仓位|库位|货位|联系人)[ \t:：])")
 _RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
 _TEAM_FIELD: Final = re.compile(
@@ -873,7 +883,13 @@ def _storage_label(text: str, item: Match) -> bool:
 
 
 def _short_record_code(text: str, item: Match) -> bool:
-    if item.category != "ADDRESS" or item.action != "replace" or not item.preferred:
+    if item.action != "replace" or not item.preferred:
+        return False
+    if item.category == "ORGANIZATION":
+        line_start: Final = text.rfind("\n", max(0, item.start - 18), item.start) + 1
+        heading: Final = _RECORD_HEADING.match(text, line_start)
+        return heading is not None and heading.start("code") < item.start and heading.end("code") == item.end
+    if item.category != "ADDRESS":
         return False
     if not _SHORT_CODE.fullmatch(text, item.start, item.end):
         return False
@@ -883,6 +899,28 @@ def _short_record_code(text: str, item: Match) -> bool:
         return _RECORD_TITLE.fullmatch(text, 0, item.start) is not None
     label: Final = _RECORD_FIELD.search(text, max(0, item.start - 20), item.start)
     return label is not None and _RECORD_END.match(text, item.end) is not None
+
+
+def _trim_address_at_record(text: str, item: Match) -> Match:
+    if item.category != "ADDRESS" or item.action != "replace" or not item.preferred:
+        return item
+    split: Final = text.rfind("\n", max(item.start + 1, item.end - 64), item.end)
+    if split < 0:
+        return item
+    boundary: Final = split - 1 if text[split - 1] == "\r" else split
+    if boundary <= item.start:
+        return item
+    heading: Final = _RECORD_HEADING.match(text, split + 1)
+    if heading:
+        if item.end < heading.end("code"):
+            return item
+        if item.end > heading.end() and not is_generic_unit(text, heading.end(), item.end):
+            return item
+    else:
+        label: Final = _RECORD_LINE.match(text, split + 1)
+        if not label or label.end() != item.end:
+            return item
+    return Match(item.start, boundary, item.category, item.rule, item.action, preferred=True)
 
 
 def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
@@ -906,13 +944,19 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
 
 def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
     for item in extra:
+        if (
+            item.action == "replace"
+            and item.category in {"ORGANIZATION", "PERSON"}
+            and is_generic_unit(text, item.start, item.end)
+        ):
+            continue
         candidate = _organization_field(text, item, policy)
         if candidate is None or _short_record_code(text, candidate):
             continue
         if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
             yield item
         else:
-            yield candidate
+            yield _trim_address_at_record(text, candidate)
 
 
 def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:

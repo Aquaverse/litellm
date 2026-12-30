@@ -229,6 +229,81 @@ def test_field_context_short_codes_respect_mandatory_actions() -> None:
     assert _analyze_entities("STREET_ADDRESS", source, ("D23X",), policy).texts == ("标记 [REDACTED]。",)
 
 
+@pytest.mark.parametrize(
+    ("street", "separator", "heading", "overrun"),
+    (
+        ("北京市海淀区清河路12号", "\n", "K5Z：调度组登记车辆 40 台。", "K5Z"),
+        ("上海市浦东新区测试路5号", "\r\n", "V62：维修部登记工单 8 件。", "V62：维修"),
+        ("218 Example Way, Demo City, NY 10001", "\n", "T18B: The depot processed 16 shipments.", "T18B"),
+        ("北京市朝阳区东路36号", "\n", "批次：P-14", "批次：P-14"),
+    ),
+)
+def test_field_context_keeps_record_after_multiline_address(
+    street: str, separator: str, heading: str, overrun: str
+) -> None:
+    source: Final = f"地址：{street}{separator}{heading}"
+    remote: Final = street + separator + overrun
+    result: Final = _analyze_entities("STREET_ADDRESS", source, (remote,), Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (street,)
+    assert result.texts == (f"地址：{next(iter(result.restore))}{separator}{heading}",)
+    assert restore_sensitive_text(result.texts[0], result.restore) == source
+
+
+@pytest.mark.parametrize("part", ("body", "attachment"))
+@pytest.mark.parametrize("tail", ("7K", "K", "327K"))
+def test_field_context_keeps_heading_suffix_mistaken_for_organization(part: privacy.Source, tail: str) -> None:
+    source: Final = "T2：完成 5 件。\nN327K：运营部受理咨询 57 条。\n邮箱：qa@\nexample.invalid"
+    result: Final = _analyze_entities("ORGANIZATION", source, (tail,), Privacy(scope="all"), part=part)
+    assert tuple(result.restore.values()) == ("qa@example.invalid",)
+    assert result.texts == (source.replace("qa@\nexample.invalid", next(iter(result.restore))),)
+
+
+@pytest.mark.parametrize(
+    "continuation",
+    ("套房 M7Y", "标记 M7Y室", "M7Y：北门，卸货区 12 号", "M7Y: Apt 3", "M7Y：公司地址。已处理 19 件。"),
+)
+def test_field_context_preserves_genuine_address_continuations(continuation: str) -> None:
+    street: Final = f"北京市海淀区清河路38号\n{continuation}"
+    result: Final = _analyze_entity("STREET_ADDRESS", street, Privacy(scope="all"), "地址：")
+    assert tuple(result.restore.values()) == (street,)
+    assert result.texts == ("地址：" + next(iter(result.restore)),)
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "value"),
+    (
+        ("STREET_ADDRESS", "测试路7号\nL18U：完成 9 件。", "测试路7号\nL18U"),
+        ("ORGANIZATION", "L18U：仓库登记配件 9 件。", "8U"),
+    ),
+)
+def test_field_context_heading_does_not_bypass_mandatory_policy(kind: str, source: str, value: str) -> None:
+    mask: Final = Privacy(scope="all", rules={"ORGANIZATION": "mask", "ADDRESS": "mask"})
+    block: Final = Privacy(scope="all", rules={"ORGANIZATION": "block", "ADDRESS": "block"})
+    assert _analyze_entities(kind, source, (value,), mask).texts == (source.replace(value, "[REDACTED]"),)
+    assert _analyze_entities(kind, source, (value,), block).blocked
+
+
+@pytest.mark.parametrize(
+    ("source", "value"),
+    (
+        ("公司：AB28Q：完成 8 件。", "28Q"),
+        ("AB28Q：完成 8 件。", "AB28Q"),
+        ("AB28Q：下属机构。另有部门完成 8 件。", "28Q"),
+    ),
+)
+def test_field_context_preserves_organization_hits_outside_record_suffix(source: str, value: str) -> None:
+    result: Final = _analyze_entities("ORGANIZATION", source, (value,), Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (value,)
+    assert result.texts == (source.replace(value, next(iter(result.restore))),)
+
+
+def test_field_context_address_overrun_does_not_expose_company_name() -> None:
+    span: Final = "Example Road 18\nG73: Cedar Harbor"
+    result: Final = _analyze_entities("STREET_ADDRESS", span + " received 30 parcels.", (span,), Privacy(scope="all"))
+    assert tuple(result.restore.values()) == (span,)
+    assert result.texts == (next(iter(result.restore)) + " received 30 parcels.",)
+
+
 @pytest.mark.parametrize("code", ("N12", "QA-907"))
 def test_field_context_distinguishes_order_codes_from_organizations(code: str) -> None:
     source: Final = f"售后单 {code} 计划更换 13 台。"
@@ -263,6 +338,60 @@ def test_field_context_aligns_partial_organization_hits_to_repeated_team_fields(
     alias: Final = next(iter(result.restore))
     assert result.texts == (f"记录如下。\n{alias}，{alias} 41 套",)
     assert restore_sensitive_text(result.texts[0], result.restore) == source
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "observed"),
+    (
+        ("ORGANIZATION", "交班记录。\n财务部复核报销单 18 份。", "务部"),
+        ("ORGANIZATION", "质检站登记样本 20 份。", "质检站"),
+        ("ORGANIZATION", "The procurement team received 19 requests.", "procurement team"),
+        ("ORGANIZATION", "The shipping desk has logged six deliveries.", "shipping desk"),
+        ("PERSON", "夜间任务的负责人是 afternoon shift。", "after"),
+        ("PERSON", "Verify the report with the checking crew.", "checking crew"),
+    ),
+)
+@pytest.mark.parametrize("part", ("body", "attachment"))
+def test_operational_roles_preserve_workflow_prose(kind: str, source: str, observed: str, part: privacy.Source) -> None:
+    result: Final = _analyze_entities(kind, source, (observed,), Privacy(scope="all"), part=part)
+    assert result.texts == (source,) and not result.restore and not result.hits
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "name"),
+    (
+        ("ORGANIZATION", "青杉财务部登记账单 16 张。", "青杉财务部"),
+        ("ORGANIZATION", "The Northwind billing desk received 5 requests.", "Northwind billing desk"),
+        ("ORGANIZATION", "Company name: shipping desk.", "shipping desk"),
+        ("PERSON", "负责人是 Morgan Lee。", "Morgan Lee"),
+    ),
+)
+def test_operational_roles_keep_identifying_names_private(kind: str, source: str, name: str) -> None:
+    protected: Final = _analyze_entities(kind, source, (name,), Privacy(scope="all"))
+    assert name not in protected.texts[0] and tuple(protected.restore.values()) == (name,)
+
+
+def test_operational_roles_keep_matching_names_elsewhere_and_mandatory_actions() -> None:
+    team: Final = "service desk"
+    source: Final = f"The {team} received six orders. Employer: {team}."
+    result: Final = _analyze_entities(
+        "ORGANIZATION", source, (team, team), Privacy(scope="all"), search_from=(0, source.rindex(team))
+    )
+    assert tuple(result.restore.values()) == (team,)
+    assert result.texts == (f"The {team} received six orders. Employer: {next(iter(result.restore))}.",)
+    mask: Final = Privacy(scope="all", rules={"ORGANIZATION": "mask"})
+    block: Final = Privacy(rules={"ORGANIZATION": "block"})
+    assert _analyze_entities("ORGANIZATION", source, (team,), mask).texts == (source.replace(team, "[REDACTED]", 1),)
+    assert _analyze_entities("ORGANIZATION", source, (team,), block).blocked
+
+
+def test_operational_roles_respect_reserved_terms_and_person_masks() -> None:
+    source: Final = "The finance department processed 18 claims with the records team."
+    reserved: Final = Keyword(rule_id="internal", term="finance department", mandatory=True, action="mask")
+    policy: Final = Privacy(scope="all", keywords=(reserved,), rules={"PERSON": "mask"})
+    result: Final = _analyze_entities("PERSON", source, ("records team",), policy)
+    assert result.texts == ("The [REDACTED] processed 18 claims with the [REDACTED].",)
+    assert not result.restore
 
 
 def test_onnx_policy_keeps_company_and_street_separate() -> None:
