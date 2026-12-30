@@ -3285,6 +3285,30 @@ def test_mixed_keyword_modes_keep_rule_order_and_source_offsets_across_fields() 
     )
 
 
+def test_blank_image_does_not_skip_mandatory_checks_on_later_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import io
+
+    from PIL import Image
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    buf: Final = io.BytesIO()
+    Image.new("RGBA", (80, 60), "white").save(buf, format="PNG")
+    blank: Final = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    content: Final = "password=" + "sample"
+    scans: Final = iter(((), (OcrLine(content, ((0, len(content), (40, 50, 250, 72)),)),)))
+    ocr: Final = gateway_files.LocalOCR(lambda _: next(scans))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    parts: Final[list[dict[str, object]]] = [
+        {"type": "image_url", "image_url": {"url": url}} for url in (blank, _picture_url(text=content))
+    ]
+    result: Final = _checked_image(Privacy(), parts)
+    assert result.protected.blocked and not result.messages
+    assert result.protected.block_reasons == (("attachment", "SECRET"),)
+
+
 @pytest.mark.parametrize("text", ["passwo rd=" + "sample", " ", ""])
 def test_local_image_preflight_handles_split_labels_and_empty_ocr(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine

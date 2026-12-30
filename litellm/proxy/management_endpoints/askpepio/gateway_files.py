@@ -139,6 +139,11 @@ class ImagePart:
         if "\x00" in text or len(text) > 100000:
             raise HTTPException(422, "invalid_image_text")
         if not text.strip():
+            from PIL import Image
+
+            with Image.open(io.BytesIO(self.raw)) as image:
+                if image.getcolors(maxcolors=1) is not None:
+                    return OcrLine("", ())
             raise HTTPException(422, "no_image_text")
 
         def words() -> Iterator[OcrWordBox]:

@@ -4173,6 +4173,53 @@ async def test_responses_and_anthropic_send_only_visible_text_and_tool_data() ->
         assert sorted(sent) == ["checking", "output", "recipient"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_blocks", [False, True])
+async def test_anthropic_extension_protects_system_text_locally(as_blocks: bool) -> None:
+    sent: Final[list[str]] = []  # mutable-ok: record analyzer requests
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(str(json.loads(request.content)["text"]))
+        return httpx.Response(200, json=[])
+
+    email: Final = "owner@example.org"
+    text: Final = f"System owner Alice Zhang mobile 13812345678 email {email}"
+    cfg: Final = LocalPresidioConfig(pii_replace_enable="true", remote_analyzer_url="https://analyzer.example.org")
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        guard: Final = LocalPresidioGuardrail(
+            config=cfg,
+            dependencies=LocalPresidioDependencies(
+                analyzer=RemotePresidioOnnxAnalyzer(
+                    base_url=cfg.remote_analyzer_url, http_client=HTTPHandler(client=client)
+                ),
+            ),
+        )
+        result: Final = await guard.async_pre_call_hook(
+            call_type="anthropic_messages",
+            data={
+                "_extension_protocol_active": True,
+                "system": [
+                    {"type": "text", "text": "Follow these instructions."},
+                    {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}},
+                ]
+                if as_blocks
+                else text,
+                "messages": [{"role": "user", "content": "question"}],
+            },
+        )
+    assert sent == ["question"]
+    assert result is not None
+    system: Final = result["system"]
+    for sensitive in ("Alice", "Zhang", "13812345678", email):
+        assert sensitive not in str(system)
+    if as_blocks:
+        assert system[0] == {"type": "text", "text": "Follow these instructions."}
+        assert system[1]["cache_control"] == {"type": "ephemeral"}
+        assert system[1]["text"].startswith("System owner ")
+    else:
+        assert system.startswith("System owner ")
+
+
 @pytest.mark.parametrize("marker", ("[REDACTED]", "[REDACTED:PASSWORD]"))
 def test_address_spans_leave_existing_markers_intact(marker: str) -> None:
     address: Final = "示例路测试小区3栋2单元501"

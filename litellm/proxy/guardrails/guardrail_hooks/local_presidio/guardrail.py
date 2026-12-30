@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain
+from operator import add
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from fastapi import HTTPException
@@ -121,6 +122,7 @@ from .recipient_policy import (
 )
 from .recognizers import (
     PiiDetector,
+    RemotePresidioOnnxAnalyzer,
     catalog_metadata_ranges,
     find_execution_secrets,
     overlaps_ranges,
@@ -453,6 +455,13 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         self._shared_analysis_cache: Final = deps.dual_cache
         self._dual_check: Final = DualCheckEngine(resolved_cfg, self._detector, deps.semantic_classifier)
+        local_cfg: Final = replace(resolved_cfg, remote_analyzer_url="", semantic_classifier_mode="local")
+        system_detector: Final = (
+            PiiDetector(local_cfg, gender_detector=deps.gender_detector)
+            if resolved_cfg.remote_analyzer_url or isinstance(deps.analyzer, RemotePresidioOnnxAnalyzer)
+            else self._detector
+        )
+        self._system_check: Final = DualCheckEngine(local_cfg, system_detector)
         self._audit_sink: Final[AuditSinkProtocol] = deps.audit_sink or DefaultMetadataAuditSink()
         self._pdf_renderer: Final[PdfRendererProtocol | None] = deps.pdf_renderer
 
@@ -1210,21 +1219,31 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if not analyze_segments and not has_policy_work:
             return data
 
+        instructions: Final = tuple(seg for seg in text_segments if seg.role == "system")
+        dialogue: Final = tuple(seg for seg in text_segments if seg.role != "system") if instructions else text_segments
         history: Final = (
             self._analysis_history(data, user_api_key_dict, cache, constraints)
-            if text_segments and cfg.remote_analyzer_url
+            if dialogue and cfg.remote_analyzer_url
             else None
         )
-        rule_cnt, sem_cnt, cache_hits, char_len = (
+        dialogue_counts: Final = (
             await self._dual_check.inspect_segments(
-                segments=text_segments,
+                segments=dialogue,
                 payload_version=payload_version,
                 is_internal_call=is_internal_call,
                 history=history,
             )
-            if text_segments
+            if dialogue
             else (0, 0, 0, 0)
         )
+        system_counts: Final = (
+            await self._system_check.inspect_segments(
+                segments=instructions, payload_version=payload_version, is_internal_call=is_internal_call
+            )
+            if instructions
+            else (0, 0, 0, 0)
+        )
+        rule_cnt, sem_cnt, cache_hits, char_len = map(add, dialogue_counts, system_counts)
         for job in image_jobs:
             job_segs = tuple(seg for img_job, _, seg in image_segments if img_job is job)
             add_ocr_table_person_spans(job_segs, self._public_persons, cfg.extra_zh_person_excluded_words)

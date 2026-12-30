@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import (
     loads_json_object,
     set_item,
 )
+from litellm.proxy.extension_protocols import is_extension_protocol_enabled
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, StandardCallbackDynamicParams
 
 from .config import LocalPresidioConfig
@@ -780,8 +781,9 @@ def _extract_anthropic_extensions(
     openclaw_request: bool,
     out: list[TextSegment],  # mutable-ok: accumulates extracted text segments
 ) -> None:
-    if include_all_roles and data.get("system") is not None:
-        raw_sys: Final = data["system"]
+    raw_sys: Final = data.get("system")
+    inspect_system: Final = not include_all_roles and raw_sys is not None and is_extension_protocol_enabled(data)
+    if include_all_roles or (inspect_system and isinstance(raw_sys, str)):
         s_setter: Final = _make_dict_field_setter(data, "system") if isinstance(raw_sys, str) else None
         _walk_json_segments(
             raw_sys,
@@ -791,6 +793,20 @@ def _extract_anthropic_extensions(
             analyze=True,
             out=out,
         )
+    elif inspect_system:
+        for idx, part in enumerate(as_object_list(raw_sys) or ()):
+            if not is_str_keyed_dict(part) or part.get("type") != "text":
+                continue
+            text = part.get("text")
+            if isinstance(text, str):
+                _append_segment_if_nonempty(
+                    text,
+                    setter=_make_dict_field_setter(part, "text"),
+                    field_path=f"system[{idx}].text",
+                    role="system",
+                    analyze=True,
+                    out=out,
+                )
     raw_messages: Final = as_object_list(data.get("messages"))
     if raw_messages is None:
         return

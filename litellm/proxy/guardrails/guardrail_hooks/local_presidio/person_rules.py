@@ -163,7 +163,7 @@ _LATIN_PERSON_PREFIX_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _EN_SINGLE_PERSON_INTRO_RE: Final = re.compile(
-    r"(?:\b(?:contact|call|ask|tell|notify|invite|cc|email|mail)[ \t]+|"
+    r"(?:\b(?:contact|owner|call|ask|tell|notify|invite|cc|email|mail)[ \t]+|"
     r"\b(?:send|forward|email|mail|give|show|write)\b[^.!?\n]{0,48}\bto[ \t]+)$",
     re.IGNORECASE,
 )
