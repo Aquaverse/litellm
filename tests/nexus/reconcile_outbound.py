@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -68,12 +69,26 @@ class Receiver(_Record):
     receipts: tuple[Receipt, ...]
 
 
-def _matches(case: Case, attempt: Attempt, receipt: Receipt) -> bool:
-    digest: Final = {
+def _receipt_ids(attempt: Attempt) -> Mapping[str, str | None]:
+    return {
         "provider": attempt.provider_request_id_sha256,
         "provider_response": attempt.provider_response_id_sha256,
         "gateway": attempt.upstream_gateway_call_id_sha256,
-    }[receipt.source]
+    }
+
+
+def _audit_claims(audits: tuple[Audit, ...]) -> Iterator[tuple[str, str, str]]:
+    for audit in audits:
+        for attempt in audit.outbound_attempts or ():
+            if attempt.origin_sha256 is None:
+                continue
+            for source, digest in _receipt_ids(attempt).items():
+                if digest is not None:
+                    yield source, attempt.origin_sha256, digest
+
+
+def _matches(case: Case, attempt: Attempt, receipt: Receipt) -> bool:
+    digest: Final = _receipt_ids(attempt)[receipt.source]
     expected: Final = case.backup if attempt.kind == "fallback" else case.primary
     return (
         digest == receipt.receipt_sha256
@@ -116,12 +131,43 @@ def _valid_route(case: Case, attempts: tuple[Attempt, ...]) -> bool:
     )
 
 
-def _result(index: int, case: Case, audit: Audit | None, receiver: Receiver | None, require_provider: bool) -> Result:
+def _evidence_gap(index: int, attempts: tuple[Attempt, ...], receipts: tuple[Receipt, ...]) -> Result | None:
+    for number, receipt in enumerate(receipts, start=1):
+        if receipt.restricted_marker_seen:
+            return Result(index, "restricted_marker", number)
+    for number, attempt in enumerate(attempts, start=1):
+        if attempt.state == "reserved":
+            return Result(index, "dispatch_unconfirmed", number)
+        if attempt.state == "dispatched":
+            return Result(index, "missing_headers", number)
+        if attempt.state != "headers":
+            return Result(index, "unknown_attempt_state", number)
+        if attempt.http_status is None:
+            return Result(index, "missing_http_status", number)
+        if not any(_receipt_ids(attempt).values()):
+            return Result(index, "missing_receipt_id", number)
+        if attempt.stream is None:
+            return Result(index, "unknown_stream_mode", number)
+        if attempt.stream and attempt.http_status == 200 and attempt.stream_completed is None:
+            return Result(index, "unknown_stream_completion", number)
+    return None
+
+
+def _result(
+    index: int,
+    case: Case,
+    audit: Audit | None,
+    receiver: Receiver | None,
+    require_provider: bool,
+    ambiguous: frozenset[tuple[str, str, str]],
+) -> Result:
     if audit is None or audit.outbound_attempts is None:
         return Result(index, "missing_audit" if audit is None else "unknown_attempts")
     if receiver is None or not receiver.complete:
         return Result(index, "missing_receiver" if receiver is None else "incomplete_receiver")
     attempts: Final = audit.outbound_attempts
+    if not case.blocked and (gap := _evidence_gap(index, attempts, receiver.receipts)):
+        return gap
     if len(attempts) != len(receiver.receipts):
         return Result(index, "attempt_count_mismatch")
     if case.blocked:
@@ -130,12 +176,12 @@ def _result(index: int, case: Case, audit: Audit | None, receiver: Receiver | No
     if audit.status not in ("pending", "settled", "unpriced", "failed") or not _valid_route(case, attempts):
         return Result(index, "invalid_route_or_outcome")
     for number, (attempt, receipt) in enumerate(zip(attempts, receiver.receipts, strict=True), start=1):
-        if receipt.restricted_marker_seen:
-            return Result(index, "restricted_marker", number)
         if not _matches(case, attempt, receipt):
             return Result(index, "receipt_mismatch", number)
         if require_provider and receipt.source == "gateway":
             return Result(index, "provider_receipt_required", number)
+        if (receipt.source, receipt.origin_sha256, receipt.receipt_sha256) in ambiguous:
+            return Result(index, "ambiguous_receipt", number)
     return Result(index, "verified")
 
 
@@ -157,8 +203,10 @@ def reconcile(
     receipts: Final = Counter(r.receipt_sha256 for row in received for r in row.receipts)
     if any(n > 1 for n in attempts.values()) or any(n > 1 for n in receipts.values()):
         raise ValueError("Reused attempt or receipt")
+    claims: Final = Counter(_audit_claims(audits))
+    ambiguous: Final = frozenset(key for key, count in claims.items() if count > 1)
     return tuple(
-        _result(index, case, by_id.get(case.request_id), returns.get(case.request_id), require_provider)
+        _result(index, case, by_id.get(case.request_id), returns.get(case.request_id), require_provider, ambiguous)
         for index, case in enumerate(cases, start=1)
     )
 
