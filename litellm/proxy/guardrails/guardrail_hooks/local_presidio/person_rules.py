@@ -343,8 +343,10 @@ def supplemental_chinese_names(text: str, rows: Sequence[DetectedEntity]) -> Ite
 
 
 _ROOM_FIELD: Final = re.compile(r"(?:^|\n)[ \t]*(?:会议室|会议地点|会场|会议场地)[ \t:：]*(?:\r?\n[ \t]*)?\Z")
-_ROOM_NAME: Final = re.compile(r"[\u4e00-\u9fff]{1,6}[厅室]")
-_ROOM_ADDRESS: Final = re.compile(r"[省市县区镇乡村路街巷道弄号院楼栋幢座层]|大厦|单元|[零〇一二三四五六七八九十]+室")
+_ROOM_NAME: Final = re.compile(r"[\u4e00-\u9fff]{2,3}[厅室]")
+_ROOM_ADDRESS: Final = re.compile(
+    r"[省市县区镇乡村路街巷道弄号院楼栋幢座层的家宅]|大厦|单元|私人|办公室|工作室|客厅|卧室|[零〇一二三四五六七八九十]+室"
+)
 _LINE_END: Final = re.compile(r"[ \t]*(?:\r?\n|\Z)")
 
 
