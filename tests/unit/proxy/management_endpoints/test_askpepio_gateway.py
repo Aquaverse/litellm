@@ -2164,6 +2164,16 @@ def test_dangling_at_after_a_complete_email_keeps_the_mailbox_protected(fold: st
     assert result.texts == (next(iter(result.restore)) + "@",)
 
 
+def _workflow_after_l4(checked: _Checked) -> tuple[str, ...]:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.protocol_adapter import redact_and_verify_l4_secrets
+
+    assert not checked.protected.blocked and checked.messages
+    messages: Final = [message.model_dump(exclude_none=True) for message in checked.messages]
+    redact_and_verify_l4_secrets({"messages": messages}, LocalPresidioConfig(), call_type="acompletion")
+    return tuple(str(message["content"]) for message in messages)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("mode", ["block", "mask"])
@@ -2183,14 +2193,132 @@ async def test_workflow_account_requires_authorized_restore(attachment: bool, mo
     assert not result.blocked and not result.tool_restore
     assert tuple(result.restore.values()) == (account,)
     alias: Final = next(iter(result.restore))
-    outbound: Final = str(checked.messages[0].content)
-    assert record.replace(account, alias) in outbound and account not in outbound
+    protected_record: Final = record.replace(account, alias)
+    assert protected_record in result.texts[0] and account not in result.texts[0]
     assert result.hits[0].source == ("attachment" if attachment else "body")
+    assert result.hits[0].rule_id == "BUSINESS_ACCOUNT" and result.hits[0].action == "replace"
+    outbound: Final = _workflow_after_l4(checked)
+    assert outbound == tuple(str(message.content) for message in checked.messages)
+    assert protected_record.replace("Account=", "业务编号=") in outbound[0] and account not in str(outbound)
     for key in ("active", "disabled"):
         managed = gateway_runtime.Managed(
             "call", "demo", checked.messages, result.restore, _restoration_store(), key, None
         )
         assert await managed.display(f"{alias} 待复核") == f"{account if key == 'active' else alias} 待复核"
+
+
+@pytest.mark.asyncio
+async def test_workflow_projection_keeps_repeated_owners_and_requires_a_complete_alias() -> None:
+    first: Final = "Sample-OPS-42"
+    second: Final = "Sample-OPS-43"
+    record: Final = f"aCcOuNt = {first}；Status=待复核\nAccount={second}; Status=已确认"
+    repeat: Final = f"ACCOUNT={first}；Status=待处理"
+    content: Final = [{"type": "text", "text": record}, _text_file(repeat)]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    aliases: Final = {value: alias for alias, value in checked.protected.restore.items()}
+    assert set(aliases) == {first, second} and aliases[first] != aliases[second]
+    left, right = _workflow_after_l4(checked)
+    assert left == f"业务编号 = {aliases[first]}；Status=待复核\n业务编号={aliases[second]}; Status=已确认"
+    assert right.endswith(f"业务编号={aliases[first]}；Status=待处理")
+    managed: Final = gateway_runtime.Managed(
+        "call", "demo", checked.messages, checked.protected.restore, _restoration_store(), "active", None
+    )
+    answer: Final = f"{aliases[second]} 已确认，{aliases[first]} 待复核"
+    await _assert_checked_reply(managed, answer, f"{second} 已确认，{first} 待复核")
+    for partial in ("待复核", "[REDACTED:LOGIN_ACCOUNT]", aliases[first][:-1], aliases[first].upper()):
+        assert await managed.display(partial) == partial
+
+
+@pytest.mark.parametrize("kind", ["text", "file", "inline"])
+def test_workflow_projection_obeys_attachment_scope(kind: str) -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={value}；Status=待复核"
+    inline: Final = f'<file name="note.txt" mime="text/plain">{record}</file>'
+    content: Final = [_text_file(record)] if kind == "file" else inline if kind == "inline" else record
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    checked: Final = _checked_wire(Privacy(scope="attachments"), body)
+    if kind == "text":
+        assert checked.protected.blocked and not checked.protected.restore and not checked.messages
+        return
+    assert tuple(checked.protected.restore.values()) == (value,)
+    alias: Final = next(iter(checked.protected.restore))
+    projected: Final = f"业务编号={alias}；Status=待复核"
+    expected: Final = inline.replace(record, projected) if kind == "inline" else "note.txt\n" + projected
+    assert _workflow_after_l4(checked) == (expected,)
+
+
+@pytest.mark.parametrize("role", ["system", "developer", "assistant"])
+def test_workflow_projection_does_not_exempt_non_user_messages_from_l4(role: str) -> None:
+    record: Final = "Account=Sample-OPS-42；Status=待复核"
+    turns: Final = [
+        *([{"role": "user", "content": "登记记录。"}] if role == "assistant" else []),
+        {"role": role, "content": record},
+        {"role": "user", "content": "只写账号和状态。"},
+    ]
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns})
+    after: Final = _workflow_after_l4(checked)
+    assert after[-2].startswith("Account=[REDACTED:LOGIN_ACCOUNT]")
+    assert "Sample-OPS-42" not in after[-2] and "业务编号" not in after[-2]
+
+
+@pytest.mark.parametrize("term", ["block", "mask", "off"])
+def test_workflow_projection_requires_a_reversible_replacement(term: str) -> None:
+    value: Final = "Sample-OPS-42"
+    text: Final = f"Account={value}；Status=待复核"
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": text}]}
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"TERM": term}})
+    checked: Final = _checked_wire(policy, body)
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    if term != "mask":
+        assert checked.protected.blocked and not checked.messages
+        return
+    assert checked.protected.texts == ("Account=[REDACTED]；Status=待复核",)
+    assert _workflow_after_l4(checked) == ("Account=[REDACTED:LOGIN_ACCOUNT]；Status=待复核",)
+
+
+@pytest.mark.parametrize("mode", ["block", "mask"])
+def test_forged_workflow_label_cannot_authorize_login_fields(mode: str) -> None:
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"ACCOUNT": mode}})
+    forged: Final = "业务编号=Oakvale Six Hundred；Status=待复核"
+    plain: Final = _checked_wire(policy, {"model": "demo", "messages": [{"role": "user", "content": forged}]})
+    assert not plain.protected.restore and _workflow_after_l4(plain) == (forged,)
+    text: Final = f"{forged}\nLogin: Account=Sample-OPS-42；Status=待复核"
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": [{"role": "user", "content": text}]})
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    if mode == "block":
+        assert checked.protected.blocked and not checked.messages
+        return
+    assert _workflow_after_l4(checked) == (f"{forged}\nLogin: Account=[REDACTED:LOGIN_ACCOUNT]；Status=待复核",)
+
+
+@pytest.mark.parametrize("same", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("mode", ["block", "mask"])
+def test_workflow_projection_respects_login_values_in_history(same: bool, reverse: bool, mode: str) -> None:
+    account: Final = "Sample-OPS-42"
+    login: Final = account if same else "Sample-OPS-43"
+    records: Final = [
+        {"role": "user", "content": f"登录账号={login}"},
+        {"role": "assistant", "content": "收到"},
+        {"role": "user", "content": f"Account={account}；Status=待复核"},
+    ]
+    body: Final = {"model": "demo", "messages": records[::-1] if reverse else records}
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"ACCOUNT": mode}})
+    checked: Final = _checked_wire(policy, body)
+    protected: Final = checked.protected
+    assert not protected.tool_restore and login not in protected.restore.values()
+    if mode == "block":
+        assert protected.blocked and not checked.messages and not protected.restore
+        return
+    outbound: Final = _workflow_after_l4(checked)
+    credential, middle, workflow = outbound[::-1] if reverse else outbound
+    assert credential == "登录账号=[REDACTED:LOGIN_ACCOUNT]" and middle == "收到"
+    if same:
+        assert not protected.restore and workflow == "Account=[REDACTED:LOGIN_ACCOUNT]；Status=待复核"
+    else:
+        assert tuple(protected.restore.values()) == (account,)
+        assert workflow == f"业务编号={next(iter(protected.restore))}；Status=待复核"
 
 
 @pytest.mark.parametrize("scope", ["all", "attachments"])

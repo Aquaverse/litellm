@@ -326,6 +326,7 @@ class Match:
     action: Action
     embedded: bool = False
     preferred: bool = False
+    workflow_record: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +345,7 @@ class Protection:
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
     mask_logs_separately: bool = False
+    workflow_texts: Mapping[int, str] = field(default_factory=dict[int, str], repr=False)
 
     def block_error(self) -> HTTPException:
         reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
@@ -538,6 +540,7 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 # Only a structured workflow record qualifies for reversible protection. Keep the
 # original credential scan intact so the value is still isolated from remote NER.
 _WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
+_WORKFLOW_LABEL: Final = re.compile(r"(?i:Account)(?=[ \t]*=[ \t]*\Z)")
 _WORKFLOW_ACCOUNT: Final = re.compile(
     rf"(?:^|[：:；;。]|{LINE_BREAK_RE.pattern})[ \t]*(?i:Account)[ \t]*=[ \t]*"
     rf"(?P<account>{_WORKFLOW_ID.pattern})"
@@ -602,7 +605,7 @@ def _matches(
                 and (item.start, item.end) in accounts
                 and policy.mode("TERM") != "off"
             ):
-                yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
+                yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"), workflow_record=True)
                 continue
             category = _CREDENTIALS.get(item.entity_type, "SECRET")
             mode = policy.mode(category)
@@ -1469,7 +1472,7 @@ def _scan_with_files(
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
-            Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True, m.preferred) for m in matches
+            replace(m, start=offset + m.start, end=offset + m.end, embedded=True) for m in matches
         )
 
     return tuple(
@@ -1556,6 +1559,40 @@ def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         tuple(
             m for m in matches if not (m.category == "PHONE" and m.action == "replace" and (m.start, m.end) in operands)
         ),
+    )
+
+
+def _merge_replacements(
+    parts: tuple[tuple[Source, str], ...],
+    spans: tuple[tuple[Match, ...], ...],
+    policy: Privacy,
+    scan: ScanContext,
+) -> tuple[tuple[Match, ...], ...]:
+    # A masked login cannot acquire a reversible alias from a different record in the same request.
+    def masked_logins() -> Iterator[str]:
+        for (_, text), matches in zip(parts, spans, strict=True):
+            yield from (text[m.start : m.end] for m in matches if m.category == "ACCOUNT" and m.action == "mask")
+
+    masked_accounts: Final = frozenset(masked_logins())
+
+    def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
+        safe: Final = (
+            tuple(
+                replace(m, action="mask")
+                if m.rule == "BUSINESS_ACCOUNT" and m.action == "replace" and text[m.start : m.end] in masked_accounts
+                else m
+                for m in matches
+            )
+            if masked_accounts
+            else matches
+        )
+        # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
+        if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
+            return _merge(text, tuple(m for m in safe if not (m.category == "CARD" and m.action == "replace")))
+        return _merge_for_text(text, safe)
+
+    return tuple(
+        replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
     )
 
 
@@ -1847,16 +1884,7 @@ def protect(
     if scan.unreadable_image:
         raise HTTPException(422, "no_image_text")
 
-    def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
-        # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
-        if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
-            return _merge(text, tuple(m for m in matches if not (m.category == "CARD" and m.action == "replace")))
-        return _merge_for_text(text, matches)
-
-    merged: Final = tuple(
-        replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
-    )
-
+    merged: Final = _merge_replacements(parts, spans, policy, scan)
     hidden: Final = _hidden_checks(parts, merged, context)
     mask_only: Final = _MASK_ONLY | hidden
 
@@ -1892,9 +1920,11 @@ def protect(
     counts: Final[dict[tuple[Source, Category, str, str, Action], int]] = {}  # mutable-ok: count hits
     edits: Final[list[tuple[ReplacementEdit, ...]]] = []  # mutable-ok: offsets for rendering image regions
     output: Final[list[str]] = []  # mutable-ok: collect rewritten parts in input order
+    workflow_texts: Final[dict[int, str]] = {}  # mutable-ok: separate provider copy for typed workflow records
     for (source, text), matches in zip(parts, merged, strict=True):
         changes: list[ReplacementEdit] = []  # mutable-ok: collect one part’s substitutions
         chunks: list[str] = []  # mutable-ok: assemble non-overlapping source slices
+        labels: list[int] = []  # mutable-ok: only labels of successfully replaced workflow fields
         cursor = 0
         for m in matches:
             raw = original(text, m)
@@ -1906,6 +1936,8 @@ def protect(
             )
             if alias and alias != raw and restore.get(alias, raw) == raw:
                 restore[alias] = raw
+                if m.workflow_record:
+                    labels.append(len(chunks))
                 changes.append((m.start, m.end, alias))
                 key = (origin, m.category, m.rule, "[REPLACED]", "replace")
             else:
@@ -1915,7 +1947,13 @@ def protect(
             cursor = m.end
             counts[key] = counts.get(key, 0) + 1
         edits.append(tuple(changes))
-        output.append("".join((*chunks, text[cursor:])))
+        chunks.append(text[cursor:])
+        output.append("".join(chunks))
+        if labels:
+            # The next mandatory credential scan treats Account= as a login, even for a business alias.
+            for index in labels:
+                chunks[index] = _WORKFLOW_LABEL.sub("业务编号", chunks[index])
+            workflow_texts[len(output) - 1] = "".join(chunks)
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)
         for (src, cat, rule, code, act), count in counts.items()
@@ -1939,6 +1977,7 @@ def protect(
         mapping,
         False,
         changes_by_part,
+        workflow_texts=MappingProxyType(workflow_texts),
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
         notice=notice,
         privacy_notice=privacy_notice,

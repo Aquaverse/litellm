@@ -434,8 +434,8 @@ def protect_chat(
         return (
             protected,
             tuple(
-                _message(m, text, rewrite, schemas)
-                for m, text in zip(messages, protected.texts[: len(messages)], strict=True)
+                _message(m, protected.workflow_texts.get(i, text) if m.role == "user" else text, rewrite, schemas)
+                for i, (m, text) in enumerate(zip(messages, protected.texts[: len(messages)], strict=True))
             ),
             tuple(_tool(t, rewrite) for t in tools) if tools is not None else None,
         )
