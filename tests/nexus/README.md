@@ -79,3 +79,25 @@ cp -n tests/nexus/after-merge.sh "$(git rev-parse --git-path hooks/post-commit)"
 - 集成组需要普通用户可运行的 PostgreSQL 服务端工具、`pgcrypto` 和 `redis-server`。可用 `PG_BIN` 指定 PostgreSQL 的 bin 目录。脚本随机分配本机端口，创建独立临时数据库，按本仓 schema 建表，结束后停止并清理。Redis 由仓库测试夹具单独启动。无需设置 `DATABASE_URL`，不复用现有数据库或 Redis。
 - 这些检查覆盖本仓代码和本地组件。生产升级迁移、线上配置、真实供应商响应、独立账号服务与桌面客户端联调需要另外验收。
 - 清单每行一个文件或 pytest 节点，前端路径相对 `litellm/ui/litellm-dashboard`。已有文件新增用例会自动收录。新增企业测试文件时加入对应清单，上游共享的大文件可以只选企业节点。不要为消除红灯删除失败用例。
+
+## 受管聊天的逐次对账
+
+管理员可通过现有的 `PUT /management/v1/askpepio/organizations/{org_id}/gateway/models` 发布模型目录，在主模型规则中设置可选的 `fallback_model`。值必须是同一目录中已启用、没有二次备用规则的精确组名。去掉该字段即可停用切换。目录更新仍需操作编号、预期版本及原有写权限。客户端不得自选备用或重试次数。
+
+受管聊天保留已关闭的隐式切换设置。主模型最多重试一次，路由设置零次重试时跳过这一步。出现已观测的 429、502、503、504 或传输层超时和连接错误时，可再尝试一个显式备用。路由阶段上限 120 秒，更短的请求时限优先。返回流后不会再重放。备用仅适用于通过当前设备、成员、组织、模型和预算复核的文本聊天，要求 OpenAI 或 ChatGPT 同一供应商及相同目的地址，排除图片、工具和工具历史。按切换后模型更新原调用预留，失败则事务回滚。任何未能记录的发送前审计均须阻断对应的受管传输。
+
+在隔离环境用合成样本测试。将客户端清单、受限审计导出及独立接收器导出分别归一为三个 JSON 数组。按同一测试批次内的唯一 `request_id` 关联，接收方编号从它自己的记录中提取。保留每次显式重发的独立编号。禁止用网关自身的记录生成接收方导出。保留原始文件在受限环境，输入中无需消息正文或密钥。
+
+| 文件 | 每一条的字段 |
+| --- | --- |
+| cases.json | `request_id`、`primary`、可选的 `backup`、`policy_version`、`origin_sha256`、预期是否整笔拦截的布尔值 `blocked` |
+| audits.json | `request_id`、`status`、从管理审计的 `audit.outbound_attempts` 原样提取的 `outbound_attempts`。保留缺失或未知状态 |
+| receivers.json | `request_id`、`complete`、按实收先后排列的 `receipts`。只有本批所有出口的接收记录都完整时才能设置 `complete=true`。拦截用例须显式提供空数组 |
+
+每条实收记录包含 `source`、`receipt_sha256`、`model_group`、`http_status`、`origin_sha256`、`restricted_marker_seen`。成功的流式 HTTP 响应还需记录布尔值 `stream_completed`。前两项分别是证据来源和对应编号的 SHA-256 小写十六进制摘要。供应商使用 `provider` 和 X-Request-ID，下一跳独立网关使用 `gateway` 和 X-LiteLLM-Call-ID。后者只能证明该网关实收。地址摘要使用 UTF-8 编码的 `scheme|host|port`，省略默认端口但保留最后一个竖线。逐次实收的模型组须按接收方的部署清单核定。接收器独立核查合成受限标记是否残留。
+
+```sh
+.venv/bin/python tests/nexus/reconcile_outbound.py cases.json audits.json receivers.json
+```
+
+返回 0 表示清单内全部编号对上。返回 1 表示有缺证或不一致，返回 2 表示输入无效或编号重复。已收到响应头、缺少实收编号或流未完成等状态需分别判断。中断可以被核实，但不代表请求成功。分母为客户端请求数，不能用出站次数或消费行数替代。对账工具只读文件，不发送请求。
