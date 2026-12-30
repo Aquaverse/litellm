@@ -133,6 +133,30 @@ Follow these coding conventions for new/updated code (a three-line fix in a lega
 
 Follow conventional commits for commit names and PR titles. A PR that breaks a supported public contract carries `!` after the type or scope in its title, like `refactor(proxy)!: remove the TypeSafe pass-through route`, and one sentence starting "Breaking change:", on its own line at the end of the Description section, naming who is affected and what to change before upgrading, followed on the next line by one sentence starting "Compatibility plan:" naming how callers cope: the opt-out setting that keeps the old behavior, a link to migration docs, or the maintainer who reviewed the break (an @ mention). Write all three when opening the PR so reviewers and review bots never have to ask, since an "Intentional product change:" line or a Severe caveat does not replace them. A change counts as breaking only with evidence. Name the previously valid request, response, config key, CLI flag, env var or integration, its before and after behavior and the migration callers or operators need. A PR that fails that bar gets neither `!` nor a "Breaking change:" sentence. Observable differences alone, including provider price refreshes, additive changes that preserve existing contracts, internal refactors and fixes restoring intended behavior, do not qualify. Investigate uncertain compatibility risks without asserting a confirmed break, and keep billing, security and rollout risk assessments separate (2026-11-03, a price correction was mislabeled breaking, and 2026-11-17, #52165 removed a route without the marker)
 
+## Nexus regression checks for upstream merges
+
+For every merge of `BerriAI/litellm` `main` into `Aquaverse/litellm` `feat/nexus`, automatically run the following steps without waiting for a separate test request. This includes merges prepared on a temporary branch or worktree, regardless of the upstream remote name. Use the [Nexus regression runner](tests/nexus/README.md) with isolated local services. Keep reports in the persistent checkout and out of Git.
+
+1. After syncing the target branch, record its SHA and the fetched upstream SHA. Before applying upstream changes, create a fresh report directory in the persistent checkout. Run the baseline on the exact pre-merge target. Keep the absolute value of `reports` across shells and worktrees.
+
+   ```bash
+   mkdir -p .pytest_cache/nexus
+   reports=$(mktemp -d "$PWD/.pytest_cache/nexus/merge-XXXXXXXX")
+   .venv/bin/python tests/nexus/run.py all --out "$reports/before"
+   ```
+
+2. Check the exit status and inspect `revision.txt`, `unit.xml`, `integration.xml` and `ui.xml`. A complete run with existing test failures can serve as the baseline. Resolve setup, collection or incomplete-report problems and rerun before merging. If the target changes, take a new baseline.
+3. Merge the recorded upstream SHA, resolve conflicts and sync the merged dependencies, native runtime and Prisma client as needed. Before updating the shared branch, run each command independently on the final candidate. Run the full comparison even if smoke tests fail.
+
+   ```bash
+   .venv/bin/python tests/nexus/run.py smoke --out "$reports/smoke"
+   .venv/bin/python tests/nexus/run.py all --out "$reports/after" --compare "$reports/before"
+   make check-light BASE_REF=origin/feat/nexus
+   ```
+
+4. Compare individual cases including parameter values. Inspect both XML traces for repeated failures. Investigate new or changed failures, errors, skips and missing cases before pushing. Fix merge regressions and repeat step 3 in fresh output directories against the same baseline. Preserve failing cases and report unresolved regressions or incomplete verification before publishing the merge.
+5. Report the target, upstream and candidate SHAs, before/after counts per suite, new and existing failures, recovered, skipped and missing cases, smoke and check-light results, and local report paths. Explicitly disclose any remaining failures even when the comparison shows no new regressions.
+
 ## Think Before Coding
 
 **Don't assume. Don't hide confusion. Surface tradeoffs**
