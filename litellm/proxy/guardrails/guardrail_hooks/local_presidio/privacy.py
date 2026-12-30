@@ -1143,6 +1143,22 @@ def _word_samples(
 _ECHO_TOKEN: Final = re.compile(r"(?<![A-Za-z0-9_.~+/@-])[A-Za-z0-9._~+/-]{16,}={0,2}(?![A-Za-z0-9_.~+/@=-])")
 
 
+def _strong_tokens(values: Iterable[str]) -> frozenset[str]:
+    return frozenset(
+        value
+        for value in values
+        if _ECHO_TOKEN.fullmatch(value) and not value.isalpha() and re.search(r"[A-Za-z]", value)
+    )
+
+
+def _token_copies(text: str, values: frozenset[str], known: frozenset[tuple[int, int]]) -> Iterator[DetectedEntity]:
+    if not values:
+        return
+    for match in _ECHO_TOKEN.finditer(text):
+        if match[0] in values and match.span() not in known:
+            yield DetectedEntity(*match.span(), "SECRET_ECHO", 1.0)
+
+
 def _credential_echoes(
     candidates: Mapping[str, tuple[DetectedEntity, ...]], enabled: frozenset[str]
 ) -> Mapping[str, tuple[DetectedEntity, ...]]:
@@ -1153,21 +1169,25 @@ def _credential_echoes(
                 if item.entity_type in ("API_KEY", "SECRET"):
                     yield text[item.start : item.end]
 
-    values: Final = frozenset(
-        value
-        for value in tokens()
-        if _ECHO_TOKEN.fullmatch(value) and not value.isalpha() and re.search(r"[A-Za-z]", value)
-    )
+    values: Final = _strong_tokens(tokens())
     if not values:
         return candidates
 
     def echoes(text: str, items: tuple[DetectedEntity, ...]) -> Iterator[DetectedEntity]:
-        known: Final = {(item.start, item.end) for item in items if item.entity_type in ("API_KEY", "SECRET")}
-        for match in _ECHO_TOKEN.finditer(text):
-            if match[0] in values and match.span() not in known:
-                yield DetectedEntity(*match.span(), "SECRET_ECHO", 1.0)
+        known: Final = frozenset((item.start, item.end) for item in items if item.entity_type in ("API_KEY", "SECRET"))
+        yield from _token_copies(text, values, known)
 
     return {text: (*items, *echoes(text, items)) if text in enabled else items for text, items in candidates.items()}
+
+
+def _page_credentials(page: str) -> tuple[DetectedEntity, ...]:
+    # The native text and OCR can contain the same password, with a label in only one layer.
+    items: Final = ocr_credentials(page)
+    passwords: Final = frozenset((item.start, item.end) for item in items if item.entity_type == "PASSWORD")
+    if not passwords:
+        return items
+    values: Final = _strong_tokens(page[start:end] for start, end in passwords)
+    return (*items, *_token_copies(page, values, passwords))
 
 
 def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntity, ...]:
@@ -1177,7 +1197,7 @@ def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntit
     def detected() -> Iterator[DetectedEntity]:
         yield from iter_execution_secret_candidates(text)
         for start, end in ranges:
-            for item in ocr_credentials(text[start:end]):
+            for item in _page_credentials(text[start:end]):
                 yield replace(item, start=start + item.start, end=start + item.end)
 
     return tuple(dict.fromkeys(detected()))
@@ -1208,7 +1228,7 @@ def _scan_fields(
         content = parts[i][1]
         document_ocr[content] = tuple(dict.fromkeys((*document_ocr.get(content, ()), *windows)))
     candidates: Final = {
-        text: ocr_credentials(text) if text in ocr_texts else _document_credentials(text, document_ocr.get(text, ()))
+        text: _page_credentials(text) if text in ocr_texts else _document_credentials(text, document_ocr.get(text, ()))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
     secrets: Final = (
