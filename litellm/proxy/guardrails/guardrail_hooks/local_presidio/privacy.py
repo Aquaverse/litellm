@@ -1032,6 +1032,26 @@ def _ocr_value(match: Match, labels: Mapping[int, DetectedEntity]) -> Match:
     return match
 
 
+def _ocr_masks(text: str, matches: tuple[Match, ...], labels: Mapping[int, DetectedEntity]) -> Iterator[Match]:
+    # A repeated label can itself look like the preceding field's value. Require a separate mask for the real value.
+    repeated: Final = {
+        (item.start, item.end, _CREDENTIALS.get(item.entity_type, "SECRET")): value
+        for item in labels.values()
+        if (value := labels.get(item.start))
+        and value.entity_type == item.entity_type
+        and text[item.start - 1] in " \t"
+        and item.end <= value.end
+        and not re.search(r"[:：=＝\s]", text[value.start : value.end])
+    }
+    confirmed: Final = frozenset(matches) if repeated else frozenset()
+    for match in matches:
+        narrowed = _ocr_value(match, labels)
+        target = repeated.get((narrowed.start, narrowed.end, narrowed.category))
+        if target and narrowed.action == "mask" and replace(narrowed, start=target.start, end=target.end) in confirmed:
+            continue
+        yield narrowed
+
+
 def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
     if match.action != "replace" or match.category not in {"PERSON", "ADDRESS"}:
         return False
@@ -1080,7 +1100,7 @@ def _scan(
 
     local: Final = tuple(
         (
-            *(_ocr_value(match, labels[i]) if i in labels else match for match in matches_by_key[key]),
+            *(_ocr_masks(key[0], matches_by_key[key], labels[i]) if i in labels else matches_by_key[key]),
             *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]),
         )
         for i, key in enumerate(match_keys)

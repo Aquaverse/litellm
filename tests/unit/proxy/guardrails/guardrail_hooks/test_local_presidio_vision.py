@@ -953,6 +953,51 @@ def test_ocr_masked_credentials_do_not_assign_the_next_line_to_a_password() -> N
         ).replace(secret, " " * len(secret))
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "account： 登 录 账 号：",
+        "account：\taccount：",
+        "public key： 公 钥：",
+        "private key： 私 钥：",
+        "api key： api key：",
+    ],
+)
+def test_ocr_label_preserves_empty_field_before_confirmed_value(prefix: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    text: Final = prefix + "reader" + str(42)
+    context: Final = ScanContext(ocr_fields=range(1))
+    policy: Final = Privacy(
+        scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask", "PUBLIC_KEY": "mask", "PRIVATE_KEY": "mask"}
+    )
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    with respx.mock as provider:
+        analyze: Final = provider.post(_URL + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("attachment", text + "\nReport"),), policy, Preferences(), detector=detector, context=context
+        )
+        assert result.texts == (prefix + "[REDACTED]\nReport",)
+        assert json.loads(analyze.calls.last.request.content)["text"] == " " * len(text) + "\nReport"
+        denied: Final = protect(
+            (("attachment", text),), Privacy(scope="all"), Preferences(), detector=detector, context=context
+        )
+        assert denied.blocked and len(analyze.calls) == 1
+
+
+@pytest.mark.parametrize("suffix", ["account", "account：", "account：part：value", "account：sample"])
+def test_ocr_label_keeps_ambiguous_or_literal_account_values_masked(suffix: str) -> None:
+    text: Final = "account： " + suffix
+    result: Final = protect(
+        (("body", text), ("attachment", text)),
+        Privacy(scope="all", rules={"ACCOUNT": "mask"}),
+        Preferences(),
+        context=ScanContext(ocr_fields=range(1, 2)),
+    )
+    expected: Final = "account： [REDACTED]"
+    assert result.texts == (expected, "account： account：[REDACTED]" if suffix == "account：sample" else expected)
+
+
 def test_cjk_image_label_stays_visible_beside_a_narrow_value() -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager, redact_image_bytes
 
