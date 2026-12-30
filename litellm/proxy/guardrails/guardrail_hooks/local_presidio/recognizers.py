@@ -159,9 +159,21 @@ PHONE_PATTERN: Final = PatternSpec(
     ),
     score=1.0,
 )
+# A copied address can wrap once after @. Never join blank lines or separate input fields.
+_HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+EMAIL_AT: Final = rf"@(?:{_HSPACE}*\r?\n{_HSPACE}*)?"
+
+
+def canonical_email(value: str) -> str:
+    return re.sub(EMAIL_AT, "@", value) if "\n" in value else value
+
+
 EMAIL_PATTERN: Final = PatternSpec(
     name="general_email_pattern",
-    regex=r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![a-zA-Z0-9_])",
+    regex=(
+        rf"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+{EMAIL_AT}"
+        r"[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![a-zA-Z0-9_])"
+    ),
     score=1.0,
 )
 _LABELED_MOBILE_RE: Final = re.compile(
@@ -2061,7 +2073,8 @@ def _local_contact_candidates(
         yield from _phone_candidates(text, is_remote=is_remote)
     if not is_remote:
         return
-    if "EMAIL_ADDRESS" in cfg.entities and "@" in text and CJK_CHAR_RE.search(text):
+    check_email: Final = "EMAIL_ADDRESS" in cfg.entities and "@" in text
+    if check_email and ("\n" in text or CJK_CHAR_RE.search(text)):
         for match in re.finditer(EMAIL_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
     if _Signal.CN_ID in signals and cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:

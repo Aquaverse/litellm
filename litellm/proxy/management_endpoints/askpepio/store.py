@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import (
@@ -25,6 +26,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
+from litellm.proxy.db.rollup_lock_timeout import lock_timeout_sql
 from litellm.proxy.management_endpoints.askpepio.models import (
     AdminGrantRecord,
     AdminGrantStatus,
@@ -380,6 +382,8 @@ class GatewayDB(Protocol):
 class _AskPepioDb(Protocol):
     def tx(self) -> AbstractAsyncContextManager[_AskPepioDb]: ...
 
+    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
+
     @property
     def askpepio_admingrant(self) -> TableActions[prisma_models.AskPepio_AdminGrant]: ...
 
@@ -589,8 +593,12 @@ class PrismaAskPepioStore:
         return self._prisma_client.db if writer is None else writer
 
     @asynccontextmanager
-    async def gateway_transaction(self, org_id: str) -> AsyncGenerator[GatewayDB]:
+    async def gateway_transaction(
+        self, org_id: str, *, lock_timeout_ms: int | None = None
+    ) -> AsyncGenerator[GatewayDB]:
         async with self._writer_db.tx() as tx:
+            if lock_timeout_ms is not None:
+                await tx.execute_raw(lock_timeout_sql(lock_timeout_ms))
             await tx.query_raw(
                 'SELECT organization_id FROM "LiteLLM_OrganizationTable" WHERE organization_id=$1 FOR UPDATE', org_id
             )

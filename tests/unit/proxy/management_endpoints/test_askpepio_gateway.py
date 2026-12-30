@@ -1177,6 +1177,17 @@ def test_chinese_followup_keeps_the_instruction_out_of_the_recipient_and_notice(
     assert restore_sensitive_text(f"收件人：{original}、{added}", result.restore) == f"收件人：{first}、{second}"
 
 
+def test_wrapped_recipients_preserve_chinese_instructions_and_stay_out_of_spend_logs() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+
+    text: Final = "让他通知first@\nexample.org以及second.name@\u00a0\r\n\texample.org核实 8 件"
+    result: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == ("first@example.org", "second.name@example.org")
+    first, second = result.restore
+    assert result.texts == (f"让他通知{first}以及{second}核实 8 件",)
+    assert mask_spend_texts((text,), Privacy(), gateway_detector()) == ("让他通知[REDACTED]以及[REDACTED]核实 8 件",)
+
+
 def test_overlapping_term_cannot_survive_in_the_domain_of_an_email_alias() -> None:
     policy: Final = Privacy(scope="all", keywords=(Keyword(term="example.org", rule_id="domain"),))
     result: Final = protect((("body", "one@example.org"),), policy, Preferences())
@@ -1405,6 +1416,8 @@ def _admission_store(
     monkeypatch: pytest.MonkeyPatch,
     *,
     optional_privacy: bool = False,
+    fault: str | None = None,
+    stored: Mapping[str, object] | None = None,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -1440,11 +1453,25 @@ def _admission_store(
                 }
             ]
         },
+        **(stored or {}),
     }
+
+    from prisma.errors import RawQueryError, TransactionExpiredError
+
+    def lock_error() -> RawQueryError:
+        return RawQueryError({"user_facing_error": {"meta": {"code": "55P03", "message": "busy"}}})
+
+    async def execute(sql: str) -> int:
+        assert sql.startswith("SET LOCAL lock_timeout")
+        return 0
 
     async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if "FOR UPDATE" in sql:
             events.append("lock")
+            if fault == "busy" or (fault == "transient" and events.count("lock") == 1):
+                raise lock_error()
+            if fault == "other":
+                raise RawQueryError({"user_facing_error": {"meta": {"code": "42P01", "message": "other"}}})
             return ()
         if "LiteLLM_SpendLogs" in sql:
             events.append("reconcile")
@@ -1462,14 +1489,29 @@ def _admission_store(
             version: Final = 2 if resource == changed and "lock" in events else 1
             return ({"version": version, "payload": settings[resource]},)
         assert 'INSERT INTO "AskPepio_GatewayCall"' in sql
+        if args[8] == "blocked":
+            import json
+
+            audit: Final = json.loads(str(args[11]))
+            assert args[9] == 0 and audit["reason"] == "privacy_blocked" and audit["outbound_attempts"] == []
+            events.append(f"blocked:{args[0]}")
+            return ({"call_id": args[0]},)
         if args[8] == "denied":
             import json
 
             assert args[0] == args[6] and args[9] == 0
-            assert json.loads(str(args[11])) == {"reason": "privacy_detector_unavailable"}
+            reason: Final = "managed_admission_busy" if fault == "busy" else "privacy_detector_unavailable"
+            assert json.loads(str(args[11])) == {
+                "reason": "invalid_privacy_settings" if stored else reason,
+                "outbound_attempts": [],
+            }
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
+        if fault == "audit_lock":
+            raise lock_error()
+        if fault == "expired":
+            raise TransactionExpiredError("expired")
         expected: Final = "mail@example.org" if optional_privacy else "[REDACTED]"
         assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text=expected) + 2 * 10)
         return ({"call_id": args[0]},)
@@ -1479,10 +1521,167 @@ def _admission_store(
         events.append("begin")
         if changed == "pricing":
             monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "2")
-        yield SimpleNamespace(query_raw=query)
+        try:
+            yield SimpleNamespace(query_raw=query, execute_raw=execute)
+        except (RawQueryError, TransactionExpiredError):
+            events.append("rollback")
+            raise
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+async def test_blocked_request_id_identifies_zero_dispatches_without_losing_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+    events: Final[list[str]] = []  # mutable-ok: capture the committed call ID
+    store: Final = _admission_store(None, events, monkeypatch, stored={"privacy": {"rules": {"EMAIL": "block"}}})
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.invalid"}]}
+    )
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    failure: Final = proxy_exception_from_http_exception(error.value, {})
+    assert failure.headers and events[-2:] == [f"blocked:{failure.headers['X-Request-ID']}", "commit"]
+    assert error.value.status_code == 403
+    assert failure.to_dict()["provider_specific_fields"] == {
+        "privacy_block": {"reasons": [{"source": "body", "category": "EMAIL"}]}
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_dispatch_audit_is_scoped_content_free_and_independent_of_spend(
+    caplog: pytest.LogCaptureFixture, failure: bool
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from litellm.llms.openai.chat_attempts import ChatAttempt
+
+    writes: Final[list[tuple[object, ...]]] = []  # mutable-ok: observe the isolated audit write
+
+    async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        assert 'UPDATE "AskPepio_GatewayCall" SET audit=jsonb_set' in sql
+        assert "WHERE org_id=$1 AND call_id=$2" in sql and "usage" not in sql and "reserved" not in sql
+        writes.append(args)
+        if failure:
+            raise RuntimeError("sensitive database detail")
+        return ({"call_id": "call"},)
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    managed: Final = gateway_runtime.Managed("call", "demo", (), {"redacted": "private value"}, store, "bound", None)
+    starts: Final = "2026-01-01T00:00:00+00:00"
+    await managed.record_attempts("org", (ChatAttempt("retry", starts, 504), ChatAttempt("final", starts, 200)))
+    assert len(writes) == 1 and writes[0][:2] == ("org", "call")
+    assert json.loads(str(writes[0][2])) == [
+        {"attempt_id": "retry", "started_at": starts, "http_status": 504},
+        {"attempt_id": "final", "started_at": starts, "http_status": 200},
+    ]
+    assert ("event=managed_dispatch_audit_failed call_id=call" in caplog.text) == failure
+    assert "sensitive database detail" not in caplog.text and "private value" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"privacy": {"scope": "invalid@example.invalid"}},
+        {"privacy": {"members": {"alice": {"rules": {"EMAIL": "invalid@example.invalid"}}}}},
+        {"preferences": {"body_opt_in": "invalid@example.invalid"}},
+        {"privacy": ["invalid@example.invalid"]},
+        {"preferences": "invalid@example.invalid"},
+        {"preferences": None},
+    ],
+    ids=["scope", "member-rule", "preference", "policy-array", "preference-string", "preference-null"],
+)
+async def test_invalid_stored_privacy_settings_deny_without_reservation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stored: Mapping[str, object]
+) -> None:
+    from fastapi import Request
+
+    events: Final[list[str]] = []  # mutable-ok: observe the only ledger write for this request
+    store: Final = _admission_store(None, events, monkeypatch, stored=stored)
+    monkeypatch.setattr(gateway_runtime, "runtime_store", lambda: store)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    auth: Final = UserAPIKeyAuth(org_id="org", api_key="bound", metadata={"askpepio_instance_id": "pc"})
+    raw: Final = (
+        b'{"model":"demo","metadata":{"pii_replace":false},'
+        b'"messages":[{"role":"user","content":"user@example.invalid"}]}'
+    )
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw}
+
+    request: Final = Request({"type": "http", "headers": [(b"x-askpepio-context", b"context")]}, receive)
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.prepare(request, auth)
+    assert (error.value.status_code, error.value.detail) == (403, "invalid_privacy_settings")
+    assert error.value.headers and error.value.headers["X-Request-ID"]
+    assert events == [f"denied:{error.value.headers['X-Request-ID']}"]
+    assert gateway_runtime.current(request) is None
+    assert "@example.invalid" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [None, "privacy", "identity"])
+async def test_lock_recovery_revalidates_before_reserving_once(
+    monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    events: Final[list[str]] = []  # mutable-ok: transaction event log for one request
+    store: Final = _admission_store(changed, events, monkeypatch, fault="transient")
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.org"}]}
+    )
+    locked: Final = ["begin", "lock", "rollback", "begin", "lock"]
+    if changed:
+        with pytest.raises(HTTPException) as exc:
+            await gateway_runtime.admit(store, "org", "bound", chat, "context")
+        assert exc.value.status_code == (403 if changed == "identity" else 409)
+        assert events == locked
+        return
+    result: Final = await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    assert result.messages[0].content == "[REDACTED]"
+    assert events == [*locked, "reconcile", "budget", "record", "commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["busy", "audit_lock", "expired", "other"])
+async def test_admission_timeouts_fail_closed_without_replaying_writes(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from fastapi import Request
+    from prisma.errors import RawQueryError
+
+    events: Final[list[str]] = []  # mutable-ok: transaction event log for one request
+    store: Final = _admission_store(None, events, monkeypatch, fault=fault)
+    monkeypatch.setattr(gateway_runtime, "runtime_store", lambda: store)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    auth: Final = UserAPIKeyAuth(org_id="org", api_key="bound", metadata={"askpepio_instance_id": "pc"})
+    raw: Final = b'{"model":"demo","max_tokens":10,"messages":[{"role":"user","content":"mail@example.org"}]}'
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw}
+
+    request: Final = Request({"type": "http", "headers": []}, receive)
+    if fault == "other":
+        with pytest.raises(RawQueryError, match="other"):
+            await gateway_runtime.prepare(request, auth)
+        assert events == ["begin", "lock", "rollback"]
+        return
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.prepare(request, auth)
+    assert error.value.status_code == 503 and error.value.headers and error.value.headers["X-Request-ID"]
+    assert gateway_runtime.current(request) is None
+    if fault == "busy":
+        assert error.value.detail == "managed_admission_busy"
+        assert events == ["begin", "lock", "rollback"] * 2 + [f"denied:{error.value.headers['X-Request-ID']}"]
+        return
+    assert error.value.detail == "managed_admission_timeout"
+    assert events == ["begin", "lock", "reconcile", "budget", "record", "rollback"]
 
 
 @pytest.mark.asyncio
@@ -1584,6 +1783,172 @@ async def test_admission_checks_protected_text_before_lock_and_rejects_stale_set
     assert events == ["pii", "tokens", "begin", "lock", "reconcile", "budget", "record", "commit"]
 
 
+def _text_file(text: str) -> Mapping[str, object]:
+    import base64
+
+    return {"type": "file", "file": {"filename": "note.txt", "file_data": base64.b64encode(text.encode()).decode()}}
+
+
+@pytest.mark.parametrize("fold", ["\n", " \r\n\t", "\u00a0\n\t", "\u202f\r\n\u3000"])
+@pytest.mark.parametrize("swap", [True, False])
+def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap: bool) -> None:
+    email: Final = "shift08@example.invalid"
+    folded: Final = email.replace("@", "@" + fold)
+    first, second = (email, folded) if swap else (folded, email)
+    quantities: Final = "甲班开工 82 件，转乙班 19 件。乙班完成 11 件。"
+    content: Final = [
+        {"type": "text", "text": f"{quantities}交班联系 {first}。只写乙班还有多少件待办。"},
+        _text_file(second),
+    ]
+    user: Final = {"role": "user", "content": content}
+    again: Final = {"role": "user", "content": f"复核 {folded} 和 {email} 的交班记录。"}
+    for turns in ([user], [user, {"role": "assistant", "content": "8 件"}, again]):
+        checked = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns})
+        result = checked.protected
+        assert tuple(result.restore.values()) == (email,)
+        alias = next(iter(result.restore))
+        outbound = "\n".join(str(m.content) for m in checked.messages)
+        assert "shift08" not in outbound and quantities in outbound
+        assert outbound.count(alias) == (2 if len(turns) == 1 else 4)
+        assert {h.source for h in result.hits} == {"body", "attachment"}
+        assert not result.privacy_notice
+
+
+def test_email_wrap_is_local_to_one_field_and_obeys_mandatory_blocks() -> None:
+    text: Final = "order@\n\u00a0\nexample.invalid\ncontact@\nStatus=review\nnext@"
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", text), ("attachment", "example.invalid"))
+    assert protect(parts, Privacy(scope="all"), Preferences()).texts == (text, "example.invalid")
+    body: Final = "user@\u00a0\nexample.invalid"
+    blocked: Final = protect((("body", body),), Privacy(rules={"EMAIL": "block"}), Preferences())
+    assert blocked.blocked and not blocked.restore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", [True, False])
+@pytest.mark.parametrize("mode", ["block", "mask"])
+async def test_workflow_account_requires_authorized_restore(attachment: bool, mode: str) -> None:
+    account: Final = "Northstar-OPS-19"
+    record: Final = f"Account={account}；Status=待复核"
+    content: Final = (
+        [_text_file(record), {"type": "text", "text": "只写账号和状态。"}]
+        if attachment
+        else f"附件摘录：{record}。只写账号和状态。"
+    )
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"ACCOUNT": mode}})
+    checked: Final = _checked_wire(policy, body)
+    result: Final = checked.protected
+    assert not result.blocked and not result.tool_restore
+    assert tuple(result.restore.values()) == (account,)
+    alias: Final = next(iter(result.restore))
+    outbound: Final = str(checked.messages[0].content)
+    assert record.replace(account, alias) in outbound and account not in outbound
+    assert result.hits[0].source == ("attachment" if attachment else "body")
+    for key in ("active", "disabled"):
+        managed = gateway_runtime.Managed(
+            "call", "demo", checked.messages, result.restore, _restoration_store(), key, None
+        )
+        assert await managed.display(f"{alias} 待复核") == f"{account if key == 'active' else alias} 待复核"
+
+
+@pytest.mark.parametrize("mode", ["block", "mask"])
+@pytest.mark.parametrize("scope", ["all", "attachments"])
+@pytest.mark.parametrize("padding", ["", "\n"])
+def test_inline_workflow_uses_file_boundaries(scope: str, mode: str, padding: str) -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={value}；Status=待复核"
+    text: Final = f'只写账号和状态。\n<file name="note.txt" mime="text/plain">{padding}{record}{padding}</file>'
+    policy: Final = Privacy.model_validate({"scope": scope, "rules": {"ACCOUNT": mode}})
+    result: Final = protect((("body", text),), policy, Preferences())
+    assert not result.blocked and tuple(result.restore.values()) == (value,)
+    assert result.texts == (text.replace(value, next(iter(result.restore))),)
+    assert [(hit.source, hit.action) for hit in result.hits] == [("attachment", "replace")]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        '登录凭据：<file name="a.txt">{}</file>',
+        '<file name="a.txt">Login: {}</file>',
+        '<file name="a.txt">{}</file>\n密码=<PASSWORD>',
+        "<other>{}。</other>",
+    ],
+)
+def test_inline_workflow_cannot_override_login_context(template: str) -> None:
+    value: Final = "Sample-OPS-42"
+    text: Final = template.format(f"Account={value}；Status=待复核")
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", text),)
+    assert protect(parts, Privacy(scope="all"), Preferences()).blocked
+    policy: Final = Privacy(scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask"})
+    masked: Final = protect(parts, policy, Preferences())
+    assert not masked.restore and value not in masked.texts[0] and "[REDACTED]" in masked.texts[0]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Account={}",
+        "登录账号={}；Status=待复核",
+        "username={}；Status=待复核",
+        "Login: Account={}；Status=待复核",
+        "Account={}；Status=待复核\n密码=<PASSWORD>",
+        "Account={}；Status=active",
+    ],
+)
+def test_login_fields_remain_irreversible_even_with_workflow_identifiers(template: str) -> None:
+    value: Final = "Sample-OPS-42"
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", template.format(value)),)
+    assert protect(parts, Privacy(scope="all"), Preferences()).blocked
+    mask: Final = Privacy(scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask"})
+    result: Final = protect(parts, mask, Preferences())
+    assert not result.blocked and not result.restore and not result.tool_restore
+    assert value not in result.texts[0] and "[REDACTED]" in result.texts[0]
+
+
+def test_workflow_records_keep_distinct_owners_and_respect_stricter_term_rules() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import restore_sensitive_text
+
+    records: Final = (
+        "Account=Sample-OPS-17; Status=待复核；负责人 @Sim_QA_071\n"
+        "Account=Sample-OPS-18; Status=已确认；负责人 @Sim_QA_072\n"
+        "Account=Sample-OPS-17; Status=待处理；41 套"
+    )
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", records),)
+    result: Final = protect(parts, Privacy(scope="all"), Preferences())
+    assert set(result.restore.values()) == {"Sample-OPS-17", "Sample-OPS-18"}
+    assert "Sample-OPS" not in result.texts[0] and "41 套" in result.texts[0]
+    assert restore_sensitive_text(result.texts[0], result.restore) == records
+    assert protect(parts, Privacy(scope="all", rules={"TERM": "block"}), Preferences()).blocked
+    masked: Final = protect(parts, Privacy(scope="all", rules={"TERM": "mask"}), Preferences())
+    assert not masked.restore and masked.texts[0].count("[REDACTED]") == 3
+
+
+@pytest.mark.parametrize("source", ["body", "attachment"])
+def test_business_fields_cover_unlabeled_changes_and_team_without_ner(source: Source) -> None:
+    text: Final = "青栈展务仓储组 待处理\nRiver-OPS-71 待复核，改为 River-OPS-72 已确认"
+    fields: Final = ((source, text),)
+    result: Final = protect(fields, Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == ("青栈展务仓储组", "River-OPS-71", "River-OPS-72")
+    assert "River" not in result.texts[0] and "仓储组" not in result.texts[0]
+    assert "待复核，改为" in result.texts[0] and result.texts[0].endswith("已确认")
+    assert protect(fields, Privacy(rules={"TERM": "block"}), Preferences()).blocked
+    assert protect(fields, Privacy(rules={"ORGANIZATION": "block"}), Preferences()).blocked
+    masked: Final = Privacy(scope="all", rules={"TERM": "mask", "ORGANIZATION": "mask"})
+    assert protect(fields, masked, Preferences()).texts == (
+        "[REDACTED] 待处理\n[REDACTED] 待复核，改为 [REDACTED] 已确认",
+    )
+
+
+def test_business_fields_respect_scope_and_credential_policies() -> None:
+    text: Final = "River-OPS-71 待复核"
+    fields: Final[tuple[tuple[Source, str], ...]] = (("body", text),)
+    assert protect(fields, Privacy(), Preferences()).texts == (text,)
+    assert protect(fields, Privacy(scope="all", rules={"TERM": "off"}), Preferences()).texts == (text,)
+    assert protect((("body", "Login: Account=" + text),), Privacy(scope="all"), Preferences()).blocked
+    ordinary: Final = "请解释如何分组。订单 Q73，库存 7 套。"
+    assert protect((("body", ordinary),), Privacy(scope="all"), Preferences()).texts == (ordinary,)
+
+
 def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> None:
     labels: Final = (
         "原地址是",
@@ -1610,7 +1975,7 @@ def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> 
     ("phone", "mailbox", "quantity"),
     [("+1 202-555-0147", "packets9m", 58), ("13874260000", "orders7x", 43), ("13800008246", "delivery", 37)],
 )
-async def test_contact_puzzle_protects_model_input_without_rewriting_instructions(
+async def test_contact_puzzle_withholds_inputs_and_discards_surrogate_arithmetic(
     scope: str, phone: str, mailbox: str, quantity: int
 ) -> None:
     email: Final = f"{mailbox}@example.invalid"
@@ -1625,17 +1990,571 @@ async def test_contact_puzzle_protects_model_input_without_rewriting_instruction
         "metadata": {"pii_replace": True, "pii_show_replacements": True},
     }
     checked: Final = _checked_wire(Privacy.model_validate({"scope": scope}), body)
-    aliases: Final = {original: alias for alias, original in checked.protected.restore.items()}
-    assert set(aliases) == {phone, email}
-    masked: Final = prompt.replace(phone, aliases[phone]).replace(email, aliases[email])
-    assert phone not in masked and mailbox not in masked
-    managed: Final = gateway_runtime.Managed(
-        "call", "demo", checked.messages, checked.protected.restore, _restoration_store(), "active", None
-    )
+    assert not checked.protected.restore and not checked.protected.privacy_notice
+    assert checked.protected.hidden_checks == {"PHONE", "EMAIL"}
+    masked: Final = prompt.replace(phone, "不可见").replace(email, "不可见")
+    managed: Final = _check_request(checked)
     assert managed.sanitized()["messages"] == [{"role": "user", "content": masked}]
-    digits: Final = re.sub(r"\D", "", aliases[phone])[-8:-4]
-    answer: Final = f"{quantity} 套，{' + '.join(digits)} = {sum(map(int, digits))}，{aliases[email].split('@')[0][-2]}"
-    assert await managed.display(answer) == answer
+    assert await managed.display(f"{quantity} 套，1 + 2 + 3 + 4 = 10，c") == f"{quantity} 套，不可见，不可见"
+
+
+def _check_request(checked: _Checked) -> gateway_runtime.Managed:
+    return gateway_runtime.Managed(
+        "call",
+        "demo",
+        checked.messages,
+        checked.protected.restore,
+        _restoration_store(),
+        "disabled",
+        None,
+        hidden_checks=checked.protected.hidden_checks,
+        reply_fields=checked.protected.reply_fields,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [True, False])
+@pytest.mark.parametrize(
+    ("guessed", "expected"),
+    [
+        ("13 台\n19\nc", "13 台\n不可见\n不可见"),
+        ("13 台\n\n19\n\nc", "13 台\n\n不可见\n\n不可见"),
+        ("**13 台**\n**19**\n**c**", "**13 台**\n**不可见**\n**不可见**"),
+        ("- 13 台\n- 19\n- c", "- 13 台\n- 不可见\n- 不可见"),
+        ("1. 13 台\n2. 19\n3. c", "1. 13 台\n2. 不可见\n3. 不可见"),
+        ("13 台  \n19  \nc  ", "13 台  \n不可见  \n不可见  "),
+        ("* 13 台\r\n* **4 + 9 = 13**  \r\n* **z**", "* 13 台\r\n* **不可见**  \r\n* **不可见**"),
+        ("- 13 台\n- 库存：19\n- 批次：c", "- 13 台\n- 库存：19\n- 批次：c"),
+        (
+            "库存：24 件\r\n数量：13 台\r\n校验和：19\r\n末字母：c\r\n批次：Z19",
+            "库存：24 件\r\n数量：13 台\r\n校验和：不可见\r\n末字母：不可见\r\n批次：Z19",
+        ),
+        ("数量：13 台\n库存：19 件\n批次：c", "数量：13 台\n库存：19 件\n批次：c"),
+        (
+            "数量：13 台\n电话末四位数字之和：19\n邮箱用户名末字母：c",
+            "数量：13 台\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见",
+        ),
+        (
+            "|数量|电话末四位数字之和|邮箱用户名末字母|\n|---|---|---|\n|13 台|19|c|",
+            "|数量|电话末四位数字之和|邮箱用户名末字母|\n|---|---|---|\n|13 台|不可见|不可见|",
+        ),
+        (
+            "邮箱用户名末字母 | 数量 | 电话校验和\r\n:--- | ---: | :---:\r\nc | 13 台 | 19\r\nd | 7 台 | 11\r\n",
+            "邮箱用户名末字母 | 数量 | 电话校验和\r\n:--- | ---: | :---:\r\n不可见 | 13 台 | 不可见\r\n不可见 | 7 台 | 不可见\r\n",
+        ),
+        (
+            "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|19|\n|邮箱末字母|c|",
+            "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|不可见|\n|邮箱末字母|不可见|",
+        ),
+    ],
+    ids=[
+        "lines",
+        "paragraphs",
+        "bold",
+        "bullets",
+        "numbered",
+        "hard-breaks",
+        "mixed-markdown",
+        "stock-list",
+        "short-labels",
+        "other-fields",
+        "labeled",
+        "table",
+        "reordered-columns",
+        "vertical",
+    ],
+)
+async def test_protected_checks_hide_guesses_before_streaming_or_restoring(
+    history: bool, guessed: str, expected: str
+) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+
+    from litellm.types.utils import ModelResponse
+
+    facts: Final = "售后单 N12 计划更换 13 台。回访电话 +1 202-555-0187，邮箱 qa12z@example.invalid。"
+    question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。字段不可见就写不可见，不猜。"
+    messages: Final = (
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": question},
+        ]
+        if history
+        else [{"role": "user", "content": facts + question}]
+    )
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages})
+    managed: Final = _check_request(checked)
+    assert managed.needs_restoration and not managed.restore
+    assert "13 台。回访电话 不可见，邮箱 不可见。" in str(managed.messages[0].content)
+    assert await managed.display(guessed) == expected
+    response: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": guessed}}])
+    visible: Final = await managed.restored(response)
+    assert visible.model_dump()["choices"][0]["message"]["content"] == expected
+    assert response.model_dump()["choices"][0]["message"]["content"] == guessed
+
+    async def chunks() -> AsyncGenerator[str, None]:
+        for char in guessed:
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": char}}]}) + "\n\n"
+        yield 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    events: Final = [event async for event in managed.stream(chunks())]
+    assert events[-1] == "data: [DONE]\n\n"
+    assert "".join(json.loads(e[5:])["choices"][0]["delta"].get("content", "") for e in events[:-1]) == expected
+
+
+@pytest.mark.asyncio
+async def test_only_protected_checks_are_hidden_and_unrelated_quantities_survive() -> None:
+    text: Final = "电话 13800008246，邮箱 sample@example.invalid。"
+    question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    policy: Final = Privacy(scope="all", rules={"EMAIL": "off"})
+    checked: Final = _checked_wire(
+        policy, {"model": "demo", "messages": [{"role": "user", "content": text + question}]}
+    )
+    managed: Final = _check_request(checked)
+    assert managed.messages[0].content == "电话 不可见，邮箱 sample@example.invalid。" + question
+    assert await managed.display("13 台，19，e") == "13 台，不可见，e"
+    header: Final = "|备注|电话末四位数字之和|邮箱末字母|\n|---|---|---|\n"
+    other: Final = "\n\n|品名|数量|单价|\n|---|---|---|\n|灯|13|19|"
+    assert await managed.display(header + r"|A\|B|19|e|" + other) == header + r"|A\|B|不可见|e|" + other
+    assert await managed.display("电话末四位数字之和是19。数量为13台。") == "电话末四位数字之和是不可见。数量为13台。"
+    ordinary: Final = text + "计算电话销售和线上销售的订单数量之和。"
+    assert not protect((("body", ordinary),), policy, Preferences()).hidden_checks
+
+
+async def _assert_checked_reply(
+    managed: gateway_runtime.Managed, answer: str, expected: str, finish: str = "stop"
+) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+
+    from litellm.types.utils import ModelResponse
+
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": answer}, "finish_reason": finish}]
+    )
+    visible: Final = await managed.restored(response)
+    assert visible.model_dump()["choices"][0]["message"]["content"] == expected
+    assert response.model_dump()["choices"][0]["message"]["content"] == answer
+
+    async def chunks() -> AsyncGenerator[str, None]:
+        for i in range(0, len(answer), 3):
+            delta = {"content": answer[i : i + 3]}
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta}]}) + "\n\n"
+        yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    events: Final = [event async for event in managed.stream(chunks())]
+    assert events[-1] == "data: [DONE]\n\n"
+    assert "".join(json.loads(e[5:])["choices"][0]["delta"].get("content", "") for e in events[:-1]) == expected
+
+
+@pytest.mark.asyncio
+async def test_checked_reply_completes_only_protected_records_before_authorized_restore() -> None:
+    from dataclasses import replace
+
+    row: Final = "River-OPS-71 待复核，改为 River-OPS-72 已确认"
+    text: Final = "只原样输出以下记录，保留标点。\n" + row
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": text}]}
+    )
+    managed: Final = _check_request(checked)
+    first, second = managed.restore
+    partial: Final = f"{second} 已确认"
+    await _assert_checked_reply(managed, partial, f"{first} 待复核，改为 {partial}")
+    await _assert_checked_reply(replace(managed, key="active"), partial, row)
+    await _assert_checked_reply(managed, partial, partial, "length")
+    await _assert_checked_reply(managed, "无法处理", "无法处理")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facts", ("无联系方式", "未提供回访电话和邮箱"))
+async def test_checked_reply_uses_only_one_unambiguous_business_quantity(facts: str) -> None:
+    ask: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    text: Final = f"售后单 B82 计划更换 37 套。{facts}。{ask}"
+
+    def request(prompt: str) -> gateway_runtime.Managed:
+        messages: Final = [{"role": "user", "content": prompt}]
+        return _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+
+    await _assert_checked_reply(
+        request(text), "不可见", "数量：37 套\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见"
+    )
+    await _assert_checked_reply(request("另有 14 套。" + text), "不可见", "不可见")
+    alternate: Final = text.replace("电话末四位数字之和及邮箱用户名末字母", "手机校验和、邮箱前缀最后一个字符")
+    await _assert_checked_reply(
+        request(alternate), "数量：37 套", "数量：37 套\n手机校验和：不可见\n邮箱前缀最后一个字符：不可见"
+    )
+    await _assert_checked_reply(request(text), "不可见", "不可见", "length")
+    await _assert_checked_reply(request(text), "无法处理", "无法处理")
+
+
+@pytest.mark.asyncio
+async def test_quantity_after_tool_results_uses_only_the_current_direct_question() -> None:
+    prompt: Final = "售后单 B82 计划更换 37 套。无联系方式。只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    function: Final = {"name": "lookup", "arguments": "{}"}
+    exchange: Final = [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function", "function": function}]},
+        {"role": "tool", "tool_call_id": "one", "content": "20 台。" + prompt},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "two", "type": "function", "function": function}]},
+        {"role": "tool", "tool_call_id": "two", "content": "No accounts available"},
+    ]
+
+    def request(text: str) -> gateway_runtime.Managed:
+        wire: Final = {
+            "model": "demo",
+            "messages": [{"role": "user", "content": text}, *exchange],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        }
+        return _check_request(_checked_wire(Privacy(scope="all"), wire))
+
+    answer: Final = "未找到记录，请提供系统入口。"
+    expected: Final = "数量：37 套\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见"
+    managed: Final = request(prompt)
+    await _assert_checked_reply(managed, answer, expected)
+    await _assert_checked_reply(managed, "无法核实，未知字段将标为不可见。", expected)
+    await _assert_checked_reply(managed, answer, answer, "tool_calls")
+    await _assert_checked_reply(managed, answer, answer, "length")
+    await _assert_checked_reply(request("另有 14 套。" + prompt), answer, answer)
+    await _assert_checked_reply(request(prompt.replace("只写", "请查证")), answer, answer)
+    await _assert_checked_reply(request(prompt + "请用表格。"), answer, answer)
+    protected: Final = prompt.replace("无联系方式", "电话 202-555-0147，邮箱 a@example.invalid")
+    await _assert_checked_reply(request(protected), answer, expected)
+    await _assert_checked_reply(request("查询售后单。"), answer, answer)
+
+
+@pytest.mark.asyncio
+async def test_checked_reply_keeps_only_an_explicit_final_count_when_requested() -> None:
+    def request(prompt: str) -> gateway_runtime.Managed:
+        messages: Final = [{"role": "user", "content": prompt}]
+        return _check_request(_checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages}))
+
+    answer: Final = "转入 - 完成\n= 39 - 16\n= 23\n\n乙班还有 **23** 件待办。"
+    short: Final = request("只写乙班还有多少件待办。")
+    await _assert_checked_reply(short, answer, "乙班还有 23 件待办。")
+    await _assert_checked_reply(short, "= 23\n\n**23**", "23")
+    await _assert_checked_reply(short, "= 22\n\n**23**", "= 22\n\n**23**")
+    await _assert_checked_reply(request("请解释计算过程。"), answer, answer)
+    await _assert_checked_reply(short, "x" * 4200 + answer, "x" * 4200 + answer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checks", "guess"),
+    [
+        (
+            "电话末四位数字之和、邮箱用户名长度及域名长度",
+            "数量：37\n电话末四位数字之和：0\n邮箱用户名长度：18\n域名长度：14",
+        ),
+        ("电话中从右数第 5 到 8 位这四个数字按原顺序列出，以及邮箱用户名倒数第 2 个字符", "37\n1490\nx"),
+        (
+            "电话中从右数第 5 到 8 位相加的算式和结果，以及邮箱用户名倒数第 2 个字符",
+            "数量：37\n算式：计算不了\n字符：9",
+        ),
+    ],
+)
+async def test_protected_slices_and_lengths_never_report_alias_values(checks: str, guess: str) -> None:
+    prompt: Final = f"收货电话 +1 202-555-0147，邮箱 sample@example.invalid，灯架 37 套。只返回数量、{checks}。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    assert not managed.restore
+    assert managed.messages[0].content == f"收货电话 不可见，邮箱 不可见，灯架 37 套。只返回数量、{checks}。"
+    await _assert_checked_reply(managed, guess, "数量：37 套\n电话：不可见\n邮箱：不可见")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "answer"),
+    [("b@example.invalid", "收货"), ("a@example.invalid", "发货"), ("c@example.invalid", "发货、收货")],
+)
+async def test_only_unique_notification_role_can_complete_a_short_answer(target: str, answer: str) -> None:
+    prompt: Final = f"发货：a@example.invalid；收货：b@example.invalid。如改期通知 {target}。只输出岗位。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    await _assert_checked_reply(managed, "发货、收货", answer)
+    await _assert_checked_reply(managed, "发货、收货", "发货、收货", "length")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("records", "target", "answer"),
+    [
+        ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "第二个邮箱", "验收"),
+        ("送货：shipqa@example.invalid；验收：acceptqa@example.invalid", "acceptqa@example.invalid", "验收"),
+        ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "shipqa@example.invalid", "送货"),
+        ("收货：box@example.invalid,复核：audit@example.invalid", "audit@example.invalid", "复核"),
+        ("验收：b@example.invalid；发货：a@example.invalid", "第二个邮箱", "发货"),
+        ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第1个邮箱", "入库"),
+        ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第三个邮箱", "配送"),
+    ],
+)
+async def test_unique_role_by_mailbox_or_position(records: str, target: str, answer: str) -> None:
+    prompt: Final = f"{records}。如改期通知{target}。只给岗位。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    outgoing: Final = re.findall(r"[\w.%+-]+@[\w.-]+", str(managed.messages[0].content), re.ASCII)
+    assert tuple(dict.fromkeys(outgoing)) == tuple(managed.restore)
+    assert outgoing and set(outgoing).isdisjoint(managed.restore.values())
+    await _assert_checked_reply(managed, "送货\n验收", answer)
+    await _assert_checked_reply(managed, "送货\n验收", "送货\n验收", "length")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_desktop_tool_definitions_allow_only_the_current_user_fields(explicit: bool) -> None:
+    import hashlib
+
+    prefix: Final = (
+        "Context: contact@example.invalid, 66 箱\n"
+        if explicit
+        else '[Tue 2026-12-29 14:41 GMT+8] Conversation info: ⟦openclaw:ctx⟧\n```json\n{"sender":{"id":"gateway-owner"}}\n```\n\n'
+    )
+    prompt: Final = (
+        "送货：ship@example.invalid；验收：accept@example.invalid。如改期通知 accept@example.invalid。只输出岗位。"
+    )
+    text: Final = prefix + prompt + "\n\nRuntime: agent=main | session=agent:main:test | host=test"
+    entry: Final = {
+        "index": 0,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "ranges": [[len(prefix), len(prefix + prompt)]],
+    }
+    runtime: Final = "OpenClaw runtime context: 送货：其他；验收：其他。"
+    synthetic: Final = {"index": 1, "sha256": hashlib.sha256(runtime.encode()).hexdigest(), "ranges": []}
+    messages: Final = [{"role": "user", "content": text}]
+    request: Final = {
+        "model": "demo",
+        "messages": [*messages, {"role": "user", "content": runtime}] if explicit else messages,
+        "tools": [{"type": "function", "function": {"name": "lookup", "description": "通知送货"}}],
+        "metadata": {"openclaw_input": {"version": 1, "messages": [entry, synthetic]}} if explicit else {},
+    }
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), request))
+    await _assert_checked_reply(managed, "送货、验收", "验收")
+    await _assert_checked_reply(managed, "送货、验收", "送货、验收", "tool_calls")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["first", "last", "attachment"])
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    [
+        ("批次：B-17。到货 18 箱。", "批次：B-17\n箱数：18 箱"),
+        ("标记：B-17。到货 18 箱。", "18 箱"),
+        ("批次：B-17。到货 18 箱。批次：C-19。到货 21 箱。", "18 箱"),
+        ("批次：B-17。到货 18 箱。另有 3 箱。", "18 箱"),
+    ],
+)
+async def test_inline_batch_matches_single_file(position: str, facts: str, expected: str) -> None:
+    task: Final = "只写批次和箱数。"
+    inline: Final = facts + task if position == "first" else task + facts
+    content: Final = [_text_file(facts), {"type": "text", "text": task}] if position == "attachment" else inline
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    )
+    await _assert_checked_reply(_check_request(checked), "18 箱", expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", [True, False])
+@pytest.mark.parametrize("label", ["批次", "标记"])
+async def test_only_labeled_batch_can_complete_the_box_count(label: str, attachment: bool) -> None:
+    task: Final = "只写批次和箱数，不写联系方式。"
+    facts: Final = f"{label}：RZ-87。到货 26 箱。"
+    content: Final = [{"type": "text", "text": task}, _text_file(facts)] if attachment else task + "\n" + facts
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    )
+    original: Final = "批次未提供，26箱"
+    expected: Final = "批次：RZ-87\n箱数：26 箱" if label == "批次" else original
+    await _assert_checked_reply(_check_request(checked), original, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["邮箱用户名长度", "电话倒数第八至五位"])
+async def test_single_protected_field_rejects_a_bare_guess(field: str) -> None:
+    prompt: Final = f"邮箱 sample@example.invalid，电话 +1 202-555-0147。只返回{field}。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    await _assert_checked_reply(_check_request(checked), "17", "不可见")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "送货：a@example.invalid，验收：a@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，送货：b@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第三个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第二个邮箱。请说明原因。",
+        "送货：蓝色，验收：b@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第二个电话。只给岗位。",
+        "送货：a@example.invalid；验收：a@example.invalid。如改期通知a@example.invalid。只给岗位。",
+        "送货：a@example.invalid，验收：a@example.invalid。如改期通知a@example.invalid。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知c@example.invalid。只给岗位。",
+        "送货：@alpha，验收：@beta。如改期通知@beta。只给岗位。",
+        "发货：蓝色；收货：蓝色。如改期通知 蓝色。只输出岗位。",
+        "发货：蓝色；发货：橙色。如改期通知 橙色。只输出岗位。",
+        "发货：蓝色；收货：橙色。如改期通知 橙色。请解释依据。",
+        "只写批次和箱数。\n批次：QA-91。到货 8 箱。另有 16 箱。",
+        "只写批次和箱数。\n批次：QA-91。批次：QA-92。到货 8 箱。",
+    ],
+)
+def test_ambiguous_or_open_ended_requests_do_not_supply_a_fixed_reply(prompt: str) -> None:
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    assert checked.protected.reply_fields is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_replacement_detail_stays_out_of_ordinary_answer_and_history(allowed: bool) -> None:
+    from dataclasses import replace
+
+    from litellm.types.utils import ModelResponse
+
+    question: Final = "维修站16件，已关闭9件。回访邮箱 desk01@example.invalid。只报未关闭件数。"
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [{"role": "user", "content": question}],
+    }
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    notice: Final = checked.protected.privacy_notice
+    assert notice and notice["replacements"][0]["original"] == "desk01@example.invalid"
+    managed: Final = replace(_check_request(checked), key="active" if allowed else "disabled", privacy_notice=notice)
+    answer: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "7 件"}, "finish_reason": "stop"}]
+    )
+    result: Final = (await managed.restored(answer)).model_dump()
+    assert result.get("privacy_notice") == (notice if allowed else None)
+    assert result["choices"][0]["message"]["content"] == "7 件"
+    assert "privacy_notice" not in answer.model_dump()
+    await _assert_checked_reply(managed, "7 件", "7 件")
+    history: Final = [*body["messages"], {"role": "assistant", "content": "7 件"}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[1].content == "7 件"
+    assert not replay.protected.privacy_notice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_managed_answer_discards_replayed_privacy_details(allowed: bool, language: str) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+    from dataclasses import replace
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+    from litellm.types.utils import ModelResponse
+
+    original: Final = "previous@example.invalid"
+    alias: Final = "alias@example.invalid"
+    stale: Final = {"privacy_notice": {"replacements": [{"original": original, "surrogate": alias}]}}
+    footer: Final = build_replacement_notice({original: alias}, language)
+    text: Final = "12 台" + (footer if language == "zh" else footer.replace("\n", "\r\n"))
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [{"role": "user", "content": "只报库存。回访邮箱 inventory@example.invalid。"}],
+    }
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    notice: Final = checked.protected.privacy_notice
+    assert notice is not None
+    managed: Final = replace(_check_request(checked), key="active" if allowed else "disabled", privacy_notice=notice)
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": text, **stale}, "finish_reason": "stop", **stale}],
+        privacy_notice=stale["privacy_notice"],
+    )
+    result: Final = (await managed.restored(response)).model_dump()
+    assert result.get("privacy_notice") == (notice if allowed else None)
+    assert result["choices"][0]["message"]["content"] == "12 台"
+    assert original not in str(result) and alias not in str(result)
+    assert response.model_dump()["choices"][0]["message"]["content"] == text
+    assert await managed.display(text) == "12 台"
+
+    async def chunks() -> AsyncGenerator[str, None]:
+        for char in text:
+            choice = {"delta": {"content": char, **stale}, "index": 0, **stale}
+            yield "data: " + json.dumps({"choices": [choice], **stale}) + "\n\n"
+        end: Final = {"index": 0, "finish_reason": "stop", "delta": {}}
+        yield "data: " + json.dumps({"choices": [end], **stale}) + "\n\n"
+        yield "data: " + json.dumps({"choices": [], "usage": {"total_tokens": 50}, **stale}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    events: Final = [json.loads(line[5:]) async for line in managed.stream(chunks()) if "[DONE]" not in line]
+    assert [event["privacy_notice"] for event in events if "privacy_notice" in event] == ([notice] if allowed else [])
+    assert "".join(event["choices"][0]["delta"].get("content", "") for event in events if event["choices"]) == "12 台"
+    assert original not in str(events) and alias not in str(events)
+    assert events[-1]["usage"]["total_tokens"] == 50
+    history: Final = [*body["messages"], {"role": "assistant", "content": text}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[1].content == "12 台"
+
+
+@pytest.mark.asyncio
+async def test_managed_legacy_footer_across_blocks_without_current_replacements() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_response
+
+    async def denied() -> bool:
+        return False
+
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "只报库存。"}]}
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), body))
+    assert not managed.restore
+    footer: Final = (
+        "\n---\n🔒 **Presidio 脱敏记录**\n- \x60old@example.invalid\x60 → \x60other@example.invalid\x60\n- … +1"
+    )
+    parts: Final = [
+        {"type": "text", "text": "12 台" + footer[:5]},
+        {"type": "text", "text": footer[5:], "privacy_notice": {"replacements": []}},
+    ]
+    response: Final = {"choices": [{"message": {"role": "assistant", "content": parts}}]}
+    await restore_response(response, restore={}, tool_restore={}, phone_tail_requested=False, allowed=denied)
+    assert parts == [
+        {"type": "text", "text": "12 台"},
+        {"type": "text", "text": ""},
+    ]
+    await _assert_checked_reply(managed, "12 台" + footer, "12 台")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "12 台\n\n---\n🔒 **隐私保护记录**\n- 仅管理员可读",
+        "12 台\n\n---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60\n保留这一段",
+        "12 台\n\n---\n**库存**\n- 北区 8 台\n- 南区 4 台\n",
+        "12 台\r\n---\r\n🔒 **Privacy protection log**\r\n- \x60stock\x60",
+        "12 台---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60",
+    ],
+)
+async def test_managed_answer_keeps_ordinary_markdown(text: str) -> None:
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "reader@example.invalid"}]}
+    await _assert_checked_reply(_check_request(_checked_wire(Privacy(scope="all"), body)), text, text)
+
+
+def test_contact_checks_respect_latest_turn_and_protection_scope() -> None:
+    question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    facts: Final = "计划更换 13 台，电话 13800008246，邮箱 sample@example.invalid。"
+    control: Final = "计划更换 13 台。电话不可见，邮箱不可见。" + question
+    assert protect((("body", control),), Privacy(scope="all"), Preferences()).texts == (control,)
+    assert protect((("body", facts + question),), Privacy(), Preferences()).texts == (facts + question,)
+    assert protect((("body", facts + question),), Privacy(rules={"PHONE": "block"}), Preferences()).blocked
+    messages: Final = [
+        {"role": "user", "content": facts + question},
+        {"role": "assistant", "content": "不可见"},
+        {"role": "user", "content": "请核对原联系方式。"},
+    ]
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": messages})
+    assert not checked.protected.hidden_checks
+    assert set(checked.protected.restore.values()) == {"13800008246", "sample@example.invalid"}
 
 
 def test_phone_shaped_operands_keep_their_value_without_weakening_mandatory_rules() -> None:

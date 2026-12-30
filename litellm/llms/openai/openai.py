@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
+from litellm.llms.openai.chat_attempts import chat_post
 from litellm.llms.openai.embedding_response import embedding_response_dict
 from litellm.types.utils import (
     EmbeddingResponse,
@@ -713,16 +714,17 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         start_time: Final = time.time()
         try:
             body, options = _request_without_sdk_transform(data, timeout)
-            raw_response = _raw_chat_response(
-                await openai_aclient.post(
-                    "/chat/completions",
-                    body=body,
-                    cast_to=ChatCompletion,
-                    options=options,
-                    stream=bool(data.get("stream")),
-                    stream_cls=_async_chat_stream_cls(openai_aclient),
+            with chat_post(getattr(logging_obj, "litellm_call_id", None)):
+                raw_response = _raw_chat_response(
+                    await openai_aclient.post(
+                        "/chat/completions",
+                        body=body,
+                        cast_to=ChatCompletion,
+                        options=options,
+                        stream=bool(data.get("stream")),
+                        stream_cls=_async_chat_stream_cls(openai_aclient),
+                    )
                 )
-            )
             end_time = time.time()
 
             if hasattr(raw_response, "headers"):

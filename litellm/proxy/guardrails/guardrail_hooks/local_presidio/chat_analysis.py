@@ -44,6 +44,7 @@ class ScanContext:
     trusted: frozenset[int] = frozenset()
     instructions: frozenset[int] = frozenset()
     dialogue: frozenset[int] = frozenset()
+    completed_tool_turns: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
     input_ranges: Mapping[int, InputRanges] = field(default_factory=dict[int, InputRanges])
     notice_users: frozenset[int] = frozenset()

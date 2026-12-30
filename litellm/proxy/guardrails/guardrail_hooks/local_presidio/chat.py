@@ -382,6 +382,7 @@ def protect_chat(
         trusted=frozenset(trusted),
         instructions=instructions,
         dialogue=dialogue,
+        completed_tool_turns=frozenset(i for i in dialogue if messages[i].tool_calls),
         users=users,
         input_ranges=input_ranges,
         notice_users=frozenset() if summary else notice_users | notice_images,
