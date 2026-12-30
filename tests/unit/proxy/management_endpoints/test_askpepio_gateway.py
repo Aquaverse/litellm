@@ -1417,6 +1417,7 @@ def _admission_store(
     *,
     optional_privacy: bool = False,
     fault: str | None = None,
+    stored: Mapping[str, object] | None = None,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -1452,6 +1453,7 @@ def _admission_store(
                 }
             ]
         },
+        **(stored or {}),
     }
 
     from prisma.errors import RawQueryError, TransactionExpiredError
@@ -1492,7 +1494,7 @@ def _admission_store(
 
             assert args[0] == args[6] and args[9] == 0
             reason: Final = "managed_admission_busy" if fault == "busy" else "privacy_detector_unavailable"
-            assert json.loads(str(args[11])) == {"reason": reason}
+            assert json.loads(str(args[11])) == {"reason": "invalid_privacy_settings" if stored else reason}
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
@@ -1517,6 +1519,47 @@ def _admission_store(
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"privacy": {"scope": "invalid@example.invalid"}},
+        {"privacy": {"members": {"alice": {"rules": {"EMAIL": "invalid@example.invalid"}}}}},
+        {"preferences": {"body_opt_in": "invalid@example.invalid"}},
+        {"privacy": ["invalid@example.invalid"]},
+        {"preferences": "invalid@example.invalid"},
+        {"preferences": None},
+    ],
+    ids=["scope", "member-rule", "preference", "policy-array", "preference-string", "preference-null"],
+)
+async def test_invalid_stored_privacy_settings_deny_without_reservation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stored: Mapping[str, object]
+) -> None:
+    from fastapi import Request
+
+    events: Final[list[str]] = []  # mutable-ok: observe the only ledger write for this request
+    store: Final = _admission_store(None, events, monkeypatch, stored=stored)
+    monkeypatch.setattr(gateway_runtime, "runtime_store", lambda: store)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    auth: Final = UserAPIKeyAuth(org_id="org", api_key="bound", metadata={"askpepio_instance_id": "pc"})
+    raw: Final = (
+        b'{"model":"demo","metadata":{"pii_replace":false},'
+        b'"messages":[{"role":"user","content":"user@example.invalid"}]}'
+    )
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw}
+
+    request: Final = Request({"type": "http", "headers": [(b"x-askpepio-context", b"context")]}, receive)
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.prepare(request, auth)
+    assert (error.value.status_code, error.value.detail) == (403, "invalid_privacy_settings")
+    assert error.value.headers and error.value.headers["X-Request-ID"]
+    assert events == [f"denied:{error.value.headers['X-Request-ID']}"]
+    assert gateway_runtime.current(request) is None
+    assert "@example.invalid" not in caplog.text
 
 
 @pytest.mark.asyncio
