@@ -9,6 +9,8 @@ import { useTranslation } from "react-i18next";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ParsedMessage } from "./prettyMessagesTypes";
 import { SimpleMessageBlock } from "./SimpleMessageBlock";
+import { CollapsibleMessage } from "./CollapsibleMessage";
+import { isRuntimeContext, runtimeContextLabel } from "./inputMessages";
 
 interface HistoryTreeProps {
   messages: ParsedMessage[];
@@ -36,15 +38,19 @@ export function HistoryTree({ messages }: HistoryTreeProps) {
       </CollapsibleTrigger>
 
       <CollapsibleContent keepMounted className="mt-1 border-l border-border pl-4">
-        {messages.map((msg, index) => (
-          <SimpleMessageBlock
-            key={index}
-            label={msg.role.toUpperCase()}
-            content={msg.content}
-            toolCalls={msg.toolCalls}
-            isCompact={true}
-          />
-        ))}
+        {messages.map((msg, index) =>
+          isRuntimeContext(msg) ? (
+            <CollapsibleMessage key={index} label={runtimeContextLabel} content={msg.content} />
+          ) : (
+            <SimpleMessageBlock
+              key={index}
+              label={msg.role.toUpperCase()}
+              content={msg.content}
+              toolCalls={msg.toolCalls}
+              isCompact={true}
+            />
+          ),
+        )}
       </CollapsibleContent>
     </Collapsible>
   );

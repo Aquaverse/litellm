@@ -11,6 +11,7 @@ import { SectionHeader } from "./SectionHeader";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { HistoryTree } from "./HistoryTree";
 import { SimpleMessageBlock } from "./SimpleMessageBlock";
+import { groupInputMessages, runtimeContextLabel } from "./inputMessages";
 
 interface InputCardProps {
   messages: ParsedMessage[];
@@ -26,14 +27,10 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
     return null;
   }
 
-  // Separate system, history, and last message
-  const systemMessage = messages.find((m) => m.role === "system");
-  const nonSystemMessages = messages.filter((m) => m.role !== "system");
-  const lastMessage = nonSystemMessages.length > 0 ? nonSystemMessages[nonSystemMessages.length - 1] : null;
-  const historyMessages = nonSystemMessages.slice(0, -1);
+  const { system, history, current, contexts } = groupInputMessages(messages);
 
   const handleCopy = () => {
-    const content = lastMessage?.content || "";
+    const content = current?.content || "";
     void copyToClipboard(content, t("logs.detail.inputCard.copied"));
   };
 
@@ -49,33 +46,27 @@ export function InputCard({ messages, promptTokens, inputCost }: InputCardProps)
         onToggleCollapse={() => setIsCollapsed(!isCollapsed)}
       />
 
-      {/* Content */}
-      <div
-        className="overflow-hidden transition-[max-height,opacity] duration-300 ease-[ease-out]"
-        style={{ maxHeight: isCollapsed ? "0px" : "10000px", opacity: isCollapsed ? 0 : 1 }}
-      >
-        <div className="px-4 py-3">
-          {/* System Message - Collapsible with arrow */}
-          {systemMessage && (
-            <CollapsibleMessage
-              label={systemMessage.role.toUpperCase()}
-              content={systemMessage.content}
-              defaultExpanded={!!(systemMessage.content && systemMessage.content.length < 200)}
-            />
-          )}
-
-          {/* History - Tree style, collapsed by default */}
-          {historyMessages.length > 0 && <HistoryTree messages={historyMessages} />}
-
-          {/* Last User Message - Always visible */}
-          {lastMessage && (
-            <SimpleMessageBlock
-              label={lastMessage.role.toUpperCase()}
-              content={lastMessage.content}
-              toolCalls={lastMessage.toolCalls}
-            />
-          )}
-        </div>
+      <div hidden={isCollapsed} className="px-4 py-3">
+        {system && (
+          <CollapsibleMessage
+            label={system.role.toUpperCase()}
+            content={system.content}
+            defaultExpanded={system.content.length < 200}
+          />
+        )}
+        <HistoryTree messages={history} />
+        {current && (
+          <SimpleMessageBlock
+            label={current.role.toUpperCase()}
+            content={current.content}
+            toolCalls={current.toolCalls}
+          />
+        )}
+        {contexts.map((context, index) => (
+          <div key={index} className="mt-2">
+            <CollapsibleMessage label={runtimeContextLabel} content={context.content} />
+          </div>
+        ))}
       </div>
     </div>
   );
