@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from itertools import chain, groupby, islice
 from types import MappingProxyType
@@ -24,7 +24,14 @@ from litellm.rust_bridge import _rust
 
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
-from .attachment_vision import Page, ocr_credentials, prepare_pages, restrict_external
+from .attachment_vision import (
+    Page,
+    is_ocr_footer,
+    ocr_credential_labels,
+    ocr_credentials,
+    prepare_pages,
+    restrict_external,
+)
 from .business_context import is_generic_unit
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
 from .config import LocalPresidioConfig
@@ -916,7 +923,7 @@ def _trim_address_at_record(text: str, item: Match) -> Match:
             return item
         if item.end > heading.end() and not is_generic_unit(text, heading.end(), item.end):
             return item
-    else:
+    elif not is_generic_unit(text, split + 1, item.end):
         label: Final = _RECORD_LINE.match(text, split + 1)
         if not label or label.end() != item.end:
             return item
@@ -942,13 +949,14 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
     return item
 
 
+def _operational_role(text: str, item: Match) -> bool:
+    candidate: Final = item.category in {"ORGANIZATION", "PERSON"} or (item.category == "ADDRESS" and item.preferred)
+    return candidate and item.action == "replace" and is_generic_unit(text, item.start, item.end)
+
+
 def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
     for item in extra:
-        if (
-            item.action == "replace"
-            and item.category in {"ORGANIZATION", "PERSON"}
-            and is_generic_unit(text, item.start, item.end)
-        ):
+        if _operational_role(text, item):
             continue
         candidate = _organization_field(text, item, policy)
         if candidate is None or _short_record_code(text, candidate):
@@ -1015,6 +1023,26 @@ def _visual_matches(text: str, policy: Privacy, spans: tuple[SpanTuple, ...], en
                     yield Match(start, end, category, category, action)
 
 
+def _ocr_value(match: Match, labels: Mapping[int, DetectedEntity]) -> Match:
+    # The legacy secret pattern can cover a field whose value was also matched separately.
+    if match.category == "SECRET" and match.action == "mask":
+        value: Final = labels.get(match.start)
+        if value and value.start < match.end <= value.end:
+            return replace(match, start=value.start)
+    return match
+
+
+def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
+    if match.action != "replace" or match.category not in {"PERSON", "ADDRESS"}:
+        return False
+    address: Final = match.category == "ADDRESS"
+    if is_ocr_layout_label(text, match.start, match.end, address=address):
+        return True
+    if not address or not match.preferred or not local:
+        return False
+    return local.category == "ADDRESS" and is_ocr_footer(text, local.end, match.end)
+
+
 def _scan(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1046,8 +1074,15 @@ def _scan(
         for text, enabled, windows, files in dict.fromkeys(match_keys)
     }
 
+    labels: Final = {
+        i: ocr_credential_labels(parts[i][1], items) for i in context.ocr_fields if (items := secrets.get(parts[i][1]))
+    }
+
     local: Final = tuple(
-        (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
+        (
+            *(_ocr_value(match, labels[i]) if i in labels else match for match in matches_by_key[key]),
+            *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]),
+        )
         for i, key in enumerate(match_keys)
     )
     if (
@@ -1062,13 +1097,14 @@ def _scan(
     def segments(index: int, text: str, enabled: bool) -> tuple[tuple[int, str], ...]:
         if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
-        if index not in model_ranges:
+        if index not in model_ranges and not labels.get(index):
             return ((0, text),)
-        windows: Final = model_ranges[index]
+        windows: Final = model_ranges.get(index, ((0, len(text)),))
         if not windows:
             return ()
-        # Isolate credentials before slicing so removing a field label cannot expose its value.
-        sample: Final = _sample(text, secrets[text])
+        # Hide the label too. A blanked password can otherwise make the analyzer read the next row as its value.
+        fields_to_hide: Final = tuple(replace(item, start=s) for s, item in labels.get(index, {}).items())
+        sample: Final = _sample(text, (*secrets[text], *fields_to_hide))
         return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
 
     fields: Final = tuple(segments(i, text, enabled) for i, (text, enabled, _) in enumerate(keys))
@@ -1109,18 +1145,14 @@ def _scan(
         contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
         ends: Final = frozenset(m.end for m in contacts.values())
         text: Final = parts[index][1]
+
         extra: Final = (
             m
             for m in detected(index)
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
-            and not (
-                index in context.ocr_fields
-                and m.category == "PERSON"
-                and m.action == "replace"
-                and is_ocr_layout_label(text, m.start, m.end)
-            )
+            and not (index in context.ocr_fields and _ocr_layout_match(text, m, contacts.get(m.start)))
             and not (m.action == "replace" and _covers_contact_list(parts[index][1], m, contacts, ends))
             and (
                 index not in ranges

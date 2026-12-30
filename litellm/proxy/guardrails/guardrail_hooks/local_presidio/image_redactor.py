@@ -16,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from functools import lru_cache
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
 
@@ -30,6 +30,9 @@ from .lexicons import BASE_ZH_PERSON_EXCLUDED_WORDS, normalize_name
 from .models import BoundingBox, ImageJob, OcrBackendProtocol, OcrLine, OcrWordBox, ReplacementEdit, TextSegment
 from .person_rules import is_plausible_chinese_name
 from .recognizers import rapidocr_languages
+
+if TYPE_CHECKING:
+    from .vision_pixels import Row
 
 TEXT_PART_TYPES: Final[tuple[str, ...]] = ("text", "input_text")
 IMAGE_PART_TYPES: Final[tuple[str, ...]] = ("image_url", "input_image")
@@ -247,10 +250,13 @@ class _NumpyModule(Protocol):
     def array(self, obj: object) -> object: ...
 
 
+_LineRow: TypeAlias = tuple[Sequence[Sequence[float]], object, object]
+
+
 class _RapidOcrV1Engine(Protocol):
     def __call__(
-        self, img: object
-    ) -> tuple[Sequence[tuple[Sequence[Sequence[float]], object, object]] | None, object]: ...
+        self, img: object, *, return_word_box: bool = False
+    ) -> tuple[Sequence[Row | _LineRow] | None, object]: ...
 
 
 class _RapidOcrV1Module(Protocol):
@@ -290,6 +296,44 @@ def _ocr_line_from_quad(quad: Sequence[Sequence[float]], raw_text: object) -> Oc
     return OcrLine(text, ((0, len(text), (min(xs), min(ys), max(xs), max(ys))),))
 
 
+_MIXED_FIELD: Final = re.compile(r"(?:[\u4e00-\u9fff][ \t]*){1,12}([：:＝=])[ \t]*([a-zA-Z0-9][^：:＝=\s]*)")
+
+
+def _field_line(row: Row | _LineRow) -> OcrLine | None:
+    if len(row) == 3:
+        return _ocr_line_from_quad(row[0], row[1])
+    quad, text, _, boxes, chars, _ = row
+    line: Final = _ocr_line_from_quad(quad, text)
+    field: Final = _MIXED_FIELD.fullmatch(text)
+    if not line or not field or not boxes:
+        return line
+    if not chars or len(chars) != len(boxes) or len(chars) != len(text):
+        return line
+    if "".join(chars) != text or not all(boxes):
+        return line
+    # Preserve the whole value, including OCR margins. Equal character widths cut into full-width labels.
+    x0, y0, x1, y1 = line.words[0][2]
+    start: Final = field.start(2)
+    separator: Final = boxes[field.start(1)]
+    middle: Final = sum(x for x, _ in separator) / len(separator)
+    boundary: Final = min(middle, min(min(point[0] for point in box) for box in boxes[start:]))
+    if not x0 < boundary < x1:
+        return line
+    return OcrLine(
+        text,
+        ((0, start, (x0, y0, boundary, y1)), (start, len(text), (boundary, y0, x1, y1))),
+    )
+
+
+def _rapidocr_rows(engine: _RapidOcrV1Engine, image: object) -> Sequence[Row | _LineRow]:
+    try:
+        return engine(image, return_word_box=True)[0] or ()
+    except TypeError as exc:
+        if "return_word_box" not in str(exc):
+            raise
+        return engine(image)[0] or ()
+
+
 def _build_rapidocr_backend() -> OcrBackendProtocol:
     np_mod: Final = require_attributes(importlib.import_module("numpy"), _NumpyModule, "array")
     try:
@@ -325,10 +369,9 @@ def _build_rapidocr_backend() -> OcrBackendProtocol:
         engine_v1: Final = v1_mod.RapidOCR()
 
         def run_v1(image: object) -> Sequence[OcrLine]:
-            result, _ = engine_v1(np_mod.array(image))
             lines: Final[list[OcrLine]] = []  # mutable-ok: collects OCR lines
-            for box, raw_text, _score in result or ():
-                line = _ocr_line_from_quad(box, raw_text)
+            for row in _rapidocr_rows(engine_v1, np_mod.array(image)):
+                line = _field_line(row)
                 if line is not None:
                     lines.append(line)
             return tuple(lines)

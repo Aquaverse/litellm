@@ -234,6 +234,8 @@ def test_field_context_short_codes_respect_mandatory_actions() -> None:
     (
         ("北京市海淀区清河路12号", "\n", "K5Z：调度组登记车辆 40 台。", "K5Z"),
         ("上海市浦东新区测试路5号", "\r\n", "V62：维修部登记工单 8 件。", "V62：维修"),
+        ("安徽省合肥市示例路3号", "\n", "仓库登记配件 29 份。", "仓"),
+        ("四川省成都市示例街7号", "\n", "维修站核对工单 24 件。", "维修站"),
         ("218 Example Way, Demo City, NY 10001", "\n", "T18B: The depot processed 16 shipments.", "T18B"),
         ("北京市朝阳区东路36号", "\n", "批次：P-14", "批次：P-14"),
     ),
@@ -260,7 +262,15 @@ def test_field_context_keeps_heading_suffix_mistaken_for_organization(part: priv
 
 @pytest.mark.parametrize(
     "continuation",
-    ("套房 M7Y", "标记 M7Y室", "M7Y：北门，卸货区 12 号", "M7Y: Apt 3", "M7Y：公司地址。已处理 19 件。"),
+    (
+        "套房 M7Y",
+        "标记 M7Y室",
+        "M7Y：北门，卸货区 12 号",
+        "M7Y: Apt 3",
+        "M7Y：公司地址。已处理 19 件。",
+        "仓库三号楼 502 室",
+        "售后部办公楼",
+    ),
 )
 def test_field_context_preserves_genuine_address_continuations(continuation: str) -> None:
     street: Final = f"北京市海淀区清河路38号\n{continuation}"
@@ -345,6 +355,8 @@ def test_field_context_aligns_partial_organization_hits_to_repeated_team_fields(
     (
         ("ORGANIZATION", "交班记录。\n财务部复核报销单 18 份。", "务部"),
         ("ORGANIZATION", "质检站登记样本 20 份。", "质检站"),
+        ("STREET_ADDRESS", "物料清单。\n质检站登记样本 17 份。", "检站"),
+        ("STREET_ADDRESS", "交接记录。\n资料室复核档案 8 份。", "资料室"),
         ("ORGANIZATION", "The procurement team received 19 requests.", "procurement team"),
         ("ORGANIZATION", "The shipping desk has logged six deliveries.", "shipping desk"),
         ("PERSON", "夜间任务的负责人是 afternoon shift。", "after"),
@@ -383,6 +395,14 @@ def test_operational_roles_keep_matching_names_elsewhere_and_mandatory_actions()
     block: Final = Privacy(rules={"ORGANIZATION": "block"})
     assert _analyze_entities("ORGANIZATION", source, (team,), mask).texts == (source.replace(team, "[REDACTED]", 1),)
     assert _analyze_entities("ORGANIZATION", source, (team,), block).blocked
+
+
+def test_operational_roles_keep_partial_address_evidence_for_check_in_locations() -> None:
+    address: Final = "示例路18号\n仓库"
+    source: Final = f"收货地址：{address}登记处，三号窗口。"
+    protected: Final = _analyze_entities("STREET_ADDRESS", source, (address,), Privacy(scope="all"))
+    assert tuple(protected.restore.values()) == (address,)
+    assert restore_sensitive_text(protected.texts[0], protected.restore) == source
 
 
 def test_operational_roles_respect_reserved_terms_and_person_masks() -> None:

@@ -882,3 +882,93 @@ def test_ocr_label_does_not_consume_next_form_field(field: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
 
     assert not ocr_credentials("密 码：\n" + field + "sample")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "candidate", "suffix", "retained"),
+    [
+        ("会场：", "青竹厅", "", "青竹厅"),
+        ("会议室\n", "白鹭室", "\n内部交流", "白鹭室"),
+        ("会议室\n", "白鹭路12号303室", "", ""),
+        ("会议场地：", "平安路三号楼二室", "", ""),
+        ("地址：", "青竹厅", "", ""),
+        ("地址：", "育才路38号\n单据编号 618", "", "\n单据编号 618"),
+        ("地址：", "育才路38号\n以", "上为本页内容", "\n以"),
+        ("地址：", "育才路38号\n3号楼502室", "", ""),
+        ("地址：", "育才路38号\n记录路66号", "", ""),
+    ],
+)
+def test_ocr_address_boundaries(prefix: str, candidate: str, suffix: str, retained: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    text: Final = prefix + candidate + suffix
+    hit: Final = dict(start=len(prefix), end=len(prefix + candidate), entity_type="STREET_ADDRESS", score=1.0)
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    context: Final = ScanContext(ocr_fields=range(1))
+    with respx.mock as provider:
+        provider.post(_URL + "/analyze").respond(json=[hit])
+        result: Final = protect(
+            (("attachment", text),), Privacy(scope="all"), Preferences(), detector=detector, context=context
+        )
+        assert tuple(text[start:end] for start, end, _ in result.edits[0]) == (
+            () if candidate == retained else (candidate.removesuffix(retained),)
+        )
+        blocked: Final = protect(
+            (("attachment", text),),
+            Privacy(scope="all", rules={"ADDRESS": "block"}),
+            Preferences(),
+            detector=detector,
+            context=context,
+        )
+        assert ("attachment", "ADDRESS") in blocked.block_reasons
+
+
+def test_ocr_masked_credentials_do_not_assign_the_next_line_to_a_password() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    login: Final = "reader" + str(42)
+    password: Final = "exercise-" + str(81)
+    account: Final = "账 号：" + login
+    secret: Final = "密码：" + password
+    text: Final = f"表格\n{account}\n{secret}\n待发送"
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    with respx.mock as provider:
+        analyze: Final = provider.post(_URL + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("attachment", text),),
+            Privacy(scope="all", rules={"SECRET": "mask", "ACCOUNT": "mask"}),
+            Preferences(),
+            detector=detector,
+            context=ScanContext(ocr_fields=range(1)),
+        )
+        assert result.texts == ("表格\n账 号：[REDACTED]\n密码：[REDACTED]\n待发送",)
+        assert json.loads(analyze.calls.last.request.content)["text"] == text.replace(
+            account, " " * len(account)
+        ).replace(secret, " " * len(secret))
+
+
+def test_cjk_image_label_stays_visible_beside_a_narrow_value() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager, redact_image_bytes
+
+    pytest.importorskip("rapidocr_onnxruntime")
+    path: Final = find_font_path(True)
+    if not path:
+        pytest.skip("The OCR integration suite needs a CJK font")
+    source: Final = Image.new("RGB", (880, 150), "white")
+    font: Final = ImageFont.truetype(path, 44)
+    title: Final = "证件号"
+    digits: Final = "3" * 18
+    draw: Final = ImageDraw.Draw(source)
+    draw.text((50, 42), title + "：" + digits, fill="black", font=font)
+    original: Final = encode(source)
+    lines: Final = OcrManager(LocalPresidioConfig(ocr_engine="rapidocr")).ocr_lines_for(original, cache=False)
+    assert lines and len(lines) == 1
+    line: Final = lines[0]
+    start: Final = max(line.text.index(symbol) for symbol in "：:" if symbol in line.text) + 1
+    rendered: Final = redact_image_bytes(original, ((line, ((start, len(line.text), ""),)),))
+    assert rendered
+    with Image.open(io.BytesIO(rendered)) as picture:
+        label: Final = draw.textbbox((50, 42), title, font=font)
+        assert picture.crop(label).tobytes() == source.crop(label).tobytes()
+        left: Final = int(50 + draw.textlength(title + "：", font=font))
+        assert picture.crop((left, 40, 850, 100)).getextrema() == ((255, 255),) * 3

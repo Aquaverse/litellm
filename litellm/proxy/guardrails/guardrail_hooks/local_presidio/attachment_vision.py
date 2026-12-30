@@ -85,6 +85,28 @@ def ocr_credentials(text: str) -> tuple[DetectedEntity, ...]:
     return tuple(dict.fromkeys((*original, *iter_execution_secret_candidates(normalized))))
 
 
+def ocr_credential_labels(text: str, credentials: tuple[DetectedEntity, ...]) -> Mapping[int, DetectedEntity]:
+    values: Final = {item.start: item for item in credentials}
+    return {
+        label.start(): values[label.end()]
+        for label in _OCR_FIELD.finditer(text)
+        if label.end() in values and "\n" not in label[0]
+    }
+
+
+_FORM_FOOTER: Final = re.compile(
+    r"(?<=\d[号室])[ \t]*\r?\n[ \t]*(?:"
+    r"(?:记录|单据|档案|页码|序号|工单|表单|批次|流水)(?:编号|号)?[ \t:：#-]*\d{1,8}"
+    r"|以上(?:为|是)(?:本[页次单表]|全部)(?:内容|记录|信息|明细|数据)"
+    r")[ \t]*(?=\r?\n|\Z)"
+)
+
+
+def is_ocr_footer(text: str, address_end: int, candidate_end: int) -> bool:
+    footer: Final = _FORM_FOOTER.match(text, address_end)
+    return footer is not None and address_end < candidate_end <= footer.end()
+
+
 def _check_credentials(text: str, record: RecordCredential | None) -> None:
     for hit in sorted(ocr_credentials(text), key=lambda item: item.start):
         if record is None:
