@@ -107,7 +107,7 @@ def _ordered_record(text: str, aliases: tuple[str, ...]) -> ReplyFields | None:
 
 _ROLE_FIELD: Final = re.compile(r"([\u4e00-\u9fff]{2,8})[：:]\s*([^\s，,。；;]{1,128})")
 _NOTIFY: Final = re.compile(
-    r"(?:如|若)?改期(?:时)?通知\s*([^\s，,。；;]{1,128})[。；;]\s*(?:改期通知哪个岗位[？?])?只(写|答|给|输出|返回)岗位[。.]?"
+    r"(?:如|若)?改期(?:时)?通知\s*([^\s，,。；;]{1,128})[。；;]\s*(?:改期通知哪个岗位[？?])?只(?:写|答|给|输出|返回)岗位[。.]?"
 )
 _ORDINAL_DIGITS: Final = "一二三四五六七八九十"
 _MAIL_POSITION: Final = re.compile(rf"第([1-9][0-9]?|[{_ORDINAL_DIGITS}])个邮箱")
@@ -136,8 +136,6 @@ def _notification_role(text: str, emails: tuple[str, ...]) -> str:
         index: Final = int(value) - 1 if value.isdecimal() else _ORDINAL_DIGITS.index(value)
         selected: Final = rows[index] if index < len(rows) else None
         return selected[1] if selected else ""
-    if target[2] == "给":
-        return ""
     matches: Final = tuple(row[1] for row in rows if row and row[2] == target[1])
     return matches[0] if len(matches) == 1 else ""
 
