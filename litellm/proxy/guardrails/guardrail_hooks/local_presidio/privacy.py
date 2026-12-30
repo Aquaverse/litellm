@@ -1148,7 +1148,7 @@ def _word_samples(
 ) -> Iterator[tuple[int, str]]:
     def sample(content: str) -> str:
         items: Final = secrets.get(content, ())
-        labels: Final = ocr_credential_labels(content, items) if items else {}
+        labels: Final[Mapping[int, DetectedEntity]] = ocr_credential_labels(content, items) if items else {}
         return _field_sample(content, items, labels)
 
     # A credential visible in either layout must be hidden in both before any remote analysis.
