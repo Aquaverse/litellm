@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from .config import LocalPresidioConfig
 from .errors import UnsupportedProtocolPayloadFailure, raise_guardrail_blocked
 from .image_redactor import enforce_non_text_policy, is_text_part
-from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
+from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges, without_ranges
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import PrivacyNotice, ReplacementEdit, TextSegment
 from .recognizers import CREDENTIAL_FIELD_RE, SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
@@ -916,6 +916,13 @@ def _strip_embedded_notices(messages: Sequence[object], *, is_context_summary: b
                 holder[key] = final_text
                 removed += total_count
     return removed
+
+
+def breaks_after_notice_removal(text: str, breaks: frozenset[int]) -> frozenset[int]:
+    removed: Final = tuple(m.span() for m in _EMBEDDED_NOTICE_RE.finditer(text))
+    kept: Final = without_ranges(((0, len(text)),), removed)
+    positions: Final = chain.from_iterable(range(start, end) for start, end in kept)
+    return frozenset(i for i, original in enumerate(positions) if original in breaks)
 
 
 def clean_request_history(messages: Sequence[object]) -> bool:

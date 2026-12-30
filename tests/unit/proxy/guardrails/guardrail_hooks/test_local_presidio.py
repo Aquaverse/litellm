@@ -1181,6 +1181,24 @@ async def test_bearer_after_chinese_prose_is_isolated_but_identifiers_are_unchan
     assert displayed.model_dump()["choices"][0]["message"]["content"] == outbound
 
 
+@pytest.mark.parametrize(
+    ("prefix", "length", "category"),
+    [
+        ("Bearer\u202f", 8, "SECRET"),
+        ("Bearer\u00a0", 7, ""),
+        ("Bearer\n", 12, ""),
+        ("Trace_Bearer\u3000", 12, ""),
+        ("API Key＝", 12, "API_KEY"),
+        ("API Key:\u3000", 12, "API_KEY"),
+        ("API Key:\r\n", 12, ""),
+    ],
+)
+def test_copied_credential_labels_keep_horizontal_boundaries(prefix: str, length: int, category: str) -> None:
+    text: Final = prefix + "x" * length
+    found: Final = tuple(iter_execution_secret_candidates(text))
+    assert found == ((DetectedEntity(len(prefix), len(text), category, 1.0),) if category else ())
+
+
 @pytest.mark.asyncio
 async def test_analyzer_reclassifying_an_isolated_token_keeps_only_the_marker() -> None:
     marker: Final = "[REDACTED:SECRET]"

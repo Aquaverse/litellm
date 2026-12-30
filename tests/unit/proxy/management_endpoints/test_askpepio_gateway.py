@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
+from litellm.proxy.management_endpoints.askpepio.gateway_files import File as GatewayFile
 from litellm.proxy.management_endpoints.askpepio.gateway_policy import (
     Catalog,
     Keyword,
@@ -325,6 +326,255 @@ def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() ->
     assert value == "data.xlsx\ninternal@test.org"
     protected: Final = protect((("attachment", value),), Privacy(scope="attachments"), Preferences())
     assert "internal@test.org" not in protected.texts[0] and protected.hits[0].category == "EMAIL"
+
+
+def _docx_file(boundary: str, *paragraphs: tuple[str, ...], properties: str = "") -> GatewayFile:
+    import base64
+    import io
+    import zipfile
+
+    body: Final = "".join(
+        f"<w:p>{properties}<w:r>" + boundary.join(f"<w:t>{text}</w:t>" for text in row) + "</w:r></w:p>"
+        for row in paragraphs
+    )
+    buf: Final = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as doc:
+        doc.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{body}</w:body></w:document>",
+        )
+    return GatewayFile(filename="orders.docx", file_data=base64.b64encode(buf.getvalue()).decode())
+
+
+def _docx_turn(file: GatewayFile) -> Mapping[str, object]:
+    return {"role": "user", "content": [{"type": "file", "file": file.model_dump()}]}
+
+
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+def test_docx_extract_preserves_quantity_and_date_separators(boundary: str, separator: str) -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import extract
+
+    fields: Final = ("订单 B7 数量（套）", "24", "2027-01-04")
+    file: Final = _docx_file(boundary, fields, ("批次 B7",))
+    assert extract(file) == "orders.docx\n" + separator.join(fields) + "\n批次 B7"
+
+
+def test_docx_style_tab_stops_and_plain_run_changes_do_not_break_words() -> None:
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import extract
+
+    style: Final = '<w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>'
+    file: Final = _docx_file("</w:r><w:r>", ("批", "次 B7，数量 2", "4 套"), properties=style)
+    assert extract(file) == "orders.docx\n批次 B7，数量 24 套"
+
+
+@pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>", "</w:r><w:r>"])
+@pytest.mark.parametrize(
+    ("fields", "category"),
+    [
+        (("星辰", "计划"), "TERM"),
+        (("登录账", "号：demo-user"), "ACCOUNT"),
+        (("密", "码：demo-only"), "SECRET"),
+        (("shift08@", "example.invalid"), "EMAIL"),
+    ],
+)
+def test_docx_split_protected_fields_still_block_the_whole_request(
+    boundary: str, fields: tuple[str, ...], category: str
+) -> None:
+    policy: Final = Privacy(
+        scope="all",
+        rules={"EMAIL": "block"},
+        keywords=(Keyword(rule_id="k", term="星辰计划", match="exact", action="block"),),
+    )
+    file: Final = _docx_file(boundary, ("批次 B7",), fields)
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert checked.protected.blocked and not checked.messages and not checked.protected.restore
+    assert checked.protected.block_reasons == (("attachment", category),)
+
+
+@pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>"])
+@pytest.mark.parametrize("fields", [("星辰", "计划"), ("密", "码：demo-only")])
+def test_docx_masked_terms_and_passwords_cannot_resurface_across_breaks(boundary: str, fields: tuple[str, ...]) -> None:
+    policy: Final = Privacy(
+        scope="all",
+        rules={"SECRET": "mask"},
+        keywords=(Keyword(rule_id="k", term="星辰计划", match="exact", action="mask"),),
+    )
+    file: Final = _docx_file(boundary, fields, ("批次 B7",))
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(m.content for m in checked.messages) == ("orders.docx\n[REDACTED]\n批次 B7",)
+    assert not checked.protected.restore
+
+
+@pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>"])
+def test_docx_visible_field_boundary_cannot_hide_a_credential_after_an_order_code(boundary: str) -> None:
+    file: Final = _docx_file(boundary, ("B7", "password=demo-only"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert checked.protected.blocked and not checked.messages and not checked.protected.restore
+    assert checked.protected.block_reasons == (("attachment", "SECRET"),)
+
+
+@pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>"])
+def test_docx_split_email_gets_one_reversible_alias_without_a_body(boundary: str) -> None:
+    file: Final = _docx_file(boundary, ("shift08@", "example.invalid"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(checked.protected.restore.values()) == ("shift08@example.invalid",)
+    alias: Final = next(iter(checked.protected.restore))
+    assert alias and "shift08" not in alias
+    assert tuple(m.content for m in checked.messages) == (f"orders.docx\n{alias}",)
+
+
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+@pytest.mark.parametrize("contact", [("shift08@example.invalid",), ("shift08@", "example.invalid")])
+def test_docx_order_fields_stay_separate_from_protected_contacts_in_history(
+    boundary: str, separator: str, contact: tuple[str, ...]
+) -> None:
+    email: Final = "shift08@example.invalid"
+    file: Final = _docx_file(boundary, ("批次 B7", *contact, "24 套", "2027-01-04"), ("shift08@", "example.invalid"))
+    turns: Final = [
+        _docx_turn(file),
+        {"role": "assistant", "content": "24 套"},
+        {"role": "user", "content": f"请复核 {email} 的订单。"},
+    ]
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": turns})
+    assert tuple(checked.protected.restore.values()) == (email,)
+    alias: Final = next(iter(checked.protected.restore))
+    row: Final = separator.join(("批次 B7", alias, "24 套", "2027-01-04"))
+    assert tuple(m.content for m in checked.messages) == (
+        f"orders.docx\n{row}\n{alias}",
+        "24 套",
+        f"请复核 {alias} 的订单。",
+    )
+    assert {h.source for h in checked.protected.hits} == {"attachment", "body"}
+
+
+@pytest.mark.parametrize("contact", [("shift08@example.invalid",), ("shift08@", "example.invalid")])
+def test_docx_contact_column_cannot_absorb_previous_or_updated_order_values(contact: tuple[str, ...]) -> None:
+    file: Final = _docx_file("<w:tab/>", ("批次 B7", "18", "2027-01-01", *contact, "24", "2027-01-04"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(checked.protected.restore.values()) == ("shift08@example.invalid",)
+    alias: Final = next(iter(checked.protected.restore))
+    assert tuple(m.content for m in checked.messages) == (
+        f"orders.docx\n批次 B7\t18\t2027-01-01\t{alias}\t24\t2027-01-04",
+    )
+
+
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+def test_docx_adjacent_folded_mailboxes_retain_their_own_domains(boundary: str, separator: str) -> None:
+    file: Final = _docx_file(boundary, ("A@", "example.invalid", "shift08@", "example.invalid", "24 套"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(checked.protected.restore.values()) == ("A@example.invalid", "shift08@example.invalid")
+    first, second = checked.protected.restore
+    assert tuple(m.content for m in checked.messages) == (f"orders.docx\n{first}{separator}{second}{separator}24 套",)
+
+
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+def test_docx_incomplete_field_cannot_consume_a_neighboring_mailbox(boundary: str, separator: str) -> None:
+    file: Final = _docx_file(boundary, ("order@", "first.last@example.invalid", "24 套"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(checked.protected.restore.values()) == ("first.last@example.invalid",)
+    alias: Final = next(iter(checked.protected.restore))
+    assert tuple(m.content for m in checked.messages) == (f"orders.docx\norder@{separator}{alias}{separator}24 套",)
+
+
+def test_docx_embedded_notice_removal_preserves_the_offsets_of_later_layout_breaks() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+
+    notice: Final = build_replacement_notice({"prior@example.invalid": "alias@example.invalid"}, "zh")
+    file: Final = _docx_file("<w:tab/>", ("批次 B7" + notice,), ("数量", "24", "2027-01-04"))
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert not checked.protected.restore
+    assert tuple(m.content for m in checked.messages) == ("orders.docx\n批次 B7\n数量\t24\t2027-01-04",)
+    secret: Final = _docx_file("<w:tab/>", ("批次 B7" + notice,), ("密", "码：demo-only"))
+    blocked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(secret)]})
+    assert blocked.protected.blocked and not blocked.messages
+
+
+def test_docx_compact_checks_do_not_join_independent_paragraphs() -> None:
+    file: Final = _docx_file("<w:tab/>", ("星辰",), ("计划",), ("数量（套）", "24", "2027-01-04"))
+    policy: Final = Privacy(keywords=(Keyword(rule_id="k", term="星辰计划", match="exact", action="block"),))
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert tuple(m.content for m in checked.messages) == ("orders.docx\n星辰\n计划\n数量（套）\t24\t2027-01-04",)
+    assert not checked.protected.hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        (("星辰", "计划"), ()),
+        (("B7", "password=demo-only"), ()),
+        (("shift08@", "example.invalid"), ("", "orders.docx\n[REDACTED]")),
+        (("数量（套）", "24", "2027-01-04"), ("", "orders.docx\n数量（套）\t24\t2027-01-04")),
+    ],
+)
+async def test_docx_file_preview_checks_both_layouts_and_returns_only_visible_fields(
+    fields: tuple[str, ...], expected: tuple[str, ...]
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_api import Example, preview
+
+    async def require(scope: str) -> None:
+        assert scope == "gateway.privacy.test"
+
+    async def query(sql: str, org: str, key: str) -> tuple[Mapping[str, object], ...]:
+        assert "AskPepio_GatewayRevision" in sql and (org, key) == ("org", "privacy")
+        policy: Final = Privacy(
+            scope="all",
+            rules={"EMAIL": "mask"},
+            keywords=(Keyword(rule_id="k", term="星辰计划", match="exact", action="block"),),
+        )
+        return ({"version": 7, "payload": policy.model_dump()},)
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    admin: Final = SimpleNamespace(org="org", require=require, store=store)
+    result: Final = await preview(admin, Example(file=_docx_file("<w:tab/>", fields)))
+    assert (result["version"], result["blocked"], result["texts"]) == (7, not expected, expected)
+
+
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+def test_docx_credentials_in_either_layout_are_hidden_from_all_analyzer_inputs(
+    monkeypatch: pytest.MonkeyPatch, boundary: str, separator: str
+) -> None:
+    import json
+
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import privacy
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import (
+        PiiDetector,
+        RemotePresidioOnnxAnalyzer,
+    )
+
+    sent: Final[list[str]] = []  # mutable-ok: record analyzer inputs from both views
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json=[])
+
+    file: Final = _docx_file(
+        boundary,
+        ("pass", "word=synthetic-joined-only"),
+        ("B7", "password=synthetic-visible-only"),
+        ("库存盘点", "24 套"),
+    )
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    url: Final = "https://analyzer.example.org"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        remote: Final = RemotePresidioOnnxAnalyzer(base_url=url, http_client=HTTPHandler(client=client), max_retries=0)
+        detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=url), analyzer=remote)
+        monkeypatch.setattr(privacy, "gateway_detector", lambda: detector)
+        checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert all(marker not in sample for sample in sent for marker in ("synthetic", "joined-only", "visible-only"))
+    assert any(f"库存盘点{separator}24 套" in sample for sample in sent)
+    assert any("库存盘点24 套" in sample for sample in sent)
+    assert not checked.protected.restore
+    assert tuple(m.content for m in checked.messages) == (
+        f"orders.docx\n[REDACTED]\nB7{separator}[REDACTED]\n库存盘点{separator}24 套",
+    )
 
 
 @pytest.mark.parametrize(
@@ -3077,16 +3327,20 @@ def _credential_messages(via: str, text: str) -> list[dict[str, object]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "fact"), [("bearer", "待部署"), ("api_key", "45 分钟")], ids=["bearer", "api-key"])
+@pytest.mark.parametrize(
+    ("label", "fact"),
+    [("Bearer ", "待部署"), ("API Key: ", "45 分钟"), ("Bearer\u00a0", "待部署"), ("API\u3000Key＝\u3000", "45 分钟")],
+    ids=["bearer", "api-key", "bearer-nbsp", "api-key-wide"],
+)
 @pytest.mark.parametrize("via", ["body", "history", "arguments", "result"])
 @pytest.mark.parametrize("scenario", ["block", "mask", "replace", "removed"])
 async def test_credential_marker_next_to_chinese_preserves_business_facts(
-    kind: str, fact: str, via: str, scenario: str
+    label: str, fact: str, via: str, scenario: str
 ) -> None:
-    value: Final = "-".join(("synthetic", "invalid", kind))
-    label: Final = "Bearer " if kind == "bearer" else "API Key: "
+    value: Final = "-".join(("synthetic", "invalid", "example"))
     marker: Final = "" if scenario == "removed" else f"仅核对{label}{value}；"
-    messages: Final = _credential_messages(via, f"{marker}业务字段：{fact}。")
+    text: Final = f"{marker}业务字段：{fact}。"
+    messages: Final = _credential_messages(via, text)
     rules: Final = {"SECRET": scenario} if scenario in ("mask", "replace") else {}
     policy: Final = Privacy.model_validate({"scope": "all", "rules": rules})
     metadata: Final = {"pii_replace": False, "pii_show_replacements": True}
@@ -3094,6 +3348,12 @@ async def test_credential_marker_next_to_chinese_preserves_business_facts(
     protected: Final = checked.protected
     assert not protected.restore and not protected.tool_restore
     assert value not in str((protected.notice, protected.privacy_notice, protected.hits))
+    if via == "body":
+        preview: Final = protect((("body", text), ("attachment", "")), policy, Preferences())
+        assert preview.hits == protected.hits and preview.blocked == protected.blocked
+        assert value not in str(preview.texts)
+    expected: Final = () if scenario == "removed" else (("SECRET", "block" if scenario == "block" else "mask", 1),)
+    assert tuple((hit.category, hit.action, hit.count) for hit in protected.hits) == expected
     if scenario == "block":
         assert protected.blocked and protected.block_error().status_code == 403
         assert protected.block_reasons == (("body", "SECRET"),)
@@ -3107,7 +3367,9 @@ async def test_credential_marker_next_to_chinese_preserves_business_facts(
     await _assert_checked_reply(managed, fact, fact)
 
 
-@pytest.mark.parametrize("label", ["Bearer ", "API Key: "], ids=["bearer", "api-key"])
+@pytest.mark.parametrize(
+    "label", ["Bearer ", "API Key: ", "Bearer\u3000", "API Key：\u00a0"], ids=["bearer", "api-key", "wide", "nbsp"]
+)
 def test_credential_markers_and_unlabeled_echoes_stay_out_of_spend_logs(label: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
 
@@ -3116,6 +3378,64 @@ def test_credential_markers_and_unlabeled_echoes_stay_out_of_spend_logs(label: s
     masked: Final = mask_spend_texts((request, f"回显：{value}。"), Privacy(), gateway_detector())
     assert value not in str(masked)
     assert "待部署" in masked[0] and masked[1] == "回显：[REDACTED]。"
+
+
+@pytest.mark.parametrize("label", ["Bearer ", "API Key: "], ids=["bearer", "api-key"])
+@pytest.mark.parametrize("via", ["arguments", "result"])
+@pytest.mark.parametrize("action", ["block", "mask", "replace"])
+def test_credential_echo_in_tool_history_is_irreversible(label: str, via: str, action: str) -> None:
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    messages: Final = _credential_messages(via, f"回显：{value}。业务时长：45 分钟。")
+    messages[0]["content"] = f"仅核对{label}{value}，状态：待部署。"
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"SECRET": action}})
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": messages})
+    protected: Final = checked.protected
+    assert not protected.restore and not protected.tool_restore
+    assert value not in str((protected.hits, protected.privacy_notice, protected.notice))
+    if action == "block":
+        assert protected.blocked and not checked.messages and not protected.texts
+        assert protected.block_reasons == (("body", "SECRET"),)
+        return
+    outbound: Final = str(_check_request(checked).sanitized()["messages"])
+    assert value not in outbound and "待部署" in outbound
+    assert "回显：[REDACTED]。业务时长：45 分钟。" in outbound
+    assert [(hit.category, hit.action, hit.count) for hit in protected.hits] == [("SECRET", "mask", 2)]
+
+
+def test_credential_echo_requires_an_exact_strong_value_in_this_request() -> None:
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    numeric: Final = "12345" * 4
+    origin: Final = f"API Key: {value}；API Key: ref-17；API Key: {numeric}。回显{value}结束。"
+    controls: Final = f"编号：ref-17、{numeric}、pre-{value}、{value}-post、{value.upper()}。"
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask", "CARD": "off"})
+    result: Final = protect((("body", origin), ("attachment", controls + value)), policy, Preferences())
+    assert result.texts[0].endswith("回显[REDACTED]结束。")
+    assert result.texts[1] == controls + "[REDACTED]"
+    assert protect((("attachment", value),), policy, Preferences()).texts == (value,)
+
+
+def test_credential_echo_respects_source_and_destination_opt_out() -> None:
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    origin: Final = "Bearer " + value
+    parts: Final[tuple[tuple[Source, str], ...]] = (("body", origin), ("attachment", value))
+    policy: Final = Privacy(rules={"SECRET": "mask"})
+    assert protect(parts, policy, Preferences(body_opt_in=True)).texts == ("Bearer [REDACTED]", value)
+    assert protect(parts, policy, Preferences(attachment_opt_in=True)).texts == (origin, value)
+    disabled: Final = Privacy(scope="all", rules={"SECRET": "off"})
+    assert protect(parts, disabled, Preferences()).texts == (origin, value)
+
+
+def test_credential_echo_preserves_workflow_status_and_real_login_blocks() -> None:
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    account: Final = "Northstar-OPS-19"
+    record: Final = f"Account={account}；Status=待复核。回显：{value}。"
+    origin: Final = "Bearer " + value
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    workflow: Final = protect((("body", origin), ("body", record)), policy, Preferences())
+    assert not workflow.blocked and tuple(workflow.restore.values()) == (account,)
+    assert workflow.texts[1].endswith("；Status=待复核。回显：[REDACTED]。")
+    login: Final = protect((("body", origin), ("body", "Login: " + record)), policy, Preferences())
+    assert login.blocked and login.block_reasons == (("body", "ACCOUNT"),)
 
 
 def test_credentials_in_tool_arguments_preserve_unrelated_fields_and_do_not_enter_restore_map() -> None:

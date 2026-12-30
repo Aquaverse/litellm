@@ -555,6 +555,7 @@ def _check(
         session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
         message_indexes=layout.indexes if layout else (),
+        word_breaks=layout.word_breaks if layout else {},
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)

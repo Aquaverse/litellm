@@ -210,14 +210,40 @@ def _cell_text(node: ElementTree.Element) -> str:
     return "".join(el.text or "" for el in node.iter() if el.tag.rsplit("}", 1)[-1] == "t")
 
 
-def _office_lines(z: zipfile.ZipFile, suffix: str) -> Iterator[str]:
+@dataclass(frozen=True, slots=True)
+class Extracted:
+    text: str = field(repr=False)
+    word_breaks: frozenset[int] = frozenset()
+
+
+def _word_paragraphs(z: zipfile.ZipFile) -> Iterator[ElementTree.Element]:
+    for name in sorted(z.namelist()):
+        if re.fullmatch(r"word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml", name):
+            yield from _xml(z, name).iterfind(".//{*}p")
+
+
+def _word_text(z: zipfile.ZipFile) -> Extracted:
+    controls: Final = {"tab": "\t", "br": "\n", "cr": "\n"}
+    text: Final = io.StringIO()
+    breaks: Final[set[int]] = set()  # mutable-ok: collect only layout controls, excluding paragraph boundaries
+    for index, paragraph in enumerate(_word_paragraphs(z)):
+        if index:
+            text.write("\n")
+        run_children = frozenset(paragraph.iterfind(".//{*}r/*"))
+        for node in paragraph.iter():
+            tag = node.tag.rsplit("}", 1)[-1]
+            if tag == "t":
+                text.write(node.text or "")
+            elif tag in controls and node in run_children:
+                breaks.add(text.tell())
+                text.write(controls[tag])
+        if text.tell() > 100000:
+            raise HTTPException(422, "empty_or_oversize_attachment")
+    return Extracted(text.getvalue(), frozenset(breaks))
+
+
+def _sheet_lines(z: zipfile.ZipFile) -> Iterator[str]:
     names: Final = sorted(z.namelist())
-    if suffix == ".docx":
-        for name in names:
-            if re.fullmatch(r"word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml", name):
-                for paragraph in _xml(z, name).iterfind(".//{*}p"):
-                    yield _cell_text(paragraph)
-        return
     strings: Final = (
         tuple(_cell_text(si) for si in _xml(z, "xl/sharedStrings.xml").iterfind(".//{*}si"))
         if "xl/sharedStrings.xml" in names
@@ -237,7 +263,7 @@ def _office_lines(z: zipfile.ZipFile, suffix: str) -> Iterator[str]:
                     yield _cell_text(cell) or value
 
 
-def _office(raw: bytes, suffix: str) -> str:
+def _office(raw: bytes, suffix: str) -> Extracted:
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         info: Final = z.infolist()
         if len(info) > 256 or sum(i.file_size for i in info) > 16 * 1024 * 1024:
@@ -246,14 +272,15 @@ def _office(raw: bytes, suffix: str) -> str:
             raise HTTPException(422, "invalid_office_archive")
         if any(i.filename.endswith(".bin") or "/embeddings/" in i.filename for i in info):
             raise HTTPException(422, "unsupported_embedded_content")
-        lines: Final = "\n".join(_office_lines(z, suffix))
+        content: Final = _word_text(z) if suffix == ".docx" else Extracted("\n".join(_sheet_lines(z)))
         images: Final = tuple(name for name in z.namelist() if "/media/" in name)
         if len(images) > 8:
             raise HTTPException(422, "too_many_images")
-        return "\n".join((lines, *(local_ocr().read(z.read(name)) for name in images)))
+        text: Final = "\n".join((content.text, *(local_ocr().read(z.read(name)) for name in images)))
+        return Extracted(text, content.word_breaks)
 
 
-def extract(file: File) -> str:
+def extract_file(file: File) -> Extracted:
     suffix: Final = "." + file.filename.rsplit(".", 1)[-1].lower()
     mime: Final = _TYPES.get(suffix)
     if mime is None:
@@ -265,14 +292,12 @@ def extract(file: File) -> str:
         raw: Final = base64.b64decode(encoded if sep else header, validate=True)
         if not 0 < len(raw) <= _MAX_BYTES:
             raise HTTPException(422, "invalid_attachment_size")
-        text: Final = (
-            _pdf(raw)
+        content: Final = (
+            Extracted(_pdf(raw))
             if suffix == ".pdf"
             else _office(raw, suffix)
             if suffix in (".docx", ".xlsx")
-            else local_ocr().read(raw)
-            if mime.startswith("image/")
-            else raw.decode("utf-8-sig")
+            else Extracted(local_ocr().read(raw) if mime.startswith("image/") else raw.decode("utf-8-sig"))
         )
     except HTTPException:
         raise
@@ -290,9 +315,14 @@ def extract(file: File) -> str:
     ):
         # Decoder failures may contain filenames, content, or diagnostics from native libraries.
         raise HTTPException(422, "unreadable_attachment") from None
-    if not text.strip() or "\x00" in text or len(text) > 100000:
+    if not content.text.strip() or "\x00" in content.text or len(content.text) > 100000:
         raise HTTPException(422, "empty_or_oversize_attachment")
-    return file.filename + "\n" + text
+    prefix: Final = file.filename + "\n"
+    return Extracted(prefix + content.text, frozenset(len(prefix) + i for i in content.word_breaks))
+
+
+def extract(file: File) -> str:
+    return extract_file(file).text
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +331,7 @@ class Segment:
     text: str
     attachment: bool
     image: ImagePart | None = None
+    word_breaks: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +341,7 @@ class Layout:
     attachments: frozenset[int]
     count: int
     images: Mapping[int, ImagePart] = field(repr=False)
+    word_breaks: Mapping[int, frozenset[int]] = field(default_factory=dict[int, frozenset[int]])
 
     def assemble(self, messages: tuple[Message, ...], pictures: Mapping[int, Picture]) -> Iterator[Message | Incoming]:
         for _, positions in groupby(range(len(messages)), self.indexes.__getitem__):
@@ -384,7 +416,8 @@ def _parts(index: int, message: Incoming) -> Iterator[Segment]:
             else:
                 yield Segment(index, item.file.filename, True, image)
         else:
-            yield Segment(index, extract(item.file), True)
+            content = extract_file(item.file)
+            yield Segment(index, content.text, True, word_breaks=content.word_breaks)
     if adjacent:
         yield Segment(index, "".join(adjacent), False)
 
@@ -409,6 +442,7 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
         frozenset(i for i, p in enumerate(parts) if p.attachment),
         len(messages),
         MappingProxyType({i: p.image for i, p in enumerate(parts) if p.image is not None}),
+        MappingProxyType({i: p.word_breaks for i, p in enumerate(parts) if p.word_breaks}),
     )
     expanded: Final = [
         {**messages[p.index].model_dump(exclude={"content"}, exclude_none=True), "content": p.text} for p in parts

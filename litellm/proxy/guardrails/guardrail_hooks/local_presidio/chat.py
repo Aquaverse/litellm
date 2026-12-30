@@ -19,7 +19,13 @@ from . import privacy as policies
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
-from .notices import clean_request_history, has_tool_result_envelope, latest_direct_user_index, reads_skill_instructions
+from .notices import (
+    breaks_after_notice_removal,
+    clean_request_history,
+    has_tool_result_envelope,
+    latest_direct_user_index,
+    reads_skill_instructions,
+)
 from .privacy import Category, Contract, Preferences, Privacy, Protection, Source, protect
 from .recognizers import CREDENTIAL_FIELD_RE
 
@@ -304,6 +310,7 @@ def protect_chat(
     session: ManagedSession | None = None,
     metadata: Mapping[str, object] | None = None,
     message_indexes: tuple[int, ...] = (),
+    word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
     image_positions: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
@@ -357,6 +364,10 @@ def protect_chat(
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg["content"]) for source, msg in zip(sources, history, strict=True)
     )
+    layout_breaks: Final = {
+        i: breaks if messages[i].content == bodies[i][1] else breaks_after_notice_removal(messages[i].content, breaks)
+        for i, breaks in word_breaks.items()
+    }
     instructions: Final = frozenset(i for i, message in enumerate(messages) if message.role in ("system", "developer"))
     skill_instructions: Final = frozenset(
         i
@@ -404,7 +415,13 @@ def protect_chat(
         unreadable_image=unreadable_image,
     )
     protected: Final = protect(
-        bodies + tuple(parts), privacy, prefs, detector=detector, context=context, metadata=metadata
+        bodies + tuple(parts),
+        privacy,
+        prefs,
+        detector=detector,
+        context=context,
+        metadata=metadata,
+        word_breaks=layout_breaks,
     )
     if protected.blocked:
         return protected, (), None

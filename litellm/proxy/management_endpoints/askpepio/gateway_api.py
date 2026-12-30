@@ -21,7 +21,7 @@ from .auth_service import AskPepioAuthService
 from .endpoints import get_askpepio_auth_service
 from .gateway_corrections import Correction, exceptions, history, repair
 from .gateway_diagnostics import diagnostics, provider_details
-from .gateway_files import File, extract
+from .gateway_files import Extracted, File, extract_file
 from .gateway_ledger import (
     Context,
     Entry,
@@ -262,15 +262,16 @@ async def preview(admin: _Admin, body: Example) -> _Result:
     await admin.require("gateway.privacy.test")
     if body.file and body.attachment:
         raise HTTPException(422, "ambiguous_attachment")
-    attachment: Final = await asyncio.to_thread(extract, body.file) if body.file else body.attachment
-    if len(body.attachment.encode()) > 102400 or not (body.body or attachment):
+    attachment: Final = await asyncio.to_thread(extract_file, body.file) if body.file else Extracted(body.attachment)
+    if len(body.attachment.encode()) > 102400 or not (body.body or attachment.text):
         raise HTTPException(422, "invalid_sample")
     setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
     result: Final = await asyncio.to_thread(
         protect,
-        (("body", body.body), ("attachment", attachment)),
+        (("body", body.body), ("attachment", attachment.text)),
         Privacy.model_validate(setting.payload).for_member(body.member_id),
         body.preferences,
+        word_breaks={1: attachment.word_breaks} if attachment.word_breaks else {},
     )
     return {"version": setting.version, "blocked": result.blocked, "texts": result.texts, "hits": result.hits[:200]}
 

@@ -560,7 +560,7 @@ def _workflow_category(text: str, login_context: bool) -> Category | None:
 def _workflow_accounts(
     text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
 ) -> Iterator[tuple[int, int]]:
-    if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials):
+    if not credentials or any(c.entity_type not in ("LOGIN_ACCOUNT", "SECRET_ECHO") for c in credentials):
         return
     if enabled:
         yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
@@ -593,7 +593,11 @@ def _matches(
             frozenset(_workflow_accounts(text, credentials, enabled, inline)) if workflow == "TERM" else frozenset()
         )
         for item in credentials:
-            if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
+            if (
+                item.entity_type == "LOGIN_ACCOUNT"
+                and (item.start, item.end) in accounts
+                and policy.mode("TERM") != "off"
+            ):
                 yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
                 continue
             category = _CREDENTIALS.get(item.entity_type, "SECRET")
@@ -1078,7 +1082,86 @@ def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
     return local.category == "ADDRESS" and is_ocr_footer(text, local.end, match.end)
 
 
-def _scan(
+@dataclass(frozen=True, slots=True)
+class _WordView:
+    source: int
+    compact: int
+    positions: tuple[int, ...]
+
+    def project(self, matches: tuple[Match, ...], visible: tuple[Match, ...], text: str) -> Iterator[Match]:
+        # A complete mailbox in its own column wins over one joined to a neighboring order code.
+        mailboxes: Final = frozenset(
+            chain.from_iterable(range(m.start, m.end) for m in visible if m.category == "EMAIL")
+        )
+        folded: Final = (
+            {m.end("local"): _email_bounds(m) for m in _PATTERNS["EMAIL"].finditer(text.replace("@\t", "@\n"))}
+            if "@\t" in text
+            else {}
+        )
+        for match in matches:
+            start, end = self.positions[match.start], self.positions[match.end - 1] + 1
+            if match.category == "EMAIL" and match.action != "block":
+                at = text.find("@", start, end)
+                if at in mailboxes:
+                    continue
+                if at in folded:
+                    left, right = folded[at]
+                    yield replace(match, start=left, end=right)
+                    continue
+                if end - 1 in mailboxes:
+                    continue
+            yield replace(match, start=start, end=end)
+
+
+def _word_samples(
+    views: tuple[_WordView, ...],
+    parts: tuple[tuple[Source, str], ...],
+    secrets: Mapping[str, tuple[DetectedEntity, ...]],
+) -> Iterator[tuple[int, str]]:
+    # A credential visible in either layout must be hidden in both before any remote analysis.
+    for view in views:
+        text = parts[view.source][1]
+        joined = parts[view.compact][1]
+        visible = list(_sample(text, secrets.get(text, ())))
+        compact = _sample(joined, secrets.get(joined, ()))
+        for pos, char in zip(view.positions, compact, strict=True):
+            if char != visible[pos]:
+                visible[pos] = " "
+        yield view.source, "".join(visible)
+        yield view.compact, "".join(visible[pos] for pos in view.positions)
+
+
+_ECHO_TOKEN: Final = re.compile(r"(?<![A-Za-z0-9_.~+/@-])[A-Za-z0-9._~+/-]{16,}={0,2}(?![A-Za-z0-9_.~+/@=-])")
+
+
+def _credential_echoes(
+    candidates: Mapping[str, tuple[DetectedEntity, ...]], enabled: frozenset[str]
+) -> Mapping[str, tuple[DetectedEntity, ...]]:
+    # Match whole, case-sensitive tokens once per field. Never propagate short codes, numbers or ordinary words.
+    def tokens() -> Iterator[str]:
+        for text in enabled:
+            for item in candidates[text]:
+                if item.entity_type in ("API_KEY", "SECRET"):
+                    yield text[item.start : item.end]
+
+    values: Final = frozenset(
+        value
+        for value in tokens()
+        if _ECHO_TOKEN.fullmatch(value) and not value.isalpha() and re.search(r"[A-Za-z]", value)
+    )
+    if not values:
+        return candidates
+
+    def echoes(text: str, items: tuple[DetectedEntity, ...]) -> Iterator[DetectedEntity]:
+        known: Final = {(item.start, item.end) for item in items if item.entity_type in ("API_KEY", "SECRET")}
+        for match in _ECHO_TOKEN.finditer(text):
+            if match[0] in values and match.span() not in known:
+                yield DetectedEntity(*match.span(), "SECRET_ECHO", 1.0)
+
+    return {text: (*items, *echoes(text, items)) if text in enabled else items for text, items in candidates.items()}
+
+
+def _scan_fields(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
     prefs: Preferences,
@@ -1087,7 +1170,8 @@ def _scan(
     tier: EffectiveRequestPolicy,
     ranges: Mapping[int, InputRanges],
     model_ranges: Mapping[int, InputRanges],
-    inline: Mapping[int, InputRanges] = MappingProxyType({}),
+    inline: Mapping[int, InputRanges],
+    views: tuple[_WordView, ...],
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -1097,10 +1181,15 @@ def _scan(
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
     ocr_texts: Final = frozenset(parts[i][1] for i in context.ocr_fields)
-    secrets: Final = {
+    candidates: Final = {
         text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
+    secrets: Final = (
+        _credential_echoes(candidates, frozenset(text for text, enabled, _ in keys if enabled))
+        if policy.mode("SECRET") == "mask"
+        else candidates
+    )
     match_keys: Final = tuple((*key, inline.get(i, ()), i in context.login_fields) for i, key in enumerate(keys))
     matches_by_key: Final = {
         (text, enabled, windows, files, login): _matches(
@@ -1129,11 +1218,13 @@ def _scan(
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
 
+    samples: Final = dict(_word_samples(views, parts, secrets))
+
     def segments(index: int, text: str, enabled: bool) -> tuple[tuple[int, str], ...]:
         if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
         if index not in model_ranges and not labels.get(index):
-            return ((0, text),)
+            return ((0, samples.get(index, text)),)
         windows: Final = model_ranges.get(index, ((0, len(text)),))
         if not windows:
             return ()
@@ -1229,6 +1320,50 @@ def _body_hits(matches: tuple[Match, ...], excluded: InputRanges) -> tuple[Match
     )
 
 
+def _scan(
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    detector: PiiDetector,
+    context: ScanContext,
+    tier: EffectiveRequestPolicy,
+    ranges: Mapping[int, InputRanges],
+    model_ranges: Mapping[int, InputRanges],
+    word_breaks: Mapping[int, frozenset[int]],
+    inline: Mapping[int, InputRanges] = MappingProxyType({}),
+) -> tuple[tuple[Match, ...], ...]:
+    if not word_breaks:
+        return _scan_fields(parts, policy, prefs, detector, context, tier, ranges, model_ranges, inline, ())
+
+    def view(index: int, offset: int) -> _WordView:
+        positions: Final = tuple(i for i in range(len(parts[index][1])) if i not in word_breaks[index])
+        return _WordView(index, offset, positions)
+
+    views: Final = tuple(view(i, offset) for offset, i in enumerate(word_breaks, len(parts)))
+    extra: Final[tuple[tuple[Source, str], ...]] = tuple(
+        ("attachment", "".join(map(parts[v.source][1].__getitem__, v.positions))) for v in views
+    )
+    login: Final = context.login_fields.union(v.compact for v in views if v.source in context.login_fields)
+    scanned: Final = _scan_fields(
+        parts + extra,
+        policy,
+        prefs,
+        detector,
+        replace(context, login_fields=login),
+        tier,
+        ranges,
+        model_ranges,
+        inline,
+        views,
+    )
+    combined: Final = list(scanned[: len(parts)])
+    for v in views:
+        direct = scanned[v.source]
+        projected = v.project(scanned[v.compact], direct, parts[v.source][1])
+        combined[v.source] = tuple(dict.fromkeys(chain(direct, projected)))
+    return tuple(combined)
+
+
 def _scan_with_files(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1238,6 +1373,7 @@ def _scan_with_files(
     tier: EffectiveRequestPolicy,
     *,
     split_sources: bool,
+    word_breaks: Mapping[int, frozenset[int]],
 ) -> tuple[tuple[Match, ...], ...]:
     # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
     users: Final = {
@@ -1270,7 +1406,7 @@ def _scan_with_files(
     body_only: Final = split_sources and prefs.body_opt_in
     scan_files: Final = bool(blocks) and policy.requires_attachment_scan(prefs)
     if not blocks or not (scan_files or body_only):
-        return _scan(parts, policy, prefs, detector, context, tier, ranges, model_ranges)
+        return _scan(parts, policy, prefs, detector, context, tier, ranges, model_ranges, word_breaks)
     if len(blocks) > _MAX_FILE_BLOCKS:
         raise HTTPException(422, "too_many_parts")
 
@@ -1323,7 +1459,9 @@ def _scan_with_files(
         for i, group in groupby(blocks, key=lambda item: item[0])
         if scan_files and policy.enabled("attachment", prefs)
     }
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows, inline)
+    spans: Final = _scan(
+        parts + extra, policy, prefs, detector, context, tier, windows, model_windows, word_breaks, inline
+    )
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
@@ -1677,6 +1815,7 @@ def protect(
     detector: PiiDetector | None = None,
     context: ScanContext | None = None,
     metadata: Mapping[str, object] | None = None,
+    word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
@@ -1690,6 +1829,7 @@ def protect(
             analyzer,
             scan,
             tier,
+            word_breaks=word_breaks,
             split_sources=(
                 policy.scope == "user"
                 and prefs.body_opt_in != prefs.attachment_opt_in

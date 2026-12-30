@@ -168,7 +168,8 @@ EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:
-    return re.sub(EMAIL_AT, "@", value) if "\n" in value else value
+    folded: Final = re.sub(EMAIL_AT, "@", value) if "\n" in value else value
+    return folded.replace("\t", "").replace("\n", "")
 
 
 EMAIL_PATTERN: Final = PatternSpec(
@@ -238,6 +239,8 @@ _TOKEN_FIELD: Final = (
 )
 _ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
 _OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
+# Copied headers may contain nonbreaking or ideographic spaces. Never join neighboring lines.
+_KEY_SPACE: Final = r"[ \t\u00a0\u202f\u3000]"
 _CREDENTIAL_FIELDS: Final = (
     (
         "LOGIN_ACCOUNT",
@@ -253,7 +256,7 @@ _CREDENTIAL_FIELDS: Final = (
     ),
     (
         "API_KEY",
-        rf"密钥|{_ENV_PREFIX}(?:api[ _-]?key|access[ _-]?key|client[ _-]?secret)",
+        rf"密钥|{_ENV_PREFIX}(?:api(?:{_KEY_SPACE}|[_-])?key|access[ _-]?key|client[ _-]?secret)",
         ("密钥", "api", "access", "client"),
     ),
     ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})", ("token", "secret", "令牌")),
@@ -264,10 +267,17 @@ CREDENTIAL_FIELD_RE: Final = re.compile(
     ),
     re.I,
 )
-_CREDENTIAL_VALUE: Final = (
-    r"""["']?[ \t]*(?:[:：=]|(?:是(?!否|什么)|为)[ \t]*[:：]?)[ \t]*"""
-    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
-)
+
+
+def _credential_value(kind: str) -> str:
+    gap: Final = _KEY_SPACE if kind == "API_KEY" else r"[ \t]"
+    separator: Final = "[:：=＝]" if kind == "API_KEY" else "[:：=]"
+    return (
+        rf"""["']?{gap}*(?:{separator}|(?:是(?!否|什么)|为)(?:{gap}*[:：])?){gap}*"""
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
+    )
+
+
 _PASSWORD_CONTINUATION: Final = re.compile(r"(?:[ \t]+(?![^\s,，;；。:：=]+[ \t]*[:：=])[^\s,，;；。]+)+")
 _OTP_CUES: Final = ("otp", "one", "verification")
 
@@ -298,7 +308,7 @@ _PEM_PATTERNS: Final = tuple(
 _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
     *_PEM_PATTERNS,
     *(
-        _SecretRule(kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_CREDENTIAL_VALUE}", re.I), 1, cues)
+        _SecretRule(kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_credential_value(kind)}", re.I), 1, cues)
         for kind, expr, cues in _CREDENTIAL_FIELDS
     ),
     _SecretRule(
@@ -333,7 +343,7 @@ _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
     # Han prose can touch the scheme directly. Both sides are word characters in Unicode.
     _SecretRule(
         "SECRET",
-        re.compile(r"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"),
+        re.compile(rf"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer{_KEY_SPACE}+([A-Za-z0-9._~+/=-]{{8,}})"),
         1,
         ("bearer",),
     ),
