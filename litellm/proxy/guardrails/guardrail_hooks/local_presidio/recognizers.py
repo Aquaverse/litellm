@@ -98,6 +98,7 @@ from .person_rules import (
 _REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
 _OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
 _REDACTION_MARKERS: Final = frozenset(f"[REDACTED:{kind}]" for kind in IRREVERSIBLE_ENTITY_TYPES)
+LINE_BREAK_RE: Final = re.compile(r"(?:\r\n?|[\n\u2028])")
 HORIZONTAL_WHITESPACE: Final = r"[ \t\u00a0\u202f]+"
 HORIZONTAL_WHITESPACE_RE: Final = re.compile(HORIZONTAL_WHITESPACE)
 ORG_EDUCATION_RE: Final = re.compile(
@@ -161,14 +162,14 @@ PHONE_PATTERN: Final = PatternSpec(
 )
 # A copied address can wrap once after @. Never join blank lines or separate input fields.
 _HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-_EMAIL_FOLD: Final = rf"{_HSPACE}*\r?\n{_HSPACE}*"
+_EMAIL_FOLD: Final = rf"{_HSPACE}*{LINE_BREAK_RE.pattern}{_HSPACE}*"
 # A dotted mailbox on the next line would otherwise be retained as the previous address's domain.
 _NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}@(?:{_EMAIL_FOLD})?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
 EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:
-    return re.sub(EMAIL_AT, "@", value) if "\n" in value else value
+    return re.sub(EMAIL_AT, "@", value) if LINE_BREAK_RE.search(value) else value
 
 
 EMAIL_PATTERN: Final = PatternSpec(
@@ -231,6 +232,7 @@ PHONE_CONTEXT: Final[tuple[str, ...]] = (
 _PEM_DASHES: Final = "-" * 5
 _PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
 _PEM_FOOTER: Final = _PEM_DASHES + "END"
+USERNAME_FIELD: Final = r"用户名|user[ _-]?name"
 _ENV_PREFIX: Final = r"(?:[a-z][a-z0-9_-]{0,62}[_-])?"
 _TOKEN_FIELD: Final = (
     rf"(?!(?:max|input|output|total|order|invoice|tracking)[_-]token){_ENV_PREFIX}(?:token|secret(?:[ _-]?key)?)"
@@ -241,7 +243,7 @@ _OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
 _CREDENTIAL_FIELDS: Final = (
     (
         "LOGIN_ACCOUNT",
-        r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account",
+        rf"登录账[户号]|账[户号]|帐号|登录名|{USERNAME_FIELD}|login[ _-]?(?:id|name)|account",
         ("账", "帐", "用户名", "登录名", "user", "login", "account"),
     ),
     ("PUBLIC_KEY", r"公钥|public[ _-]?key", ("公钥", "public")),
@@ -2083,7 +2085,7 @@ def _local_contact_candidates(
     if not is_remote:
         return
     check_email: Final = "EMAIL_ADDRESS" in cfg.entities and "@" in text
-    if check_email and ("\n" in text or CJK_CHAR_RE.search(text)):
+    if check_email and (LINE_BREAK_RE.search(text) or CJK_CHAR_RE.search(text)):
         for match in re.finditer(EMAIL_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
     if _Signal.CN_ID in signals and cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:

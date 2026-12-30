@@ -65,6 +65,8 @@ from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
     EMAIL_AT,
+    LINE_BREAK_RE,
+    USERNAME_FIELD,
     PiiDetector,
     canonical_email,
     detect_language,
@@ -537,12 +539,14 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 # original credential scan intact so the value is still isolated from remote NER.
 _WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
 _WORKFLOW_ACCOUNT: Final = re.compile(
-    r"(?:^|[：:；;。\n])[ \t]*(?i:Account)[ \t]*=[ \t]*"
+    rf"(?:^|[：:；;。]|{LINE_BREAK_RE.pattern})[ \t]*(?i:Account)[ \t]*=[ \t]*"
     rf"(?P<account>{_WORKFLOW_ID.pattern})"
-    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
+    rf"[ \t]*[;；][ \t]*(?:{LINE_BREAK_RE.pattern}[ \t]*)?(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
-    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth(?!or[ \t]*[:：])|token|username",
+    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ _-]?in|sign[ _-]?in|password|credential|"
+    r"auth(?!or[ \t]*[:：=])|token|username|"
+    rf"(?:{USERNAME_FIELD})(?=[ \t]*(?:[:：=是为]|{LINE_BREAK_RE.pattern}|$))",
     re.I,
 )
 
