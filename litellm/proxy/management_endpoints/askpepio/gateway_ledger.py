@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import chain
@@ -13,6 +14,8 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import Field
+
+from litellm.llms.openai.chat_attempts import ChatAttempt
 
 from .gateway_policy import Budget, Budgets, Catalog, Contract, Identifier, Privacy, Rate, Revision
 from .store import GatewayDB
@@ -470,11 +473,24 @@ async def record(db: GatewayDB, entry: Entry) -> None:
         entry.status,
         entry.reserved,
         entry.snapshot.model_dump_json(),
-        json.dumps(entry.audit),
+        json.dumps({**entry.audit, "outbound_attempts": []} if entry.status in ("blocked", "denied") else entry.audit),
         _utc_parameter(entry.created_at, precision="milliseconds"),
     )
     if not created:
         raise HTTPException(409, "request_already_admitted")
+
+
+async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tuple[ChatAttempt, ...]) -> None:
+    # SpendLogs aggregate logical calls. Keep HTTP dispatches independent of usage and reconciliation.
+    updated: Final = await db.query_raw(
+        """UPDATE "AskPepio_GatewayCall" SET audit=jsonb_set(audit,'{outbound_attempts}',$3::jsonb)
+        WHERE org_id=$1 AND call_id=$2 AND status NOT IN ('blocked','denied') RETURNING call_id""",
+        org,
+        call_id,
+        json.dumps(tuple(asdict(attempt) for attempt in attempts)),
+    )
+    if not updated:
+        raise RuntimeError("managed_dispatch_audit_missing")
 
 
 async def entries(

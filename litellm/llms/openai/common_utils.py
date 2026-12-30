@@ -49,6 +49,7 @@ from litellm.llms.custom_httpx.http_handler import (
     http2_enabled,
     normalize_keepalive_timeout,
 )
+from litellm.llms.openai.chat_attempts import chat_attempt_hooks
 from litellm.llms.openai_like.common_utils import accepts_openai_key
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
@@ -369,6 +370,7 @@ class OpenAIAsyncHTTPClient(httpx.AsyncClient):
             timeout=_OPENAI_HTTPX_DEFAULT_TIMEOUT,
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
+            event_hooks=chat_attempt_hooks(),
             headers=ACCEPT_ENCODING_HEADER,
         )
 
@@ -729,6 +731,7 @@ class BaseOpenAILLM:
             limits=limits,
             follow_redirects=True,
             http2=use_http2,
+            event_hooks=chat_attempt_hooks(),
             headers=ACCEPT_ENCODING_HEADER,
         )
 

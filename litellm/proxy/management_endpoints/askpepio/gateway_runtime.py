@@ -26,6 +26,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
+from litellm.llms.openai.chat_attempts import ChatAttempt
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
@@ -54,7 +55,19 @@ from litellm.types.utils import ModelResponse
 from .gateway_api import runtime_store
 from .gateway_diagnostics import EARLY_FAILURES
 from .gateway_files import ImagePart, ImageURL, Incoming, Layout, Picture, expand
-from .gateway_ledger import Context, Entry, Identity, Settings, Snapshot, can_restore, denial, record, resolve, revision
+from .gateway_ledger import (
+    Context,
+    Entry,
+    Identity,
+    Settings,
+    Snapshot,
+    can_restore,
+    denial,
+    record,
+    record_dispatches,
+    resolve,
+    revision,
+)
 from .gateway_policy import Catalog, Contract, ModelRule
 from .gateway_providers import Providers, RouterModel, router_model, usd_cny_rate
 from .store import GatewayDB, PrismaAskPepioStore
@@ -184,6 +197,14 @@ class Managed:
     @property
     def _tool_names(self) -> frozenset[str]:
         return frozenset(t.function.name for t in self.tools or ())
+
+    async def record_attempts(self, org: str, attempts: tuple[ChatAttempt, ...]) -> None:
+        try:
+            await asyncio.wait_for(
+                record_dispatches(self.store.gateway_reader(), org, self.call_id, attempts), timeout=1
+            )
+        except Exception:  # noqa: BLE001  # Preserve the provider response or original exception on audit failure.
+            verbose_proxy_logger.warning("event=managed_dispatch_audit_failed call_id=%s", self.call_id)
 
     async def _allowed(self) -> bool:
         return await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key)
@@ -782,10 +803,13 @@ async def admit(
         await record(db, entry)
     if reason:
         if reason == "privacy_blocked":
-            raise protected.block_error()
+            error: Final = protected.block_error()
+            error.headers = {**(error.headers or {}), "X-Request-ID": call_id}
+            raise error
+        headers: Final = {"X-Request-ID": call_id}
         if reason == "input_limit":
-            raise HTTPException(422, reason)
-        raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason)
+            raise HTTPException(422, reason, headers=headers)
+        raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason, headers=headers)
     metadata: Final = chat.metadata or {}
     permits_logging: Final = not metadata.get("turn_off_message_logging") and not _no_retention(metadata)
     return Managed(
