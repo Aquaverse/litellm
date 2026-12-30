@@ -818,11 +818,65 @@ def test_ocr_label_boundaries(text: str) -> None:
     assert not ocr_credentials(text)
 
 
-def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "label",
+    [
+        "验证码：\n",
+        "短 信 验 证 码：",
+        "动\n态 码＝\n",
+        "O T P: ",
+        "Verification Co de:\n",
+        "one-time-password:\n",
+        "访 问 令 牌：\n",
+        "to ken：",
+        "Access_To ken:\n",
+        "refresh token:\n",
+        "se cret key：\n",
+    ],
+)
+def test_ocr_split_codes_and_tokens_are_blocked_or_masked(label: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    value: Final = "123" + str(456)
+    text: Final = "表格\n" + label + value + "\nReport"
+    assert {text[hit.start : hit.end] for hit in ocr_credentials(text)} == {value}
+    context: Final = ScanContext(ocr_fields=range(1))
+    denied: Final = protect((("attachment", text),), Privacy(scope="all"), Preferences(), context=context)
+    assert denied.blocked and denied.block_reasons == (("attachment", "SECRET"),)
+    mask: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    masked: Final = protect((("attachment", text),), mask, Preferences(), context=context)
+    assert masked.texts == (text.replace(value, "[REDACTED]"),)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "验 证 码：\n姓 名：sample",
+        "动 态 码：60 秒",
+        "验 证 码：2026 年",
+        "to ken：\nPhone: sample",
+        "访 问 令 牌：\n手 机 号：sample",
+        "se cret key：\n批 次：sample",
+        "max_to ken: 256",
+        "total t o k e n: 256",
+        "photoTP: sample",
+        "Verification code policy: sample",
+    ],
+)
+def test_ocr_code_labels_preserve_ordinary_fields_and_counts(text: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    assert not ocr_credentials(text)
+
+
+@pytest.mark.parametrize(
+    "field", ["pass\nword=" + "sample", "验 证 码：\n" + str(123456), "Access_To ken:\n" + "sample"]
+)
+def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
 
     monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
-    texts: Final = iter(("", "pass\nword=" + "sample", "登录账 号：" + "reader"))
+    texts: Final = iter(("", field, "登录账 号：" + "reader"))
 
     def recognize(*_args: object) -> vision_pixels.Scan:
         text: Final = next(texts)

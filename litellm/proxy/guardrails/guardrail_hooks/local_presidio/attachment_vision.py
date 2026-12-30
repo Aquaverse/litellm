@@ -28,15 +28,40 @@ from .vision_pixels import Scan, compact, deskew, encode, normalize, recognize, 
 
 LocalCheck: TypeAlias = Callable[[str], tuple[SpanTuple, ...]]
 
+
+def _ocr_label_pattern(label: str) -> str:
+    return r"\s*(?:[_-]\s*)?".join(r"\s*".join(word) for word in label.split())
+
+
 # Normalize only labels adjoining a field separator. Keep values and OCR box offsets intact.
 _OCR_LABELS: Final = "|".join(
-    r"\s*".join(label)
+    _ocr_label_pattern(label)
     for label in (
         "password",
         "passwd",
         "pwd",
         "密码",
         "口令",
+        "验证码",
+        "动态码",
+        "动态口令",
+        "otp",
+        "verification code",
+        "one time password",
+        "令牌",
+        "访问令牌",
+        "刷新令牌",
+        "认证令牌",
+        "token",
+        "access token",
+        "refresh token",
+        "auth token",
+        "session token",
+        "api token",
+        "bearer token",
+        "id token",
+        "secret",
+        "secret key",
         "登录账号",
         "登录账户",
         "账号",
@@ -59,8 +84,11 @@ _OCR_LABELS: Final = "|".join(
     )
 )
 _OCR_FIELD: Final = re.compile(rf"(?<![a-z0-9_])({_OCR_LABELS})\s*([:=：＝])(\s*)(?=\S)", re.I)
+_TOKEN_COUNT: Final = re.compile(r"(?<![a-z0-9_])(?:max|input|output|total|order|invoice|tracking)[ \t-]+\Z", re.I)
 _FORM_FIELD: Final = re.compile(
-    r"(?:姓\s*名|手\s*机|电\s*话|邮\s*箱|地\s*址|项\s*目|任\s*务|备\s*注|授权人|phone|name|email|address)\s*[:：]", re.I
+    r"(?:姓\s*名|手\s*机(?:\s*号(?:\s*码)?)?|电\s*话|邮\s*箱|地\s*址|项\s*目|任\s*务|备\s*注|授权人"
+    r"|(?:工\s*单|批\s*次)(?:\s*号)?|phone|name|email|address)\s*[:：]",
+    re.I,
 )
 
 
@@ -70,7 +98,10 @@ def _join_label(match: re.Match[str]) -> str:
         return match[0][:-1] + "\n"
     if "\n" in match[3] and _FORM_FIELD.match(match.string, match.end()):
         return match[0]
-    return ("".join(match[1].split()) + match[2].replace("＝", "=")).ljust(len(match[0]))
+    label: Final = "".join(match[1].split())
+    if label.lower() == "token" and _TOKEN_COUNT.search(match.string, max(0, match.start() - 32), match.start()):
+        return match[0]
+    return (label + match[2].replace("＝", "=")).ljust(len(match[0]))
 
 
 RecordCredential: TypeAlias = Callable[[str], None]
