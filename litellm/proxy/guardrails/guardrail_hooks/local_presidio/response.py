@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from typing import Final
 
-from litellm.cost.shared.guardrail_cost import object_items
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.rust_bridge import _rust
 
 from .contact_checks import ContactCheckFilter, hide_check_results
+from .notices import NoticeBuffer, strip_replacement_notice
 from .reply_fields import MAX_REPLY_CHARS, ReplyFields
 from .restorer import (
     ChatToolBuffer,
@@ -33,7 +34,8 @@ async def display(
     hidden_checks: frozenset[str] = frozenset(),
     reply_fields: ReplyFields | None = None,
 ) -> str:
-    filtered: Final = hide_check_results(text, hidden_checks)
+    visible: Final = strip_replacement_notice(text) if final and not left_context else text
+    filtered: Final = hide_check_results(visible, hidden_checks)
     safe: Final = reply_fields.validate(filtered) if reply_fields and final and not left_context else filtered
     if not restore or not safe:
         return safe
@@ -41,6 +43,42 @@ async def display(
         safe, restore, left_context=left_context, allow_bare_tail=final and phone_tail_requested
     )
     return restored if restored != safe and await allowed() else safe
+
+
+def _discard_provider_notices(response: object) -> bool:
+    def containers() -> Iterator[object]:
+        yield response
+        for choice in object_items(get_container_field(response, "choices")):
+            yield choice
+            for field in ("message", "delta"):
+                message = get_container_field(choice, field)
+                if message is not None:
+                    yield message
+                    yield from object_items(get_container_field(message, "content"))
+
+    removed = False  # rebind-ok: a passthrough event needs re-encoding only if a notice was present
+    for container in containers():
+        fields = container if is_str_keyed_dict(container) else get_container_field(container, "model_extra")
+        if is_str_keyed_dict(fields) and "privacy_notice" in fields:
+            fields.pop("privacy_notice")
+            removed = True
+    return removed
+
+
+def _visible_blocks(content: object) -> Iterator[tuple[object, str]]:
+    def texts() -> Iterator[tuple[object, str]]:
+        for block in object_items(content):
+            text = get_container_field(block, "text")
+            if isinstance(text, str) and get_container_field(block, "type") in ("text", "output_text"):
+                yield block, text
+
+    blocks: Final = tuple(texts())
+    visible_text: Final = strip_replacement_notice("".join(text for _, text in blocks))
+    remaining = len(visible_text)  # rebind-ok: split at original offsets
+    for block, text in blocks:
+        visible = text[:remaining]
+        remaining -= len(visible)
+        yield block, visible
 
 
 async def restore_response(
@@ -55,6 +93,7 @@ async def restore_response(
     hidden_checks: frozenset[str] = frozenset(),
     reply_fields: ReplyFields | None = None,
 ) -> None:
+    _discard_provider_notices(response)
     choices: Final = object_items(get_container_field(response, "choices"))
     edits: Final[list[tuple[object, str, str]]] = []  # mutable-ok: authorize the client copy atomically
     restorer: Final = TextRestorer(restore)
@@ -62,7 +101,7 @@ async def restore_response(
     def prepare(target: object, key: str, text: str, fields: ReplyFields | None = None) -> None:
         filtered: Final = hide_check_results(text, hidden_checks)
         safe: Final = fields.validate(filtered) if fields else filtered
-        if safe != text:
+        if safe != get_container_field(target, key):
             set_container_field(target, key, safe)
         if restore:
             visible: Final = restorer.restore(safe, allow_bare_tail=phone_tail_requested)
@@ -78,14 +117,10 @@ async def restore_response(
                 and not choice_has_tool_calls(choice)
                 and not get_container_field(message, "refusal")
             )
-            prepare(message, "content", content, reply_fields if complete else None)
-        elif restore or hidden_checks:
-            for block in object_items(content):
-                if get_container_field(block, "type") not in ("text", "output_text"):
-                    continue
-                text = get_container_field(block, "text")
-                if isinstance(text, str):
-                    prepare(block, "text", text)
+            prepare(message, "content", strip_replacement_notice(content), reply_fields if complete else None)
+        else:
+            for block, text in _visible_blocks(content):
+                prepare(block, "text", text)
         edits.extend(chat_argument_edits(message, tool_restore, tool_names))
     show: Final = privacy_notice and len(choices) == 1 and not choice_has_tool_calls(choices[0])
     if (edits or show) and await allowed():
@@ -97,6 +132,14 @@ async def restore_response(
 
 def _event(event: Mapping[str, object], choice: Mapping[str, object]) -> str:
     return "data: " + json.dumps({**event, "choices": [choice]}) + "\n\n"
+
+
+def _provider_event(chunk: str | bytes) -> tuple[str, Mapping[str, object] | None]:
+    line: Final = chunk.decode() if isinstance(chunk, bytes) else chunk
+    event: Final = loads_json_object(line[5:]) if line.startswith("data:") else None
+    if event and _discard_provider_notices(event):
+        return "data: " + json.dumps(event) + "\n\n", event
+    return line, event
 
 
 async def _finish(
@@ -130,6 +173,7 @@ async def _finish(
 class _ReplyBuffer:
     def __init__(self, fields: ReplyFields | None, hidden_checks: frozenset[str]) -> None:
         self._fields = fields
+        self._notice: Final = NoticeBuffer()
         self._checks: Final = ContactCheckFilter(hidden_checks) if hidden_checks else None
         self._line: Final[list[str]] = []  # mutable-ok: retain an incomplete line across deltas
         self.refused = False
@@ -137,6 +181,9 @@ class _ReplyBuffer:
         self._length = 0
 
     def feed(self, content: str) -> str:
+        return self._feed_visible(self._notice.feed(content))
+
+    def _feed_visible(self, content: str) -> str:
         if not self._fields:
             return self._feed_lines(content)
         self._length += len(content)
@@ -165,10 +212,11 @@ class _ReplyBuffer:
         return text
 
     def finish(self, complete: bool) -> str:
+        ready: Final = self._feed_visible(self._notice.finish())
         pending: Final = "".join(self._line) + self._take()
         self._line.clear()
         safe: Final = self._checks.apply(pending) if self._checks else pending
-        return self._fields.validate(safe) if complete and self._fields and not self.refused else safe
+        return ready + (self._fields.validate(safe) if complete and self._fields and not self.refused else safe)
 
 
 async def restore_stream(
@@ -210,8 +258,7 @@ async def restore_stream(
 
     try:
         async for chunk in source:
-            line = chunk.decode() if isinstance(chunk, bytes) else chunk
-            event = loads_json_object(line[5:]) if line.startswith("data:") else None
+            line, event = _provider_event(chunk)
             choices = object_items(event.get("choices")) if event else ()
             choice = as_str_mapping(choices[0]) if len(choices) == 1 else None
             if event is None or choice is None:
