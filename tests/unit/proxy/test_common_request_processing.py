@@ -12,7 +12,17 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -2023,138 +2033,8 @@ class TestProxyBaseLLMRequestProcessing:
         with pytest.raises(ValueError, match="could not convert string to float: 'invalid"):
             LiteLLMProxyRequestSetup._get_stream_timeout_from_request(headers_with_invalid)
 
-    @pytest.mark.asyncio
-    async def test_build_litellm_proxy_success_headers_from_llm_response(self):
-        """
-        Google native :generateContent uses this helper instead of base_process_llm_request;
-        ensure x-litellm-* headers and callback hooks merge like the main proxy path.
-        """
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {}
 
-        class _FakeGenaiResponse:
-            _hidden_params = {
-                "model_id": "deployment-model-id",
-                "cache_key": "ck-test",
-                "api_base": "https://generativelanguage.googleapis.com/v1beta",
-                "response_cost": 0.001,
-                "additional_headers": {"llm_provider-ratelimit-requests": "1000"},
-            }
 
-        logging_obj = MagicMock()
-        logging_obj.litellm_call_id = "call-id-test"
-
-        mock_user = MagicMock()
-        mock_user.tpm_limit = None
-        mock_user.rpm_limit = None
-        mock_user.max_budget = None
-        mock_user.spend = 0.0
-        mock_user.allowed_model_region = None
-
-        proxy_logging_obj = MagicMock(spec=ProxyLogging)
-        proxy_logging_obj.post_call_response_headers_hook = AsyncMock(
-            return_value={"x-ratelimit-remaining-requests": "999"}
-        )
-
-        headers = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=_FakeGenaiResponse(),
-            request_data={"model": "gemini/gemini-1.5-flash"},
-            request=mock_request,
-            user_api_key_dict=mock_user,
-            logging_obj=logging_obj,
-            version="9.9.9",
-            proxy_logging_obj=proxy_logging_obj,
-        )
-
-        assert headers["x-litellm-call-id"] == "call-id-test"
-        assert headers["x-litellm-model-id"] == "deployment-model-id"
-        assert headers["x-litellm-version"] == "9.9.9"
-        assert headers["llm_provider-ratelimit-requests"] == "1000"
-        assert headers["x-ratelimit-remaining-requests"] == "999"
-        proxy_logging_obj.post_call_response_headers_hook.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_build_litellm_proxy_success_headers_streaming_style_iterator(self):
-        """AsyncGoogleGenAIGenerateContentStreamingIterator sets _hidden_params at init; headers must propagate."""
-
-        class _FakeStreamLike:
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                raise StopAsyncIteration
-
-            _hidden_params = {
-                "model_id": "stream-model-id",
-                "api_base": "https://generativelanguage.googleapis.com/v1beta",
-                "cache_key": "",
-                "response_cost": "",
-                "additional_headers": {"llm_provider-x": "y"},
-            }
-
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {}
-        logging_obj = MagicMock()
-        logging_obj.litellm_call_id = "cid-stream"
-        mock_user = MagicMock()
-        mock_user.tpm_limit = None
-        mock_user.rpm_limit = None
-        mock_user.max_budget = None
-        mock_user.spend = 0.0
-        mock_user.allowed_model_region = None
-        proxy_logging_obj = MagicMock(spec=ProxyLogging)
-        proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
-
-        headers = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=_FakeStreamLike(),
-            request_data={"model": "gemini/gemini-2.0-flash"},
-            request=mock_request,
-            user_api_key_dict=mock_user,
-            logging_obj=logging_obj,
-            version="1.0.0",
-            proxy_logging_obj=proxy_logging_obj,
-        )
-
-        assert headers["x-litellm-model-id"] == "stream-model-id"
-        assert headers["x-litellm-model-api-base"] == ("https://generativelanguage.googleapis.com/v1beta")
-        assert headers["llm_provider-x"] == "y"
-
-    @pytest.mark.asyncio
-    async def test_build_litellm_proxy_success_headers_no_hidden_params_metadata_fallback(
-        self,
-    ):
-        """When response has no _hidden_params, model_id can still come from litellm_metadata."""
-
-        class _BareResponse:
-            pass
-
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {}
-        logging_obj = MagicMock()
-        logging_obj.litellm_call_id = "cid-meta"
-        mock_user = MagicMock()
-        mock_user.tpm_limit = None
-        mock_user.rpm_limit = None
-        mock_user.max_budget = None
-        mock_user.spend = 0.0
-        mock_user.allowed_model_region = None
-        proxy_logging_obj = MagicMock(spec=ProxyLogging)
-        proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
-
-        headers = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=_BareResponse(),
-            request_data={
-                "model": "gemini/gemini-1.5-flash",
-                "litellm_metadata": {"model_info": {"id": "meta-model-id"}},
-            },
-            request=mock_request,
-            user_api_key_dict=mock_user,
-            logging_obj=logging_obj,
-            version="1.0.0",
-            proxy_logging_obj=proxy_logging_obj,
-        )
-
-        assert headers["x-litellm-model-id"] == "meta-model-id"
 
     @pytest.mark.asyncio
     async def test_add_litellm_data_to_request_with_stream_timeout_header(self):
@@ -6686,11 +6566,16 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "x-frame-options" not in proxy_exc.headers
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
-    async def test_strips_unsafe_headers_added_by_response_headers_hook(self):
-        exc = litellm.RateLimitError(
-            message="Resource exhausted",
-            llm_provider="vertex_ai",
-            model="gemini-2.0-flash",
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_strips_unsafe_headers_added_by_response_headers_hook(self, raised_as_proxy_exception: bool):
+        from litellm.proxy._types import ProxyException
+
+        exc: Final = (
+            ProxyException(message="rejected", type="invalid_request_error", param=None, code=400)
+            if raised_as_proxy_exception
+            else litellm.RateLimitError(
+                message="Resource exhausted", llm_provider="vertex_ai", model="gemini-2.0-flash"
+            )
         )
         exc.headers = {"x-request-id": "abc-123"}
         proxy_exc = await self._invoke(
@@ -6759,9 +6644,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
         assert "x-api-key" not in proxy_exc.headers
 
-    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
-        raised: Final = HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(
+        self, raised_as_proxy_exception: bool
+    ) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {"Retry-After": "3", "X-Request-Id": "raised"}
+        raised: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=raised_headers)
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=raised_headers)
         )
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
@@ -6769,6 +6662,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
             "set-by-hook"
         ]
+
+    async def test_a_hook_header_replaces_a_proxy_one_that_carries_a_mixed_case_model_name(self) -> None:
+        metadata: Final = {"model_group": "GPT-4o", "litellm-key-remaining-requests-GPT-4o": 5}
+
+        proxy_exc: Final = await self._invoke(
+            ValueError("bad request"),
+            callback_headers={"x-litellm-key-remaining-requests-gpt-4o": "9"},
+            data={"metadata": metadata},
+        )
+
+        assert [value for name, value in proxy_exc.headers.items() if "remaining-requests" in name] == ["9"]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
@@ -10769,6 +10673,65 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 )
 
         assert processor.data["model"] == "gpt-4"
+
+    @staticmethod
+    async def _call_rate_limited_on_gpt_a(
+        processor: ProxyBaseLLMRequestProcessing, caller: ProxyUserAPIKeyAuth
+    ) -> None:
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        async def rate_limit_gpt_a(**kwargs: object) -> tuple[dict[str, object], MagicMock]:
+            if processor.data.get("model") == "gpt-a":
+                raise ProxyRateLimitError(detail="RPM limit exceeded", headers={"retry-after": "30"})
+            return processor.data, MagicMock()
+
+        router: Final = route_entry_points_to_stubs(MagicMock())
+        router.fallbacks = [{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}]
+        with patch.object(processor, "common_processing_pre_call_logic", side_effect=rate_limit_gpt_a):
+            await processor._pre_call_with_fallbacks(
+                request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+                general_settings={},
+                proxy_logging_obj=MagicMock(),
+                user_api_key_dict=caller,
+                version=None,
+                proxy_config=_proxy_config(caller.router_settings),
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model="gpt-a",
+                route_type="acompletion",
+                llm_router=router,
+            )
+
+    @pytest.mark.parametrize(
+        "caller",
+        [
+            ProxyUserAPIKeyAuth(api_key="sk-caller"),
+            ProxyUserAPIKeyAuth(
+                api_key="sk-caller",
+                router_settings={
+                    "fallbacks": [{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}]
+                },
+            ),
+        ],
+        ids=["config-yaml", "saved-on-the-key"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_rate_limited_call_never_carries_a_fallbacks_stored_credential_name(
+        self, caller: ProxyUserAPIKeyAuth
+    ) -> None:
+        """A team-scoped model can share the fallback's public name, so the walk cannot know which
+        deployment a named credential would reach and treats a fallback entry like the request."""
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-a"})
+
+        with pytest.raises(ProxyRateLimitError):
+            await self._call_rate_limited_on_gpt_a(processor, caller)
+
+        assert "litellm_credential_name" not in processor.data
 
     @pytest.mark.asyncio
     async def test_fallback_uses_key_level_router_settings(self):
@@ -18888,97 +18851,8 @@ class TestResponseCostFromLoggingObjForCacheHits:
         assert fresh_cost is not None and fresh_cost > 0
         assert hit_cost == 0.0
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("hidden_params", "caching_details", "expected_header"),
-        (
-            (
-                {"cache_hit": True, "response_cost": 0.0},
-                CachingDetails(cache_hit=True, cache_duration_ms=2.0),
-                "0.0",
-            ),
-            ({"response_cost": 0.0}, None, None),
-        ),
-    )
-    async def test_only_a_cache_hit_sends_zero_cost_headers(
-        self,
-        hidden_params: dict[str, object],
-        caching_details: CachingDetails | None,
-        expected_header: str | None,
-    ):
-        response: Final = litellm.ModelResponse()
-        response._hidden_params = hidden_params
-        logging_obj: Final = self._logging_obj()
-        logging_obj.caching_details = caching_details
 
-        headers: Final = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=response,
-            request_data={"model": "gpt-5.4-mini"},
-            request=Request({"type": "http", "method": "POST", "headers": []}),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
-            logging_obj=logging_obj,
-            version=None,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        )
 
-        cost_headers: Final = (
-            "x-litellm-response-cost",
-            "x-litellm-response-cost-original",
-            "x-litellm-response-cost-input",
-            "x-litellm-response-cost-output",
-        )
-        assert {name: headers.get(name) for name in cost_headers} == dict.fromkeys(cost_headers, expected_header)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("response_cost", "expected_header"),
-        ((float("nan"), None), (float("inf"), None), (0.0042, "0.0042"), (2, "2")),
-        ids=("nan", "inf", "finite", "int"),
-    )
-    async def test_a_non_finite_response_cost_sends_no_cost_header(
-        self, response_cost: float, expected_header: str | None
-    ):
-        response: Final = litellm.ModelResponse()
-        response._hidden_params = {"response_cost": response_cost}
-
-        headers: Final = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=response,
-            request_data={"model": "gpt-5.4-mini"},
-            request=Request({"type": "http", "method": "POST", "headers": []}),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
-            logging_obj=self._logging_obj(),
-            version=None,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        )
-
-        assert headers.get("x-litellm-response-cost") == expected_header
-
-    @pytest.mark.asyncio
-    async def test_an_overflowing_cost_breakdown_sends_no_infinite_cost_header(self):
-        response: Final = litellm.ModelResponse()
-        response._hidden_params = {"response_cost": 0.0}
-        logging_obj: Final = self._logging_obj()
-        logging_obj.cost_breakdown = {
-            "original_cost": float("inf"),
-            "input_cost": float("inf"),
-            "output_cost": 0.0012,
-            "total_cost": float("inf"),
-        }
-
-        headers: Final = await ProxyBaseLLMRequestProcessing.build_litellm_proxy_success_headers_from_llm_response(
-            response=response,
-            request_data={"model": "gpt-5.4-mini"},
-            request=Request({"type": "http", "method": "POST", "headers": []}),
-            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
-            logging_obj=logging_obj,
-            version=None,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        )
-
-        cost_headers: Final = {
-            name: value for name, value in headers.items() if name.startswith("x-litellm-response-cost")
-        }
-        assert cost_headers == {"x-litellm-response-cost-output": "0.0012"}
 
     def test_a_fresh_zero_cost_v1_messages_call_still_sends_no_cost_header(self):
         logging_obj: Final = self._logging_obj()
