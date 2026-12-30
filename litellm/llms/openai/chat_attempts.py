@@ -38,6 +38,7 @@ class ChatAttempt:
     policy_version: int | None = None
     origin_sha256: str | None = None
     provider_request_id_sha256: str | None = None
+    provider_response_id_sha256: str | None = None
     upstream_gateway_call_id_sha256: str | None = None
     stream: bool | None = None
     stream_completed: bool | None = None
@@ -229,6 +230,57 @@ async def _headers(response: httpx.Response) -> None:
             provider_request_id_sha256=_receipt(response.headers.get_list("x-request-id")),
             upstream_gateway_call_id_sha256=_receipt(response.headers.get_list("x-litellm-call-id")),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseReceipt:
+    events: dict[str, ChatAttempt]  # mutable-ok: the stream outlives its routing context
+    attempt_id: str
+    _rejected: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+
+    def observe_event(self, frame: Mapping[str, object]) -> None:
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+        if frame.get("type") in (
+            "response.created",
+            "response.queued",
+            "response.in_progress",
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+            "response.cancelled",
+        ):
+            self.observe_id((as_str_mapping(frame.get("response")) or {}).get("id"))
+
+    def observe_id(self, value: object) -> None:
+        if self._rejected.is_set():
+            return
+        event: Final = self.events[self.attempt_id]
+        digest: Final = (
+            hashlib.sha256(value.encode()).hexdigest()
+            if isinstance(value, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,195}", value)
+            else None
+        )
+        if digest is None or event.provider_response_id_sha256 not in (None, digest):
+            self._rejected.set()
+            self.events[self.attempt_id] = replace(event, provider_response_id_sha256=None)
+        elif event.provider_response_id_sha256 is None:
+            self.events[self.attempt_id] = replace(event, provider_response_id_sha256=digest)
+
+
+def bind_response_receipt(response: httpx.Response) -> ResponseReceipt | None:
+    owner: Final = _ROUTED.get()
+    if owner is None:
+        return None
+    try:
+        key: Final[object] = response.request.extensions.get(_EXTENSION)
+    except RuntimeError:
+        return None
+    if not isinstance(key, str) or key not in owner.events:
+        return None
+    if owner.events[key].provider not in ("openai", "chatgpt"):
+        return None
+    return ResponseReceipt(owner.events, key)
 
 
 def buffered_stream_result(response: httpx.Response, status: str | None) -> None:

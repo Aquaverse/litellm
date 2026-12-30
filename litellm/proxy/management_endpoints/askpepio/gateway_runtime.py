@@ -220,6 +220,13 @@ class Managed:
 
     async def record_attempts(self, org: str, attempts: tuple[ChatAttempt, ...], *, required: bool = False) -> None:
         try:
+            if attempts and attempts[-1].kind == "fallback" and attempts[-1].state == "reserved":
+                from .gateway_failover import authorize
+
+                if not self.fallback_model:
+                    raise RuntimeError("managed_backup_forbidden")
+                await authorize(self, org, self.fallback_model, attempts=attempts)
+                return
             await asyncio.wait_for(
                 record_dispatches(self.store.gateway_reader(), org, self.call_id, attempts), timeout=1
             )

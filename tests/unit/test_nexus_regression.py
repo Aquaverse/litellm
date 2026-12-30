@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 from typing import Final
 from xml.etree import ElementTree
@@ -194,6 +195,7 @@ def test_outbound_details_distinguish_gateway_receipts_from_provider_proof() -> 
         origin_sha256=case.origin_sha256,
         upstream_gateway_call_id_sha256="d" * 64,
         provider_request_id_sha256="e" * 64,
+        provider_response_id_sha256="f" * 64,
         stream_completed=False,
     )
     audit: Final = Audit(request_id="r", status="failed", outbound_attempts=(attempt,))
@@ -215,6 +217,18 @@ def test_outbound_details_distinguish_gateway_receipts_from_provider_proof() -> 
     provider: Final = receipt.model_copy(update={"source": "provider", "receipt_sha256": "e" * 64})
     received: Final = Receiver(request_id="r", complete=True, receipts=(provider,))
     assert reconcile((case,), (audit,), (received,), require_provider=True) == (Result(1, "verified"),)
+    response: Final = receipt.model_copy(update={"source": "provider_response", "receipt_sha256": "f" * 64})
+    body: Final = Receiver(request_id="r", complete=True, receipts=(response,))
+    assert reconcile((case,), (audit,), (body,), require_provider=True) == (Result(1, "verified"),)
+    for source, other_digest in (
+        ("provider_response", "d"),
+        ("provider_response", "e"),
+        ("provider", "f"),
+        ("gateway", "f"),
+    ):
+        wrong = receipt.model_copy(update={"source": source, "receipt_sha256": other_digest * 64})
+        mismatch = Receiver(request_id="r", complete=True, receipts=(wrong,))
+        assert reconcile((case,), (audit,), (mismatch,)) == (Result(1, "receipt_mismatch", 1),)
     assert reconcile((case,), (audit,), ()) == (Result(1, "missing_receiver"),)
     for change, reason in (
         ({"restricted_marker_seen": True}, "restricted_marker"),
@@ -223,3 +237,75 @@ def test_outbound_details_distinguish_gateway_receipts_from_provider_proof() -> 
     ):
         changed = Receiver(request_id="r", complete=True, receipts=(provider.model_copy(update=change),))
         assert reconcile((case,), (audit,), (changed,)) == (Result(1, reason, 1),)
+
+
+@pytest.mark.parametrize(
+    ("status", "backup", "first", "kind", "last", "expected_code"),
+    [
+        ("settled", "other", 504, "fallback", 200, 0),
+        ("unknown", "other", 504, "fallback", 200, 1),
+        ("settled", "main", 504, "fallback", 200, 1),
+        ("failed", "other", 504, "fallback", 0, 1),
+        ("settled", "other", 403, "retry", 200, 1),
+        ("settled", "other", 401, "fallback", 200, 1),
+        ("settled", "other", 200, "fallback", 200, 1),
+    ],
+)
+def test_outbound_cli_rejects_matching_receipts_for_invalid_outcomes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    backup: str,
+    first: int,
+    kind: str,
+    last: int,
+    expected_code: int,
+) -> None:
+    from tests.nexus.reconcile_outbound import main
+
+    case: Final = {
+        "request_id": "one",
+        "primary": "main",
+        "backup": backup,
+        "origin_sha256": "f" * 64,
+        "policy_version": 1,
+        "blocked": False,
+    }
+    target: Final = backup if kind == "fallback" else "main"
+    route: Final = (("primary", "main", first, "a"), (kind, target, last, "b"))
+    attempts: Final = tuple(
+        {
+            "attempt_id": digest,
+            "state": "headers",
+            "kind": step,
+            "policy_version": 1,
+            "stream": True,
+            "stream_completed": True if code == 200 else None,
+            "model_group": model,
+            "origin_sha256": "f" * 64,
+            "http_status": code,
+            "provider_request_id_sha256": digest * 64,
+        }
+        for step, model, code, digest in route
+    )
+    receipts: Final = tuple(
+        {
+            "source": "provider",
+            "receipt_sha256": digest * 64,
+            "model_group": model,
+            "origin_sha256": "f" * 64,
+            "http_status": code,
+            "stream_completed": True if code == 200 else None,
+            "restricted_marker_seen": False,
+        }
+        for _, model, code, digest in route
+    )
+    audit: Final = {"request_id": "one", "status": status, "outbound_attempts": attempts}
+    receiver: Final = {"request_id": "one", "complete": True, "receipts": receipts}
+    paths: Final = tuple(tmp_path / name for name in ("cases.json", "audits.json", "receivers.json"))
+    for path, record in zip(paths, (case, audit, receiver), strict=True):
+        path.write_text(json.dumps([record]))
+    monkeypatch.setattr(sys, "argv", ["reconcile_outbound.py", *map(str, paths)])
+    assert main() == expected_code
+    assert json.loads(capsys.readouterr().out) == {"verified": 1 - expected_code, "client_requests": 1}

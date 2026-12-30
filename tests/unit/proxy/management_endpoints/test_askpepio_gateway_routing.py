@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import httpx
 import pytest
@@ -18,6 +18,10 @@ from litellm.llms.openai.chat_attempts import ChatAttempt, ChatAttempts, observe
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.management_endpoints.askpepio.gateway_routing import route_managed
 from litellm.types.utils import ModelResponse
+
+if TYPE_CHECKING:
+    from litellm.router_api import RoutingContext
+    from litellm.types.router import FallbackAccessCheck, FallbackBudgetCheck, FallbackRateLimitCheck
 
 _MESSAGE: Final = {"role": "user", "content": "after masking"}
 
@@ -36,8 +40,14 @@ class _Chat:
         delay: int = 0,
         cooldown: bool = False,
         backup_origin: str = "https://model.example.invalid/v1",
+        backup_guardrail: bool = False,
+        primary_provider: str = "openai",
+        access_check: FallbackAccessCheck | None = None,
+        budget_check: FallbackBudgetCheck | None = None,
+        rate_limit_check: FallbackRateLimitCheck | None = None,
     ) -> None:
         self.attempts: Final = ChatAttempts("managed", model_group="first", persist=_persist, max_attempts=3)
+        self.auth: Final = UserAPIKeyAuth(user_id="server")
         self.checked: Final[list[str]] = []  # mutable-ok: observe each authorization at the transport boundary
         self.received: Final[list[str]] = []  # mutable-ok: capture requests independently of the audit
         self.statuses: Final = iter(statuses)
@@ -45,21 +55,28 @@ class _Chat:
         self.cooldown: Final = cooldown
         transport: Final = httpx.MockTransport(self.receive)
         monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda self, url: transport)
+        guarded: Final = (("second", True),) if backup_guardrail else ()
+        groups: Final = (("first", False), ("second", False), ("other", False), *guarded)
         self.router: Final = Router(
             model_list=[
                 {
                     "model_name": model,
+                    "model_info": {"id": f"deployment-{index}"},
                     "litellm_params": {
-                        "model": "openai/" + model,
+                        "model": f"{primary_provider if model == 'first' else 'openai'}/{model}",
                         "api_base": backup_origin if model == "second" else "https://model.example.invalid/v1",
                         "api_key": "<API_KEY>",
                         "max_retries": 3,
+                        **({"guardrails": ["additional-policy"]} if needs_policy else {}),
                     },
                 }
-                for model in ("first", "second", "other")
+                for index, (model, needs_policy) in enumerate(groups)
             ],
             num_retries=retries,
             disable_cooldowns=not cooldown,
+            fallback_access_check=access_check,
+            fallback_budget_check=budget_check,
+            fallback_rate_limit_check=rate_limit_check,
             fallbacks=[{"first": ["other"]}],
             retry_policy={"DefaultRetries": 3},
         )
@@ -99,7 +116,7 @@ class _Chat:
                 data={"model": "first", "messages": [dict(_MESSAGE)], **(extra or {})},
                 llm_router=self.router,
                 user_model=None,
-                user_api_key_dict=UserAPIKeyAuth(),
+                user_api_key_dict=self.auth,
                 attempts=self.attempts,
                 fallback_model=fallback,
                 authorize=check,
@@ -242,3 +259,111 @@ async def test_cooldown_during_retry_preserves_the_confirmed_failure_for_the_bac
     assert chat.checked == ["first", "second"]
     assert chat.received == ["first", "second"]
     assert [(e.kind, e.reason) for e in chat.attempts.events.values()] == [("primary", None), ("fallback", "http_503")]
+
+
+@pytest.mark.asyncio
+async def test_backup_cannot_bypass_a_guardrail_on_one_of_its_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    chat: Final = _Chat(monkeypatch, (504, 200), retries=0, backup_guardrail=True)
+    with pytest.raises(HTTPException, match="managed_backup_guardrails_required") as rejected:
+        await chat.send()
+    assert rejected.value.status_code == 403
+    assert chat.received == ["first"]
+    assert not chat.checked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["access", "budget", "rate"])
+@pytest.mark.parametrize("decision", ["deny", "unavailable", "allow"])
+async def test_backup_policy_uses_the_authenticated_caller(
+    monkeypatch: pytest.MonkeyPatch, policy: str, decision: str
+) -> None:
+    checked: Final[list[tuple[str, object]]] = []  # mutable-ok: capture the target and identity seen by the limiter
+
+    async def limit(*, model: str, request_kwargs: Mapping[str, object], ctx: RoutingContext) -> bool:
+        metadata: Final = request_kwargs.get("metadata")
+        assert isinstance(metadata, Mapping)
+        checked.append((model, metadata.get("user_api_key_auth")))
+        if decision == "unavailable":
+            raise RuntimeError("limiter offline")
+        return decision == "allow"
+
+    chat: Final = _Chat(
+        monkeypatch,
+        (503, 200),
+        retries=0,
+        access_check=limit if policy == "access" else None,
+        budget_check=limit if policy == "budget" else None,
+        rate_limit_check=limit if policy == "rate" else None,
+    )
+    request: Final = {"metadata": {"user_api_key_auth": {"user_id": "untrusted"}}}
+    if decision == "allow":
+        assert isinstance(await chat.send(extra=request), ModelResponse)
+        assert chat.received == ["first", "second"]
+    else:
+        detail: Final = "managed_backup_rate_limited" if policy == "rate" else "managed_fallback_not_allowed"
+        with pytest.raises(HTTPException, match=detail) as rejected:
+            await chat.send(extra=request)
+        assert rejected.value.status_code == (429 if policy == "rate" else 403)
+        assert chat.received == ["first"]
+        assert [event.kind for event in chat.attempts.events.values()] == ["primary"]
+    assert chat.checked == ["second"]
+    assert checked == [("second", chat.auth)]
+
+
+@pytest.mark.asyncio
+async def test_incompatible_provider_is_rejected_before_the_first_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    chat: Final = _Chat(monkeypatch, (200,), primary_provider="aiohttp_openai")
+    with pytest.raises(HTTPException, match="managed_transport_unsupported") as rejected:
+        await chat.send()
+    assert rejected.value.status_code == 403
+    assert not chat.received
+    assert not chat.checked
+    assert not chat.attempts.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["custom_openai", "groq"])
+async def test_compatible_primary_transports_must_still_report_the_dispatch(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    chat: Final = _Chat(monkeypatch, (200,), primary_provider=provider)
+    assert isinstance(await chat.send(), ModelResponse)
+    assert chat.received == ["first"]
+    (event,) = chat.attempts.events.values()
+    assert event.kind == "primary" and event.http_status == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["backup_only", "conditional_parent", "shared"])
+async def test_backup_rechecks_server_policy_attachments_and_inherited_model_conditions(
+    monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    from litellm.proxy.policy_engine import attachment_registry, policy_registry
+
+    policies: Final = policy_registry.PolicyRegistry()
+    attachments: Final = attachment_registry.AttachmentRegistry()
+    policies.load_policies(
+        {
+            "base": {"condition": {"model": "second"}, "guardrails": {"add": ["extra"]}},
+            "shared": {"inherit": "base", "guardrails": {"add": ["common"]}},
+            "common": {"guardrails": {"add": ["common"]}},
+        }
+    )
+    if policy == "backup_only":
+        attachments.load_attachments([{"policy": "common", "models": ["second"]}])
+    else:
+        attached: Final = "shared" if policy == "conditional_parent" else "common"
+        attachments.load_attachments([{"policy": attached, "scope": "*"}])
+    monkeypatch.setattr(policy_registry, "_policy_registry", policies)
+    monkeypatch.setattr(attachment_registry, "_attachment_registry", attachments)
+    chat: Final = _Chat(monkeypatch, (503, 200), retries=0)
+    request: Final = {"metadata": {"applied_policies": ["common", "shared"], "guardrails": ["common", "extra"]}}
+    if policy == "shared":
+        assert isinstance(await chat.send(extra=request), ModelResponse)
+        assert chat.received == ["first", "second"]
+    else:
+        with pytest.raises(HTTPException, match="managed_backup_guardrails_required") as rejected:
+            await chat.send(extra=request)
+        assert rejected.value.status_code == 403
+        assert chat.received == ["first"]
+        assert [event.kind for event in chat.attempts.events.values()] == ["primary"]

@@ -17,6 +17,7 @@ import pytest
 import respx
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
+from litellm import Router
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.openai.chat_attempts import ChatAttempt, ChatAttempts, observe_chat_attempts
 from litellm.llms.openai.openai import OpenAIChatCompletion
@@ -86,6 +87,7 @@ async def test_every_sdk_retry_has_a_distinct_dispatch_even_if_the_call_fails(
             "policy_version": None,
             "origin_sha256": hashlib.sha256(b"https|model.example.invalid|").hexdigest(),
             "provider_request_id_sha256": None,
+            "provider_response_id_sha256": None,
             "upstream_gateway_call_id_sha256": None,
             "stream": stream,
             "stream_completed": None,
@@ -136,8 +138,6 @@ async def test_cached_client_does_not_mix_parallel_calls_or_capture_unmanaged_ch
 async def test_router_retry_stays_on_the_same_chat_when_sdk_retries_are_disabled(
     monkeypatch: pytest.MonkeyPatch, stream: bool, base_handler: bool
 ) -> None:
-    from litellm import Router
-
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", str(base_handler))
     attempts: Final = ChatAttempts("retry-call")
     statuses: Final = iter((504, 200))
@@ -157,7 +157,12 @@ async def test_router_retry_stays_on_the_same_chat_when_sdk_retries_are_disabled
                 ),
             )
         return httpx.Response(
-            200, json={"model": "demo", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]}
+            200,
+            json={
+                "id": "chatcmpl-private",
+                "model": "demo",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            },
         )
 
     transport: Final = httpx.MockTransport(respond)
@@ -189,6 +194,7 @@ async def test_router_retry_stays_on_the_same_chat_when_sdk_retries_are_disabled
         else:
             assert response.choices[0].message.content == "ok"
     assert tuple(event.http_status for event in attempts.events.values()) == (504, 200)
+    assert all(event.provider_response_id_sha256 is None for event in attempts.events.values())
 
 
 @pytest.mark.asyncio
@@ -278,14 +284,11 @@ async def test_sdk_retry_cannot_reuse_one_route_or_overrun_total_budget(
     assert [event.http_status for event in attempts.events.values()] == [504]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "incomplete"])
-async def test_buffered_responses_bridge_audits_the_actual_stream_result(tmp_path: Path, status: str) -> None:
-    from litellm import Router
-
+@pytest.fixture
+def responses_router(tmp_path: Path) -> Router:
     auth: Final = tmp_path / "account.json"
     auth.write_text(json.dumps({"access_token": "<TOKEN>", "expires_at": 4102444800, "account_id": "slot"}))
-    router: Final = Router(
+    return Router(
         model_list=[
             {
                 "model_name": "pool",
@@ -295,6 +298,11 @@ async def test_buffered_responses_bridge_audits_the_actual_stream_result(tmp_pat
         ],
         num_retries=0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+async def test_buffered_responses_bridge_audits_the_actual_stream_result(responses_router: Router, status: str) -> None:
     writes: Final[list[ChatAttempt]] = []  # mutable-ok: observe the order of persistence and the provider POST
 
     async def persist(events: tuple[ChatAttempt, ...]) -> None:
@@ -324,7 +332,7 @@ async def test_buffered_responses_bridge_audits_the_actual_stream_result(tmp_pat
     with respx.mock(using="httpx") as http:
         http.post("https://chatgpt.com/backend-api/codex/responses").mock(side_effect=respond)
         with observe_chat_attempts(attempts), attempts.route("pool", "primary"):
-            reply: Final = await router.acompletion(
+            reply: Final = await responses_router.acompletion(
                 model="pool", messages=[{"role": "user", "content": "test"}], stream=False, litellm_call_id="call"
             )
     assert reply.choices[0].message.content == "ok"
@@ -332,6 +340,78 @@ async def test_buffered_responses_bridge_audits_the_actual_stream_result(tmp_pat
     assert event.attempt_id == writes[0].attempt_id and event.http_status == 200
     assert event.provider == "chatgpt" and event.deployment_id == "slot"
     assert event.stream is True and event.stream_completed is (status == "completed")
+    if status == "completed":
+        assert event.provider_response_id_sha256 == hashlib.sha256(b"resp_demo").hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("created", "completed", "verified"),
+    [
+        ("resp_private", "resp_private", True),
+        ("resp_private", "resp_conflict", False),
+        ("resp_bad id", "resp_bad id", False),
+        ("chatcmpl_other", "chatcmpl_other", False),
+        (None, "resp_private", False),
+        (None, None, False),
+    ],
+)
+async def test_response_receipt_uses_only_an_unambiguous_provider_id(
+    responses_router: Router, stream: bool, created: str | None, completed: str | None, verified: bool
+) -> None:
+    message: Final = {
+        "id": "msg_private",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+    }
+    base: Final = {"object": "response", "model": "gpt-6.3-astra", "created_at": 1780000000}
+    start: Final = {**base, **({"id": created} if created else {}), "status": "in_progress", "output": []}
+    end: Final = {**base, **({"id": completed} if completed else {}), "status": "completed", "output": [message]}
+    frames: Final = (
+        {"type": "response.created", "response": start},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_private",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "ok",
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": message},
+        {"type": "response.completed", "response": end},
+    )
+    text: Final = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+
+    async def persist(events: tuple[ChatAttempt, ...]) -> None:
+        assert "resp_" not in repr(events) and "msg_private" not in repr(events)
+
+    attempts: Final = ChatAttempts("call", persist=persist)
+    with respx.mock(using="httpx") as http:
+        http.post("https://chatgpt.com/backend-api/codex/responses").respond(
+            200, text=text, headers={"content-type": "text/event-stream"}
+        )
+        with observe_chat_attempts(attempts), attempts.route("pool", "primary"):
+            call: Final = responses_router.acompletion(
+                model="pool", messages=[{"role": "user", "content": "test"}], stream=stream, litellm_call_id="call"
+            )
+            if completed is None and not stream:
+                # The buffered adapter rejects a response missing its required ID during conversion.
+                with pytest.raises(APIConnectionError, match="no attribute 'id'"):
+                    await call
+            else:
+                reply: Final = await call
+        # The proxy consumes the stream after the route and observation contexts have exited.
+        if stream:
+            assert [chunk async for chunk in reply]
+        elif completed is not None:
+            assert reply.choices[0].message.content == "ok"
+    (event,) = attempts.events.values()
+    assert event.http_status == 200 and event.provider == "chatgpt"
+    assert event.provider_request_id_sha256 is None and event.upstream_gateway_call_id_sha256 is None
+    assert event.provider_response_id_sha256 == (hashlib.sha256(b"resp_private").hexdigest() if verified else None)
+    assert "resp_" not in repr(event) and "msg_private" not in repr(event)
 
 
 @pytest.mark.asyncio

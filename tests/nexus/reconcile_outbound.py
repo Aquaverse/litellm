@@ -41,6 +41,7 @@ class Attempt(BaseModel):
     origin_sha256: Digest | None = None
     policy_version: int | None = None
     provider_request_id_sha256: Digest | None = None
+    provider_response_id_sha256: Digest | None = None
     upstream_gateway_call_id_sha256: Digest | None = None
     stream: bool | None = None
     stream_completed: bool | None = None
@@ -53,7 +54,7 @@ class Audit(_Record):
 
 class Receipt(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-    source: Literal["provider", "gateway"]
+    source: Literal["provider", "provider_response", "gateway"]
     receipt_sha256: Digest
     model_group: Name
     http_status: int
@@ -68,9 +69,11 @@ class Receiver(_Record):
 
 
 def _matches(case: Case, attempt: Attempt, receipt: Receipt) -> bool:
-    digest: Final = (
-        attempt.provider_request_id_sha256 if receipt.source == "provider" else attempt.upstream_gateway_call_id_sha256
-    )
+    digest: Final = {
+        "provider": attempt.provider_request_id_sha256,
+        "provider_response": attempt.provider_response_id_sha256,
+        "gateway": attempt.upstream_gateway_call_id_sha256,
+    }[receipt.source]
     expected: Final = case.backup if attempt.kind == "fallback" else case.primary
     return (
         digest == receipt.receipt_sha256
@@ -131,7 +134,7 @@ def _result(index: int, case: Case, audit: Audit | None, receiver: Receiver | No
             return Result(index, "restricted_marker", number)
         if not _matches(case, attempt, receipt):
             return Result(index, "receipt_mismatch", number)
-        if require_provider and receipt.source != "provider":
+        if require_provider and receipt.source == "gateway":
             return Result(index, "provider_receipt_required", number)
     return Result(index, "verified")
 

@@ -51,6 +51,7 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     refused_reasoning_effort_warning,
     unsupported_reasoning_effort_message,
 )
+from litellm.llms.openai.chat_attempts import bind_response_receipt
 from litellm.llms.openai.responses.instruction_items import (
     SystemItemPlacement,
     has_instruction_items,
@@ -1174,6 +1175,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 additional_args={"complete_input_dict": {}},
             )
             raw_response_json: Final = _RAW_RESPONSE_JSON.validate_python(raw_response.json())
+            if (receipt := bind_response_receipt(raw_response)) is not None:
+                receipt.observe_id(raw_response_json.get("id"))
             raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
         except Exception:
             raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)

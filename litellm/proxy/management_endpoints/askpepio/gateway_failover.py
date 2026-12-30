@@ -9,8 +9,9 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.llms.openai.chat_attempts import ChatAttempt
 
-from .gateway_ledger import Snapshot, can_restore, denial
+from .gateway_ledger import Snapshot, can_restore, denial, record_dispatches
 from .gateway_providers import live_router
 from .gateway_runtime import (
     Managed,
@@ -56,10 +57,22 @@ def _recipient(model: str) -> frozenset[str]:
     return frozenset(str(row.get("api_base") or row.get("base_url") or "").rstrip("/") for row in params)
 
 
-async def authorize(managed: Managed, org: str, model: str) -> None:
+def _is_backup_reservation(attempt: ChatAttempt, model: str) -> bool:
+    return attempt.kind == "fallback" and attempt.state == "reserved" and attempt.model_group == model
+
+
+async def authorize(
+    managed: Managed,
+    org: str,
+    model: str,
+    *,
+    attempts: tuple[ChatAttempt, ...] = (),
+) -> None:
     switching: Final = model != managed.model
     if switching and (model != managed.fallback_model or managed.tools):
         raise HTTPException(403, "managed_backup_forbidden")
+    if attempts and (not switching or not _is_backup_reservation(attempts[-1], model)):
+        raise HTTPException(403, "managed_routing_mismatch")
     input_tokens: Final = (
         8
         + 12 * len(managed.messages)
@@ -94,16 +107,6 @@ async def authorize(managed: Managed, org: str, model: str) -> None:
         if details.max_output_tokens and output and output > details.max_output_tokens:
             raise HTTPException(422, "output_limit")
         estimate: Final = rate.price(input_tokens, output or 0) if rate and (output or not rate.output_price) else None
-        # Release only this call's pending hold. A failed budget check rolls the entire transfer back.
-        released: Final = await db.query_raw(
-            """UPDATE "AskPepio_GatewayCall" SET reserved=0 WHERE org_id=$1 AND call_id=$2
-            AND model=$3 AND status='pending' RETURNING call_id""",
-            org,
-            managed.call_id,
-            managed.model,
-        )
-        if not released:
-            raise HTTPException(409, "managed_reservation_changed")
         rejected: Final = await denial(
             db,
             org,
@@ -112,9 +115,12 @@ async def authorize(managed: Managed, org: str, model: str) -> None:
             rule.daily_limit,
             estimate,
             missing_limit=rate is not None and output is None,
+            transferring_call=managed.call_id,
         )
         if rejected:
             raise HTTPException(429 if rejected in ("budget_exceeded", "daily_limit") else 403, rejected)
+        if not attempts:
+            return
         snapshot: Final = Snapshot(
             rate=rate,
             model_name=rule.name,
@@ -128,12 +134,14 @@ async def authorize(managed: Managed, org: str, model: str) -> None:
         updated: Final = await db.query_raw(
             """UPDATE "AskPepio_GatewayCall" SET model=$3, reserved=$4, snapshot=$5::jsonb,
             audit=jsonb_set(audit,'{requested_model}',to_jsonb(model))
-            WHERE org_id=$1 AND call_id=$2 AND status='pending' RETURNING call_id""",
+            WHERE org_id=$1 AND call_id=$2 AND model=$6 AND status='pending' RETURNING call_id""",
             org,
             managed.call_id,
             model,
             estimate or 0,
             snapshot.model_dump_json(),
+            managed.model,
         )
         if not updated:
             raise HTTPException(409, "managed_reservation_changed")
+        await asyncio.wait_for(record_dispatches(db, org, managed.call_id, attempts), timeout=1)

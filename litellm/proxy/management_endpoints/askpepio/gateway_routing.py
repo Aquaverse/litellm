@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -17,11 +18,14 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.total_deadline import current_total_deadline, within_deadline
 from litellm.llms.openai.chat_attempts import ChatAttempts
+from litellm.main import supports_chat_attempt_audit
 from litellm.proxy.route_llm_request import route_request
+from litellm.router_api import RoutingContext
 from litellm.router_rust.core import retry_after_seconds
 from litellm.types.router import RouterRateLimitError
 
@@ -29,7 +33,9 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.router import Router
 
-_DISALLOWED: Final = frozenset(("api_key", "api_base", "user_config", "specific_deployment", "client"))
+_DISALLOWED: Final = frozenset(
+    ("api_key", "api_base", "user_config", "specific_deployment", "client", "custom_llm_provider")
+)
 _ROUTER_OVERRIDES: Final = frozenset(
     (
         "router_settings_override",
@@ -105,6 +111,101 @@ def _can_switch(router: Router | None, model: str, data: Mapping[str, object]) -
     )
 
 
+def _audited_transport(params: Mapping[str, object]) -> bool:
+    # Use the metadata resolver so inspecting a ChatGPT deployment never starts OAuth.
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    base: Final = params.get("api_base")
+    if not isinstance(model, str) or not model:
+        return False
+    if provider is not None and not isinstance(provider, str):
+        return False
+    try:
+        target, resolved = resolve_model_and_provider_for_metadata(
+            model, custom_llm_provider=provider, api_base=base if isinstance(base, str) else None
+        )
+        return supports_chat_attempt_audit(target, resolved, text_completion=params.get("text_completion") is True)
+    except Exception:  # noqa: BLE001  # Unknown transports cannot guarantee a durable pre-send audit.
+        return False
+
+
+def _check_deployments(
+    router: Router | None, step: _Step, data: Mapping[str, object], headers: Mapping[str, str]
+) -> Router:
+    if router is None:
+        raise HTTPException(403, "managed_transport_unsupported", headers=headers)
+    deployments: Final = router.registry().deployments(model_name=step.model, team_id=get_request_team_id(data)) or ()
+    params: Final = tuple(as_str_mapping(dep["litellm_params"]) or {} for dep in deployments)
+    if not params or not all(_audited_transport(p) for p in params):
+        raise HTTPException(403, "managed_transport_unsupported", headers=headers)
+    # Only the primary group went through pre_call. A guardrail name in client metadata
+    # is not evidence that a backup's required hook ran on the admitted payload.
+    if step.kind == "fallback" and any(p.get("guardrails") for p in params):
+        raise HTTPException(403, "managed_backup_guardrails_required", headers=headers)
+    return router
+
+
+def _policy_requirements(data: Mapping[str, object], auth: UserAPIKeyAuth) -> frozenset[tuple[str, str]]:
+    # Resolve against the server's policy registry, never against client-supplied
+    # applied_policies. Matching names alone miss model conditions on inherited rules.
+    from litellm.proxy.litellm_pre_call_utils import policy_match_context
+    from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+
+    registry: Final = get_policy_registry()
+    metadata: Final = as_str_mapping(auth.model_dump(include={"metadata", "team_metadata", "project_metadata"})) or {}
+    scopes: Final = (as_object_list((as_str_mapping(m) or {}).get("policies")) or () for m in metadata.values())
+    configured: Final = tuple(name for name in chain.from_iterable(scopes) if isinstance(name, str))
+    if not configured and not registry.is_initialized():
+        return frozenset()
+    context: Final = policy_match_context(data, "metadata", auth)
+    attached: Final = PolicyMatcher.get_matching_policies(context)
+    names: Final = [*attached, *configured]
+    if not registry.is_initialized() or not set(names).issubset(registry.get_all_policies()):
+        raise ValueError("unresolved_managed_policy")
+    guardrails: Final = PolicyResolver.resolve_guardrails_for_context(context, policy_names=names)
+    pipelines: Final = PolicyResolver.resolve_pipelines_for_context(context, policy_names=attached)
+    return frozenset(
+        [("attachment", name) for name in attached]
+        + [("guardrail", name) for name in guardrails]
+        + [("pipeline", name) for name, _ in pipelines]
+    )
+
+
+async def _check_backup_policy(
+    router: Router, model: str, data: Mapping[str, object], auth: UserAPIKeyAuth, headers: Mapping[str, str]
+) -> None:
+    # Match the router's fallback checks, using server-authenticated identity only.
+    # Keep the enriched metadata local to these checks, out of the provider payload.
+    try:
+        required: Final = _policy_requirements({**data, "model": model}, auth)
+        additional: Final = required.difference(_policy_requirements(data, auth))
+    except Exception:  # noqa: BLE001  # An unresolved backup policy cannot authorize reusing the primary payload.
+        raise HTTPException(403, "managed_backup_guardrails_required", headers=headers) from None
+    if additional:
+        raise HTTPException(403, "managed_backup_guardrails_required", headers=headers)
+    ctx: Final = RoutingContext(router)
+    request: Final = {
+        **data,
+        "metadata": {**(as_str_mapping(data.get("metadata")) or {}), "user_api_key_auth": auth},
+    }
+    try:
+        allowed: Final = await ctx.fallback_access_allowed(
+            model=model, request_kwargs=request
+        ) and await ctx.fallback_budget_allowed(model=model, request_kwargs=request)
+    except Exception:  # noqa: BLE001  # Do not expose callback errors or allow an unchecked fallback.
+        raise HTTPException(403, "managed_fallback_not_allowed", headers=headers) from None
+    if not allowed:
+        raise HTTPException(403, "managed_fallback_not_allowed", headers=headers)
+    try:
+        capacity: Final = await ctx.fallback_rate_limit_allowed(model=model, request_kwargs=request)
+    except Exception:  # noqa: BLE001  # A failed limiter must not grant capacity.
+        raise HTTPException(429, "managed_backup_rate_limited", headers=headers) from None
+    if not capacity:
+        raise HTTPException(429, "managed_backup_rate_limited", headers=headers)
+
+
 def _payload(data: Mapping[str, object], step: _Step, call_id: str) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(data.get("metadata"))
     return {
@@ -154,8 +255,11 @@ async def route_managed(
         step: Final = steps[index]
         if step.kind == "fallback" and not _can_switch(llm_router, step.model, data):
             raise HTTPException(403, "managed_fallback_not_allowed", headers=headers)
+        router: Final = _check_deployments(llm_router, step, data, headers)
         if index:
             await authorize(step.model)
+        if step.kind == "fallback":
+            await _check_backup_policy(router, step.model, data, user_api_key_dict, headers)
         if clock() >= deadline:
             raise asyncio.TimeoutError
         try:
