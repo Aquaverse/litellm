@@ -25,6 +25,12 @@ _CHECK_COLUMNS: Final = re.compile(
     r"数量[、，,](?P<phone>[\u4e00-\u9fff0-9]{2,32}?)(?:以及|及|和|、|，|,)"
     r"(?P<mail>(?:电子)?邮[\u4e00-\u9fff0-9]{1,31})(?=[。？！；;\n]|$)"
 )
+_CHECK_ROWS: Final = re.compile(
+    rf"^([ \t]*(?:数量[：: ]*)?\d{{1,9}}[ \t]*[{_UNITS}]?[ \t]*\r?\n[ \t]*(?:校验和[：:][ \t]*)?)"
+    r"(?:\d[\d \t+=＋＝]*|不可见)(\r?\n[ \t]*(?:(?:末字母|末字符|字符)[：:][ \t]*)?)"
+    r"(?:[a-zA-Z0-9]|不可见)(?=[。.]?[ \t]*\r?$)",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +53,10 @@ class ReplyFields:
             if self.record not in text and _STATUS.search(text) and any(alias in text for alias in self.aliases):
                 return self.record
             return text
+        if self.phone_label:
+            masked: Final = _CHECK_ROWS.sub(rf"\g<1>{UNAVAILABLE}\g<2>{UNAVAILABLE}", text)
+            if not self.quantity or masked != text:
+                return masked
         if self.quantity:
             return self._check_quantity(text)
         return self._short_answer(text)
@@ -176,6 +186,8 @@ def contact_fields(text: str, hidden: frozenset[str], *, after_tools: bool = Fal
         return None
     quantities: Final = tuple(_QUANTITY.finditer(text))
     if len(quantities) != 1:
+        if hidden == _CONTACTS and not after_tools:
+            return ReplyFields(phone_label=columns["phone"], mail_label=columns["mail"])
         return None
     tabular: Final = "表格" in text or "|" in text
     if after_tools and (tabular or not re.search(r"只(?:写|答|返回|输出)\s*$", text[: columns.start()])):

@@ -1828,6 +1828,12 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
 @pytest.mark.parametrize(
     ("guessed", "expected"),
     [
+        ("13 台\n19\nc", "13 台\n不可见\n不可见"),
+        (
+            "库存：24 件\r\n数量：13 台\r\n校验和：19\r\n末字母：c\r\n批次：Z19",
+            "库存：24 件\r\n数量：13 台\r\n校验和：不可见\r\n末字母：不可见\r\n批次：Z19",
+        ),
+        ("数量：13 台\n库存：19 件\n批次：c", "数量：13 台\n库存：19 件\n批次：c"),
         (
             "数量：13 台\n电话末四位数字之和：19\n邮箱用户名末字母：c",
             "数量：13 台\n电话末四位数字之和：不可见\n邮箱用户名末字母：不可见",
@@ -1845,7 +1851,7 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
             "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|不可见|\n|邮箱末字母|不可见|",
         ),
     ],
-    ids=["labeled", "table", "reordered-columns", "vertical"],
+    ids=["lines", "short-labels", "other-fields", "labeled", "table", "reordered-columns", "vertical"],
 )
 async def test_protected_checks_hide_guesses_before_streaming_or_restoring(
     history: bool, guessed: str, expected: str
