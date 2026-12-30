@@ -15,7 +15,6 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
-from functools import partial
 from typing import Final, Literal, Self
 from uuid import uuid4
 
@@ -48,8 +47,10 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import session_choices
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
+    Hit,
     Preferences,
     Privacy,
+    PrivacyBlocked,
     Protection,
     Source,
     gateway_detector,
@@ -177,6 +178,22 @@ class Chat(Contract):
 
 
 @dataclass(frozen=True, slots=True)
+class DispatchAudit:
+    # The HTTP client wraps hook exceptions. Preserve the distinction between a denial and a database failure.
+    managed: Managed = field(repr=False)
+    org: str
+    denied: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+
+    async def __call__(self, attempts: tuple[ChatAttempt, ...]) -> None:
+        try:
+            await self.managed.record_attempts(self.org, attempts, required=True)
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                self.denied.set()
+            raise
+
+
+@dataclass(frozen=True, slots=True)
 class Managed:
     call_id: str
     model: str
@@ -214,7 +231,7 @@ class Managed:
             self.call_id,
             model_group=self.model,
             policy_version=self.policy_version,
-            persist=partial(self.record_attempts, org, required=True),
+            persist=DispatchAudit(self, org),
             max_attempts=3 if self.fallback_model else 2,
         )
 
@@ -227,13 +244,27 @@ class Managed:
                     raise RuntimeError("managed_backup_forbidden")
                 await authorize(self, org, self.fallback_model, attempts=attempts)
                 return
-            await asyncio.wait_for(
-                record_dispatches(self.store.gateway_reader(), org, self.call_id, attempts), timeout=1
+            reservation: Final = bool(attempts and attempts[-1].state == "reserved")
+            authorized: Final = await asyncio.wait_for(
+                record_dispatches(
+                    self.store.gateway_reader(),
+                    org,
+                    self.call_id,
+                    attempts,
+                    reservation_key=self.key if reservation else None,
+                    preference_key=self.preference_key,
+                ),
+                timeout=1,
             )
-        except Exception:  # noqa: BLE001  # Preserve the provider response or original exception on audit failure.
+        except Exception as exc:  # noqa: BLE001  # Preserve a completed provider response on audit failure.
+            if required and isinstance(exc, HTTPException) and exc.status_code == 403:
+                raise
             verbose_proxy_logger.warning("event=managed_dispatch_audit_failed call_id=%s", self.call_id)
             if required:
                 raise HTTPException(503, "managed_audit_unavailable", headers={"X-Request-ID": self.call_id}) from None
+            return
+        if not authorized and required:
+            raise HTTPException(403, "managed_policy_changed", headers={"X-Request-ID": self.call_id})
 
     async def _allowed(self) -> bool:
         return await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key)
@@ -590,6 +621,8 @@ def _check(
         session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
         message_indexes=layout.indexes if layout else (),
+        word_breaks=layout.word_breaks if layout else {},
+        ocr_ranges=layout.ocr_ranges if layout else {},
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)
@@ -760,9 +793,19 @@ async def admit(
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
     pool: Final = _PRIVACY_POOL if effective or privacy.requires_attachment_scan(prefs) else None
     ctx: Final = copy_context()
-    checked: Final = await asyncio.get_running_loop().run_in_executor(
-        pool, lambda: ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
-    )
+
+    def check_for_admission() -> _Checked:
+        try:
+            return ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
+        except PrivacyBlocked as exc:
+            # Vision stops before classification and reports distinct reasons, not individual text spans.
+            hits: Final = tuple(
+                Hit(source=source, category=kind, rule_id=kind, action="block", placeholder="", count=1)
+                for source, kind in exc.reasons
+            )
+            return _Checked(Protection((), hits, {}, True, block_reasons=exc.reasons), (), None)
+
+    checked: Final = await asyncio.get_running_loop().run_in_executor(pool, check_for_admission)
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
     outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"

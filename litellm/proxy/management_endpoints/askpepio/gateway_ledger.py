@@ -292,6 +292,7 @@ async def resolve(db: GatewayDB, org: str, key: str, context_id: str | None) -> 
         LEFT JOIN "AskPepio_GatewayContext" c ON c.org_id=b.org_id AND c.member_id=b.member_id
             AND c.instance_id=b.instance_id AND c.context_id=$3 AND c.expires_at>now() AT TIME ZONE 'UTC'
         WHERE b.org_id=$1 AND b.key_id=$2 AND b.is_current AND b.status='active' AND k.blocked IS NOT TRUE
+            AND (k.expires IS NULL OR k.expires>now() AT TIME ZONE 'UTC')
             AND (o.metadata->>'askpepio_status') IS DISTINCT FROM 'disabled' """,
         org,
         key,
@@ -305,10 +306,7 @@ async def resolve(db: GatewayDB, org: str, key: str, context_id: str | None) -> 
     ) if row["source"] else None
 
 
-async def can_restore(db: GatewayDB, call_id: str, key: str, preference_key: str | None) -> bool:
-    """Only restore to a still-active binding under the same rules used at admission."""
-    rows: Final = await db.query_raw(
-        """SELECT 1 FROM "AskPepio_GatewayCall" c
+_CURRENT_BINDING: Final = """SELECT 1 FROM "AskPepio_GatewayCall" c
         JOIN "AskPepio_InstanceKeyBinding" b ON b.org_id=c.org_id AND b.member_id=c.member_id
             AND b.instance_id=c.instance_id AND b.is_current AND b.status='active'
         JOIN "LiteLLM_VerificationToken" k ON k.token=b.key_id AND k.organization_id=c.org_id
@@ -322,11 +320,12 @@ async def can_restore(db: GatewayDB, call_id: str, key: str, preference_key: str
             AND (c.snapshot->>'provider_version' IS NULL OR (SELECT max(version) FROM "AskPepio_GatewayRevision"
                 WHERE org_id=c.org_id AND resource='providers')=(c.snapshot->>'provider_version')::int)
             AND coalesce((SELECT max(version) FROM "AskPepio_GatewayRevision" WHERE org_id=c.org_id AND resource=$3),0)
-                =(c.audit->>'preference_version')::int LIMIT 1""",
-        call_id,
-        key,
-        preference_key,
-    )
+                =(c.audit->>'preference_version')::int LIMIT 1"""
+
+
+async def can_restore(db: GatewayDB, call_id: str, key: str, preference_key: str | None) -> bool:
+    """Only restore to a still-active binding under the same rules used at admission."""
+    rows: Final = await db.query_raw(_CURRENT_BINDING, call_id, key, preference_key)
     return bool(rows)
 
 
@@ -486,17 +485,47 @@ def _dispatch_record(values: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in values.items() if value is not None or key == "http_status"}
 
 
-async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tuple[ChatAttempt, ...]) -> None:
+_RESERVE_DISPATCH: Final = (
+    "WITH allowed AS ("
+    + _CURRENT_BINDING
+    + """), written AS (
+        UPDATE "AskPepio_GatewayCall" SET audit=jsonb_set(audit,'{outbound_attempts}',$5::jsonb)
+        WHERE org_id=$4 AND call_id=$1 AND status NOT IN ('blocked','denied')
+          AND EXISTS (SELECT 1 FROM allowed) RETURNING call_id
+    )
+    SELECT EXISTS (SELECT 1 FROM allowed) AS authorized, EXISTS (SELECT 1 FROM written) AS saved
+    FROM "AskPepio_GatewayCall" WHERE org_id=$4 AND call_id=$1 AND status NOT IN ('blocked','denied')"""
+)
+
+
+async def record_dispatches(
+    db: GatewayDB,
+    org: str,
+    call_id: str,
+    attempts: tuple[ChatAttempt, ...],
+    *,
+    reservation_key: str | None = None,
+    preference_key: str | None = None,
+) -> bool:
     # SpendLogs aggregate logical calls. Keep HTTP dispatches independent of usage and reconciliation.
+    payload: Final = json.dumps(tuple(_dispatch_record(asdict(attempt)) for attempt in attempts))
+    if reservation_key is not None:
+        rows: Final = await db.query_raw(_RESERVE_DISPATCH, call_id, reservation_key, preference_key, org, payload)
+        if rows and rows[0].get("authorized") is False:
+            return False
+        if not rows or rows[0].get("saved") is not True:
+            raise RuntimeError("managed_dispatch_audit_missing")
+        return True
     updated: Final = await db.query_raw(
         """UPDATE "AskPepio_GatewayCall" SET audit=jsonb_set(audit,'{outbound_attempts}',$3::jsonb)
         WHERE org_id=$1 AND call_id=$2 AND status NOT IN ('blocked','denied') RETURNING call_id""",
         org,
         call_id,
-        json.dumps(tuple(_dispatch_record(asdict(attempt)) for attempt in attempts)),
+        payload,
     )
     if not updated:
         raise RuntimeError("managed_dispatch_audit_missing")
+    return True
 
 
 async def entries(

@@ -19,7 +19,13 @@ from . import privacy as policies
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
-from .notices import clean_request_history, has_tool_result_envelope, latest_direct_user_index, reads_skill_instructions
+from .notices import (
+    breaks_after_notice_removal,
+    clean_request_history,
+    has_tool_result_envelope,
+    latest_direct_user_index,
+    reads_skill_instructions,
+)
 from .privacy import Category, Contract, Preferences, Privacy, Protection, Source, protect
 from .recognizers import CREDENTIAL_FIELD_RE
 
@@ -242,7 +248,7 @@ def _user_inputs(
     bodies: tuple[tuple[Source, str], ...],
     message_indexes: tuple[int, ...],
     metadata: Mapping[str, object] | None,
-) -> tuple[Mapping[int, InputRanges], frozenset[int]]:
+) -> tuple[Mapping[int, InputRanges], frozenset[int], frozenset[int]]:
     # File expansion splits a single user message. An image after a tool-result banner belongs to that banner.
     groups: Final = tuple(
         tuple(group)
@@ -283,7 +289,24 @@ def _user_inputs(
 
     latest: Final = latest_direct_user_index(turns, input_ranges=explicit)
     selected: Final = frozenset(groups[latest]) if latest >= 0 else frozenset[int]()
-    return MappingProxyType(dict(expanded_ranges())), selected
+    login_groups: Final = (
+        group
+        for group in groups
+        if len(group) > 1
+        and messages[group[0]].role == "user"
+        and any(bodies[i][0] == "body" and policies.has_login_context(bodies[i][1]) for i in group)
+    )
+    return MappingProxyType(dict(expanded_ranges())), selected, frozenset(chain.from_iterable(login_groups))
+
+
+def _ocr_ranges_after_cleanup(original: str, cleaned: str, ranges: InputRanges) -> InputRanges:
+    if original == cleaned or not ranges:
+        return ranges
+    # Embedded images follow the document text. Accept a shifted prefix only if the complete OCR suffix is intact.
+    shift: Final = len(original) - len(cleaned)
+    if shift > ranges[0][0] or not cleaned.endswith(original[ranges[0][0] :]):
+        raise HTTPException(422, "ambiguous_attachment")
+    return tuple((start - shift, end - shift) for start, end in ranges)
 
 
 def protect_chat(
@@ -297,6 +320,8 @@ def protect_chat(
     session: ManagedSession | None = None,
     metadata: Mapping[str, object] | None = None,
     message_indexes: tuple[int, ...] = (),
+    word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
+    ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
     image_positions: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
@@ -350,6 +375,10 @@ def protect_chat(
     bodies: Final[tuple[tuple[Source, str], ...]] = tuple(
         (source, msg["content"]) for source, msg in zip(sources, history, strict=True)
     )
+    layout_breaks: Final = {
+        i: breaks if messages[i].content == bodies[i][1] else breaks_after_notice_removal(messages[i].content, breaks)
+        for i, breaks in word_breaks.items()
+    }
     instructions: Final = frozenset(i for i, message in enumerate(messages) if message.role in ("system", "developer"))
     skill_instructions: Final = frozenset(
         i
@@ -369,7 +398,7 @@ def protect_chat(
         and messages[i].content in ("OK", "Okay", "Done", "好的", "收到", "明白")
     )
     detector: Final = policies.gateway_detector()
-    input_ranges, notice_users = _user_inputs(messages, bodies, message_indexes, metadata)
+    input_ranges, notice_users, login_fields = _user_inputs(messages, bodies, message_indexes, metadata)
     image_start: Final = len(messages) + len(parts) - len(image_texts)
     notice_images: Final = frozenset(
         image_start + offset for offset, position in enumerate(image_positions) if position in notice_users
@@ -387,6 +416,9 @@ def protect_chat(
         users=users,
         input_ranges=input_ranges,
         notice_users=frozenset() if summary else notice_users | notice_images,
+        login_fields=login_fields.union(
+            image_start + offset for offset, position in enumerate(image_positions) if position in login_fields
+        ),
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
         blocked_pages=blocked_pages,
@@ -394,7 +426,16 @@ def protect_chat(
         unreadable_image=unreadable_image,
     )
     protected: Final = protect(
-        bodies + tuple(parts), privacy, prefs, detector=detector, context=context, metadata=metadata
+        bodies + tuple(parts),
+        privacy,
+        prefs,
+        detector=detector,
+        context=context,
+        metadata=metadata,
+        word_breaks=layout_breaks,
+        ocr_ranges={
+            i: _ocr_ranges_after_cleanup(messages[i].content, bodies[i][1], ranges) for i, ranges in ocr_ranges.items()
+        },
     )
     if protected.blocked:
         return protected, (), None
@@ -407,8 +448,8 @@ def protect_chat(
         return (
             protected,
             tuple(
-                _message(m, text, rewrite, schemas)
-                for m, text in zip(messages, protected.texts[: len(messages)], strict=True)
+                _message(m, protected.workflow_texts.get(i, text) if m.role == "user" else text, rewrite, schemas)
+                for i, (m, text) in enumerate(zip(messages, protected.texts[: len(messages)], strict=True))
             ),
             tuple(_tool(t, rewrite) for t in tools) if tools is not None else None,
         )

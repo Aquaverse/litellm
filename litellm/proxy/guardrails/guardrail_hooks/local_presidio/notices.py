@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from .config import LocalPresidioConfig
 from .errors import UnsupportedProtocolPayloadFailure, raise_guardrail_blocked
 from .image_redactor import enforce_non_text_policy, is_text_part
-from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
+from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges, without_ranges
 from .lexicons import FIXED_INSTRUCTION_ROLES
 from .models import PrivacyNotice, ReplacementEdit, TextSegment
 from .recognizers import CREDENTIAL_FIELD_RE, SKILL_INSTRUCTION_HEADER_RE, find_execution_secrets
@@ -31,16 +31,19 @@ _NOTICE_TITLE_PATTERN: Final = (
     r"(?:" + "|".join(re.escape(t[0]) for t in NOTICE_TEXTS.values()) + r"|🔒 \*\*Presidio 脱敏记录\*\*)"
 )
 _NOTICE_SUBTITLE_PATTERN: Final = "|".join(re.escape(t[1].strip()) for t in NOTICE_TEXTS.values())
-_NOTICE_PAIR_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*\x60"
-_NOTICE_ITEM_PATTERN: Final = rf"(?:{_NOTICE_PAIR_PATTERN}|…[ \t]+\+\d+)"
 _CLIPPED_NOTICE_ITEM_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[^\x60\r\n]*"
+_NOTICE_PAIR_PATTERN: Final = rf"{_CLIPPED_NOTICE_ITEM_PATTERN}\x60"
+_NOTICE_ITEM_PATTERN: Final = rf"(?:{_NOTICE_PAIR_PATTERN}|…[ \t]+\+\d+)"
 
+_NOTICE_DIVIDER: Final = r"---[ \t]{0,2}"
 _NOTICE_RE: Final = re.compile(
-    rf"(?:\A|(?:\r?\n){{1,2}})---\r?\n{_NOTICE_TITLE_PATTERN}(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?"
-    rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?"
+    rf"(?:\A|(?:\r?\n){{1,2}}){_NOTICE_DIVIDER}\r?\n{_NOTICE_TITLE_PATTERN}"
+    rf"(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?[ \t]*"
+    rf"(?:\r?\n- {_CLIPPED_NOTICE_ITEM_PATTERN}(?:\x60[ \t]*|(?=\r?\n|\Z)))+(?:\r?\n- … \+\d+)?"
 )
 _NOTICE_START: Final = re.compile(
-    r"(?:\A|(?:\r?\n){1,2})(?:(?P<header>---\r?\n🔒)|(?:\r|-{0,2}|---(?:\r|\r?\n)?)\Z)|\r\Z"
+    rf"(?:\A|(?:\r?\n){{1,2}})(?:(?P<header>{_NOTICE_DIVIDER}\r?\n🔒)|"
+    rf"(?:\r|-{{0,2}}|{_NOTICE_DIVIDER}(?:\r|\r?\n)?)\Z)|\r\Z"
 )
 
 _EMBEDDED_NOTICE_RE: Final = re.compile(
@@ -820,7 +823,7 @@ def strip_replacement_notice(text: str) -> str:
     if "🔒" not in text:
         return text
     # Replayed replies can carry multiple footers. Prose between them ends the preceding chain.
-    start = end = 0  # rebind-ok: track the last uninterrupted run of complete notices
+    start = end = 0  # rebind-ok: track the last uninterrupted run of notices
     for match in _NOTICE_RE.finditer(text):
         if not end or text[end : match.start()].strip():
             start = match.start()
@@ -913,6 +916,13 @@ def _strip_embedded_notices(messages: Sequence[object], *, is_context_summary: b
                 holder[key] = final_text
                 removed += total_count
     return removed
+
+
+def breaks_after_notice_removal(text: str, breaks: frozenset[int]) -> frozenset[int]:
+    removed: Final = tuple(m.span() for m in _EMBEDDED_NOTICE_RE.finditer(text))
+    kept: Final = without_ranges(((0, len(text)),), removed)
+    positions: Final = chain.from_iterable(range(start, end) for start, end in kept)
+    return frozenset(i for i, original in enumerate(positions) if original in breaks)
 
 
 def clean_request_history(messages: Sequence[object]) -> bool:

@@ -98,6 +98,7 @@ from .person_rules import (
 _REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
 _OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
 _REDACTION_MARKERS: Final = frozenset(f"[REDACTED:{kind}]" for kind in IRREVERSIBLE_ENTITY_TYPES)
+LINE_BREAK_RE: Final = re.compile(r"(?:\r\n?|[\n\u2028])")
 HORIZONTAL_WHITESPACE: Final = r"[ \t\u00a0\u202f]+"
 HORIZONTAL_WHITESPACE_RE: Final = re.compile(HORIZONTAL_WHITESPACE)
 ORG_EDUCATION_RE: Final = re.compile(
@@ -160,12 +161,16 @@ PHONE_PATTERN: Final = PatternSpec(
     score=1.0,
 )
 # A copied address can wrap once after @. Never join blank lines or separate input fields.
-_HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-EMAIL_AT: Final = rf"@(?:{_HSPACE}*\r?\n{_HSPACE}*)?"
+HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_EMAIL_FOLD: Final = rf"{HSPACE}*{LINE_BREAK_RE.pattern}{HSPACE}*"
+# A dotted mailbox on the next line would otherwise be retained as the previous address's domain.
+_NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}@(?:{_EMAIL_FOLD})?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
+EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:
-    return re.sub(EMAIL_AT, "@", value) if "\n" in value else value
+    folded: Final = re.sub(EMAIL_AT, "@", value) if LINE_BREAK_RE.search(value) else value
+    return folded.replace("\t", "").replace("\n", "")
 
 
 EMAIL_PATTERN: Final = PatternSpec(
@@ -228,6 +233,7 @@ PHONE_CONTEXT: Final[tuple[str, ...]] = (
 _PEM_DASHES: Final = "-" * 5
 _PEM_HEADER: Final = _PEM_DASHES + "BEGIN"
 _PEM_FOOTER: Final = _PEM_DASHES + "END"
+USERNAME_FIELD: Final = r"用户名|user[ _-]?name"
 _ENV_PREFIX: Final = r"(?:[a-z][a-z0-9_-]{0,62}[_-])?"
 _TOKEN_FIELD: Final = (
     rf"(?!(?:max|input|output|total|order|invoice|tracking)[_-]token){_ENV_PREFIX}(?:token|secret(?:[ _-]?key)?)"
@@ -235,10 +241,12 @@ _TOKEN_FIELD: Final = (
 )
 _ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
 _OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
+# Copied headers may contain nonbreaking or ideographic spaces. Never join neighboring lines.
+_KEY_JOIN: Final = rf"(?:{HSPACE}+|[_-])?"
 _CREDENTIAL_FIELDS: Final = (
     (
         "LOGIN_ACCOUNT",
-        r"登录账[户号]|账[户号]|帐号|用户名|登录名|user[ _-]?name|login[ _-]?(?:id|name)|account",
+        rf"登录账[户号]|账[户号]|帐号|登录名|{USERNAME_FIELD}|login[ _-]?(?:id|name)|account",
         ("账", "帐", "用户名", "登录名", "user", "login", "account"),
     ),
     ("PUBLIC_KEY", r"公钥|public[ _-]?key", ("公钥", "public")),
@@ -250,7 +258,7 @@ _CREDENTIAL_FIELDS: Final = (
     ),
     (
         "API_KEY",
-        rf"密钥|{_ENV_PREFIX}(?:api[ _-]?key|access[ _-]?key|client[ _-]?secret)",
+        rf"密钥|{_ENV_PREFIX}(?:(?:api|access){_KEY_JOIN}key|client{_KEY_JOIN}secret)",
         ("密钥", "api", "access", "client"),
     ),
     ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})", ("token", "secret", "令牌")),
@@ -261,10 +269,16 @@ CREDENTIAL_FIELD_RE: Final = re.compile(
     ),
     re.I,
 )
-_CREDENTIAL_VALUE: Final = (
-    r"""["']?[ \t]*(?:[:：=]|(?:是(?!否|什么)|为)[ \t]*[:：]?)[ \t]*"""
-    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
-)
+
+
+def _credential_value(kind: str) -> str:
+    separator: Final = "[:：=＝]" if kind == "API_KEY" else "[:：=]"
+    return (
+        rf"""["']?{HSPACE}*(?:{separator}|(?:是(?!否|什么)|为)(?:{HSPACE}*[:：])?){HSPACE}*"""
+        r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
+    )
+
+
 _PASSWORD_CONTINUATION: Final = re.compile(r"(?:[ \t]+(?![^\s,，;；。:：=]+[ \t]*[:：=])[^\s,，;；。]+)+")
 _OTP_CUES: Final = ("otp", "one", "verification")
 
@@ -295,7 +309,7 @@ _PEM_PATTERNS: Final = tuple(
 _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
     *_PEM_PATTERNS,
     *(
-        _SecretRule(kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_CREDENTIAL_VALUE}", re.I), 1, cues)
+        _SecretRule(kind, re.compile(rf"(?<![a-zA-Z0-9_])(?:{expr}){_credential_value(kind)}", re.I), 1, cues)
         for kind, expr, cues in _CREDENTIAL_FIELDS
     ),
     _SecretRule(
@@ -327,7 +341,13 @@ _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
         ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "aiza", "sk_", "rk_", "npm_"),
     ),
     _SecretRule("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0, ("akia",)),
-    _SecretRule("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"), 1, ("bearer",)),
+    # Han prose can touch the scheme directly. Both sides are word characters in Unicode.
+    _SecretRule(
+        "SECRET",
+        re.compile(rf"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer{HSPACE}+([A-Za-z0-9._~+/=-]{{8,}})"),
+        1,
+        ("bearer",),
+    ),
     _SecretRule(
         "SECRET",
         re.compile(
@@ -2074,7 +2094,7 @@ def _local_contact_candidates(
     if not is_remote:
         return
     check_email: Final = "EMAIL_ADDRESS" in cfg.entities and "@" in text
-    if check_email and ("\n" in text or CJK_CHAR_RE.search(text)):
+    if check_email and (LINE_BREAK_RE.search(text) or CJK_CHAR_RE.search(text)):
         for match in re.finditer(EMAIL_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
     if _Signal.CN_ID in signals and cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:

@@ -65,6 +65,9 @@ from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
     EMAIL_AT,
+    HSPACE,
+    LINE_BREAK_RE,
+    USERNAME_FIELD,
     PiiDetector,
     canonical_email,
     detect_language,
@@ -324,6 +327,7 @@ class Match:
     action: Action
     embedded: bool = False
     preferred: bool = False
+    workflow_record: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +346,7 @@ class Protection:
     block_reasons: tuple[BlockReason, ...] = ()
     allow_message_logging: bool = False
     mask_logs_separately: bool = False
+    workflow_texts: Mapping[int, str] = field(default_factory=dict[int, str], repr=False)
 
     def block_error(self) -> HTTPException:
         reasons: Final = self.block_reasons or tuple((hit.source, hit.category) for hit in self.hits)
@@ -536,21 +541,35 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 # Only a structured workflow record qualifies for reversible protection. Keep the
 # original credential scan intact so the value is still isolated from remote NER.
 _WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
+_WORKFLOW_LABEL: Final = re.compile(rf"(?i:Account)(?={HSPACE}*={HSPACE}*\Z)")
 _WORKFLOW_ACCOUNT: Final = re.compile(
-    r"(?:^|[：:；;。\n])[ \t]*(?i:Account)[ \t]*=[ \t]*"
+    rf"(?:^|[：:；;。]|{LINE_BREAK_RE.pattern}){HSPACE}*(?i:Account){HSPACE}*={HSPACE}*"
     rf"(?P<account>{_WORKFLOW_ID.pattern})"
-    rf"[ \t]*[;；][ \t]*(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
+    rf"{HSPACE}*[;；]{HSPACE}*(?:{LINE_BREAK_RE.pattern}{HSPACE}*)?"
+    rf"(?i:Status){HSPACE}*={HSPACE}*{WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
-    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ -]?in|sign[ -]?in|password|credential|auth|token|username",
+    r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ _-]?in|sign[ _-]?in|password|credential|"
+    rf"auth(?!or{HSPACE}*[:：=])|token|username|"
+    rf"(?:{USERNAME_FIELD})(?={HSPACE}*(?:[:：=是为]|{LINE_BREAK_RE.pattern}|$))",
     re.I,
 )
+
+
+def has_login_context(text: str) -> bool:
+    return _AUTH_CONTEXT.search(text) is not None
+
+
+def _workflow_category(text: str, login_context: bool) -> Category | None:
+    if not _WORKFLOW_ID.search(text):
+        return None
+    return "ACCOUNT" if login_context or has_login_context(text) else "TERM"
 
 
 def _workflow_accounts(
     text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
 ) -> Iterator[tuple[int, int]]:
-    if not credentials or any(c.entity_type != "LOGIN_ACCOUNT" for c in credentials) or _AUTH_CONTEXT.search(text):
+    if not credentials or any(c.entity_type not in ("LOGIN_ACCOUNT", "SECRET_ECHO") for c in credentials):
         return
     if enabled:
         yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
@@ -569,6 +588,7 @@ def _matches(
     credentials: tuple[DetectedEntity, ...],
     ranges: InputRanges,
     inline: InputRanges = (),
+    login_context: bool = False,
 ) -> tuple[Match, ...]:
     def candidates() -> Iterator[Match]:
         for rule in policy.identifiers:
@@ -576,11 +596,18 @@ def _matches(
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
         yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
-        yield from _business_fields(text, policy, enabled, ranges)
-        accounts: Final = frozenset(_workflow_accounts(text, credentials, enabled, inline))
+        workflow: Final = _workflow_category(text, login_context)
+        yield from _business_fields(text, policy, enabled, ranges, workflow)
+        accounts: Final[frozenset[tuple[int, int]]] = (
+            frozenset(_workflow_accounts(text, credentials, enabled, inline)) if workflow == "TERM" else frozenset()
+        )
         for item in credentials:
-            if (item.start, item.end) in accounts and policy.mode("TERM") != "off":
-                yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"))
+            if (
+                item.entity_type == "LOGIN_ACCOUNT"
+                and (item.start, item.end) in accounts
+                and policy.mode("TERM") != "off"
+            ):
+                yield Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", policy.mode("TERM"), workflow_record=True)
                 continue
             category = _CREDENTIALS.get(item.entity_type, "SECRET")
             mode = policy.mode(category)
@@ -857,11 +884,12 @@ _BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?
 _TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
 
 
-def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
+def _business_fields(
+    text: str, policy: Privacy, enabled: bool, ranges: InputRanges, category: Category | None
+) -> Iterator[Match]:
     if not enabled and "block" not in (policy.mode("TERM"), policy.mode("ORGANIZATION"), policy.mode("ACCOUNT")):
         return
-    if _WORKFLOW_ID.search(text):
-        category: Final = "ACCOUNT" if _AUTH_CONTEXT.search(text) else "TERM"
+    if category is not None:
         action: Final = policy.mode(category)
         if action != "off":
             for record in _BARE_WORKFLOW.finditer(text):
@@ -940,7 +968,7 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
             return None
     if _WORKFLOW_ID.fullmatch(text, item.start, item.end) and _RECORD_STATUS.match(text, item.end):
         action: Final = policy.mode("TERM")
-        if action != "off" and not _AUTH_CONTEXT.search(before):
+        if action != "off" and not has_login_context(before):
             return Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", action)
     for field_match in _TEAM_FIELD.finditer(text, max(0, item.start - 41), min(len(text), item.end + 33)):
         left, right = field_match.span("team")
@@ -1063,7 +1091,143 @@ def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
     return local.category == "ADDRESS" and is_ocr_footer(text, local.end, match.end)
 
 
-def _scan(
+_WORD_COLUMN: Final = re.compile(
+    rf"[\t\n](?:(?:业务|部署|服务|运行|任务|发布)?状态|(?:维护|停机|服务|预计|计划)?时长)(?={HSPACE}+\S)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _WordView:
+    source: int
+    compact: int
+    positions: tuple[int, ...]
+
+    def project(self, matches: tuple[Match, ...], visible: tuple[Match, ...], text: str) -> Iterator[Match]:
+        # A complete mailbox in its own column wins over one joined to a neighboring order code.
+        mailboxes: Final = frozenset(
+            chain.from_iterable(range(m.start, m.end) for m in visible if m.category == "EMAIL")
+        )
+        folded: Final = (
+            {m.end("local"): _email_bounds(m) for m in _PATTERNS["EMAIL"].finditer(text.replace("@\t", "@\n"))}
+            if "@\t" in text
+            else {}
+        )
+        # A joined mask may append the next column label to an already protected value. Keep any other extension.
+        columns: Final = {
+            (m.start, column.end())
+            for m in visible
+            if m.category == "SECRET" and m.action == "mask" and (column := _WORD_COLUMN.match(text, m.end))
+        }
+        for match in matches:
+            start, end = self.positions[match.start], self.positions[match.end - 1] + 1
+            if match.category == "SECRET" and match.action == "mask" and (start, end) in columns:
+                continue
+            if match.category == "EMAIL" and match.action != "block":
+                at = text.find("@", start, end)
+                if at in mailboxes:
+                    continue
+                if at in folded:
+                    left, right = folded[at]
+                    yield replace(match, start=left, end=right)
+                    continue
+                if end - 1 in mailboxes:
+                    continue
+            yield replace(match, start=start, end=end)
+
+
+def _field_sample(text: str, credentials: tuple[DetectedEntity, ...], labels: Mapping[int, DetectedEntity]) -> str:
+    # Hide the label too. A blanked value can otherwise make the analyzer read the next field as a credential.
+    fields: Final = tuple(replace(item, start=start) for start, item in labels.items())
+    return _sample(text, (*credentials, *fields))
+
+
+def _word_samples(
+    views: tuple[_WordView, ...],
+    parts: tuple[tuple[Source, str], ...],
+    secrets: Mapping[str, tuple[DetectedEntity, ...]],
+) -> Iterator[tuple[int, str]]:
+    def sample(content: str) -> str:
+        items: Final = secrets.get(content, ())
+        labels: Final[Mapping[int, DetectedEntity]] = ocr_credential_labels(content, items) if items else {}
+        return _field_sample(content, items, labels)
+
+    # A credential visible in either layout must be hidden in both before any remote analysis.
+    for view in views:
+        text = parts[view.source][1]
+        joined = parts[view.compact][1]
+        visible = list(sample(text))
+        compact = sample(joined)
+        for pos, char in zip(view.positions, compact, strict=True):
+            if char != visible[pos]:
+                visible[pos] = " "
+        yield view.source, "".join(visible)
+        yield view.compact, "".join(visible[pos] for pos in view.positions)
+
+
+_ECHO_TOKEN: Final = re.compile(r"(?<![A-Za-z0-9_.~+/@-])[A-Za-z0-9._~+/-]{16,}={0,2}(?![A-Za-z0-9_.~+/@=-])")
+
+
+def _strong_tokens(values: Iterable[str]) -> frozenset[str]:
+    return frozenset(
+        value
+        for value in values
+        if _ECHO_TOKEN.fullmatch(value) and not value.isalpha() and re.search(r"[A-Za-z]", value)
+    )
+
+
+def _token_copies(text: str, values: frozenset[str], known: frozenset[tuple[int, int]]) -> Iterator[DetectedEntity]:
+    if not values:
+        return
+    for match in _ECHO_TOKEN.finditer(text):
+        if match[0] in values and match.span() not in known:
+            yield DetectedEntity(*match.span(), "SECRET_ECHO", 1.0)
+
+
+def _credential_echoes(
+    candidates: Mapping[str, tuple[DetectedEntity, ...]], enabled: frozenset[str]
+) -> Mapping[str, tuple[DetectedEntity, ...]]:
+    # Match whole, case-sensitive tokens once per field. Never propagate short codes, numbers or ordinary words.
+    def tokens() -> Iterator[str]:
+        for text in enabled:
+            for item in candidates[text]:
+                if item.entity_type in ("API_KEY", "SECRET"):
+                    yield text[item.start : item.end]
+
+    values: Final = _strong_tokens(tokens())
+    if not values:
+        return candidates
+
+    def echoes(text: str, items: tuple[DetectedEntity, ...]) -> Iterator[DetectedEntity]:
+        known: Final = frozenset((item.start, item.end) for item in items if item.entity_type in ("API_KEY", "SECRET"))
+        yield from _token_copies(text, values, known)
+
+    return {text: (*items, *echoes(text, items)) if text in enabled else items for text, items in candidates.items()}
+
+
+def _page_credentials(page: str) -> tuple[DetectedEntity, ...]:
+    # The native text and OCR can contain the same password, with a label in only one layer.
+    items: Final = ocr_credentials(page)
+    passwords: Final = frozenset((item.start, item.end) for item in items if item.entity_type == "PASSWORD")
+    if not passwords:
+        return items
+    values: Final = _strong_tokens(page[start:end] for start, end in passwords)
+    return (*items, *_token_copies(page, values, passwords))
+
+
+def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntity, ...]:
+    if not ranges:
+        return tuple(iter_execution_secret_candidates(text))
+
+    def detected() -> Iterator[DetectedEntity]:
+        yield from iter_execution_secret_candidates(text)
+        for start, end in ranges:
+            for item in _page_credentials(text[start:end]):
+                yield replace(item, start=start + item.start, end=start + item.end)
+
+    return tuple(dict.fromkeys(detected()))
+
+
+def _scan_fields(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
     prefs: Preferences,
@@ -1072,7 +1236,8 @@ def _scan(
     tier: EffectiveRequestPolicy,
     ranges: Mapping[int, InputRanges],
     model_ranges: Mapping[int, InputRanges],
-    inline: Mapping[int, InputRanges] = MappingProxyType({}),
+    inline: Mapping[int, InputRanges],
+    views: tuple[_WordView, ...],
 ) -> tuple[tuple[Match, ...], ...]:
     active: Final[frozenset[Category]] = frozenset(c for c in _ENTITIES if c != "TERM" and policy.mode(c) != "off")
     blocking: Final = any(policy.mode(c) == "block" for c in active)
@@ -1082,16 +1247,25 @@ def _scan(
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
     ocr_texts: Final = frozenset(parts[i][1] for i in context.ocr_fields)
-    secrets: Final = {
-        text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
+    document_ocr: Final[dict[str, InputRanges]] = {}  # mutable-ok: collect every layout before caching by text
+    for i, windows in context.ocr_ranges.items():
+        content = parts[i][1]
+        document_ocr[content] = tuple(dict.fromkeys((*document_ocr.get(content, ()), *windows)))
+    candidates: Final = {
+        text: _page_credentials(text) if text in ocr_texts else _document_credentials(text, document_ocr.get(text, ()))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
-    match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
+    secrets: Final = (
+        _credential_echoes(candidates, frozenset(text for text, enabled, _ in keys if enabled))
+        if policy.mode("SECRET") == "mask"
+        else candidates
+    )
+    match_keys: Final = tuple((*key, inline.get(i, ()), i in context.login_fields) for i, key in enumerate(keys))
     matches_by_key: Final = {
-        (text, enabled, windows, files): _matches(
-            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files
+        (text, enabled, windows, files, login): _matches(
+            text, policy, enabled, terms[enabled], secrets.get(text, ()), windows, files, login
         )
-        for text, enabled, windows, files in dict.fromkeys(match_keys)
+        for text, enabled, windows, files, login in dict.fromkeys(match_keys)
     }
 
     labels: Final = {
@@ -1114,17 +1288,17 @@ def _scan(
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
 
+    samples: Final = dict(_word_samples(views, parts, secrets))
+
     def segments(index: int, text: str, enabled: bool) -> tuple[tuple[int, str], ...]:
         if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
         if index not in model_ranges and not labels.get(index):
-            return ((0, text),)
+            return ((0, samples.get(index, text)),)
         windows: Final = model_ranges.get(index, ((0, len(text)),))
         if not windows:
             return ()
-        # Hide the label too. A blanked password can otherwise make the analyzer read the next row as its value.
-        fields_to_hide: Final = tuple(replace(item, start=s) for s, item in labels.get(index, {}).items())
-        sample: Final = _sample(text, (*secrets[text], *fields_to_hide))
+        sample: Final = _field_sample(text, secrets[text], labels.get(index, {}))
         return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
 
     fields: Final = tuple(segments(i, text, enabled) for i, (text, enabled, _) in enumerate(keys))
@@ -1214,6 +1388,50 @@ def _body_hits(matches: tuple[Match, ...], excluded: InputRanges) -> tuple[Match
     )
 
 
+def _scan(
+    parts: tuple[tuple[Source, str], ...],
+    policy: Privacy,
+    prefs: Preferences,
+    detector: PiiDetector,
+    context: ScanContext,
+    tier: EffectiveRequestPolicy,
+    ranges: Mapping[int, InputRanges],
+    model_ranges: Mapping[int, InputRanges],
+    word_breaks: Mapping[int, frozenset[int]],
+    inline: Mapping[int, InputRanges] = MappingProxyType({}),
+) -> tuple[tuple[Match, ...], ...]:
+    if not word_breaks:
+        return _scan_fields(parts, policy, prefs, detector, context, tier, ranges, model_ranges, inline, ())
+
+    def view(index: int, offset: int) -> _WordView:
+        positions: Final = tuple(i for i in range(len(parts[index][1])) if i not in word_breaks[index])
+        return _WordView(index, offset, positions)
+
+    views: Final = tuple(view(i, offset) for offset, i in enumerate(word_breaks, len(parts)))
+    extra: Final[tuple[tuple[Source, str], ...]] = tuple(
+        ("attachment", "".join(map(parts[v.source][1].__getitem__, v.positions))) for v in views
+    )
+    login: Final = context.login_fields.union(v.compact for v in views if v.source in context.login_fields)
+    scanned: Final = _scan_fields(
+        parts + extra,
+        policy,
+        prefs,
+        detector,
+        replace(context, login_fields=login),
+        tier,
+        ranges,
+        model_ranges,
+        inline,
+        views,
+    )
+    combined: Final = list(scanned[: len(parts)])
+    for v in views:
+        direct = scanned[v.source]
+        projected = v.project(scanned[v.compact], direct, parts[v.source][1])
+        combined[v.source] = tuple(dict.fromkeys(chain(direct, projected)))
+    return tuple(combined)
+
+
 def _scan_with_files(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1223,6 +1441,7 @@ def _scan_with_files(
     tier: EffectiveRequestPolicy,
     *,
     split_sources: bool,
+    word_breaks: Mapping[int, frozenset[int]],
 ) -> tuple[tuple[Match, ...], ...]:
     # Keep whole fields for mandatory checks. Optional analysis only sees the allowed slices at each position.
     users: Final = {
@@ -1255,7 +1474,7 @@ def _scan_with_files(
     body_only: Final = split_sources and prefs.body_opt_in
     scan_files: Final = bool(blocks) and policy.requires_attachment_scan(prefs)
     if not blocks or not (scan_files or body_only):
-        return _scan(parts, policy, prefs, detector, context, tier, ranges, model_ranges)
+        return _scan(parts, policy, prefs, detector, context, tier, ranges, model_ranges, word_breaks)
     if len(blocks) > _MAX_FILE_BLOCKS:
         raise HTTPException(422, "too_many_parts")
 
@@ -1308,11 +1527,13 @@ def _scan_with_files(
         for i, group in groupby(blocks, key=lambda item: item[0])
         if scan_files and policy.enabled("attachment", prefs)
     }
-    spans: Final = _scan(parts + extra, policy, prefs, detector, context, tier, windows, model_windows, inline)
+    spans: Final = _scan(
+        parts + extra, policy, prefs, detector, context, tier, windows, model_windows, word_breaks, inline
+    )
     embedded: Final[dict[int, list[Match]]] = {}  # mutable-ok: map file-local offsets back to the original message
     for (index, offset, _), matches in zip(fields, spans[len(parts) :], strict=True):
         embedded.setdefault(index, []).extend(
-            Match(offset + m.start, offset + m.end, m.category, m.rule, m.action, True, m.preferred) for m in matches
+            replace(m, start=offset + m.start, end=offset + m.end, embedded=True) for m in matches
         )
 
     return tuple(
@@ -1399,6 +1620,40 @@ def _merge_for_text(text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         tuple(
             m for m in matches if not (m.category == "PHONE" and m.action == "replace" and (m.start, m.end) in operands)
         ),
+    )
+
+
+def _merge_replacements(
+    parts: tuple[tuple[Source, str], ...],
+    spans: tuple[tuple[Match, ...], ...],
+    policy: Privacy,
+    scan: ScanContext,
+) -> tuple[tuple[Match, ...], ...]:
+    # A masked login cannot acquire a reversible alias from a different record in the same request.
+    def masked_logins() -> Iterator[str]:
+        for (_, text), matches in zip(parts, spans, strict=True):
+            yield from (text[m.start : m.end] for m in matches if m.category == "ACCOUNT" and m.action == "mask")
+
+    masked_accounts: Final = frozenset(masked_logins())
+
+    def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
+        safe: Final = (
+            tuple(
+                replace(m, action="mask")
+                if m.rule == "BUSINESS_ACCOUNT" and m.action == "replace" and text[m.start : m.end] in masked_accounts
+                else m
+                for m in matches
+            )
+            if masked_accounts
+            else matches
+        )
+        # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
+        if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
+            return _merge(text, tuple(m for m in safe if not (m.category == "CARD" and m.action == "replace")))
+        return _merge_for_text(text, safe)
+
+    return tuple(
+        replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
     )
 
 
@@ -1554,8 +1809,11 @@ def _batch_reply_fields(question: str, attachment: str | None, organizations: tu
     if attachment is not None:
         return batch_fields(question, attachment.partition("\n")[2], organizations)
     if question.startswith("批次"):
-        record_text, _, instruction = question.removesuffix("。").rpartition("。")
-        return batch_fields(instruction, record_text, organizations)
+        text: Final = question.removesuffix("。")
+        boundary: Final = max(text.rfind("。"), text.rfind("\n"))
+        if boundary < 0:
+            return None
+        return batch_fields(text[boundary + 1 :], text[:boundary], organizations)
     parts: Final = re.split(r"[。\n]", question, maxsplit=1)
     return batch_fields(parts[0], parts[1], organizations) if len(parts) == 2 else None
 
@@ -1634,7 +1892,21 @@ def _reply_fields(
         if "岗位" in question and scan.notice_users == current
         else ()
     )
-    return requested_fields(question, aliases, hidden, emails)
+    fields: Final = requested_fields(question, aliases, hidden, emails)
+    return _with_prior_count(fields, scan, output, index)
+
+
+def _with_prior_count(
+    fields: ReplyFields | None, scan: ScanContext, output: Sequence[str], index: int
+) -> ReplyFields | None:
+    if not fields or fields.quantity or not fields.phone_label:
+        return fields
+    previous: Final = index - 2
+    if previous not in scan.users or previous in scan.input_ranges:
+        return fields
+    if index - 1 not in scan.dialogue - scan.users - scan.completed_tool_turns:
+        return fields
+    return fields.with_prior_count(output[previous])
 
 
 def protect(
@@ -1645,11 +1917,14 @@ def protect(
     detector: PiiDetector | None = None,
     context: ScanContext | None = None,
     metadata: Mapping[str, object] | None = None,
+    word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
+    ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
     tier: Final = managed_tier(cfg, metadata)
-    scan: Final = context or ScanContext()
+    base: Final = context or ScanContext()
+    scan: Final = replace(base, ocr_ranges=ocr_ranges) if ocr_ranges else base
     with remote_analysis_budget(cfg):
         spans: Final = _scan_with_files(
             parts,
@@ -1658,6 +1933,7 @@ def protect(
             analyzer,
             scan,
             tier,
+            word_breaks=word_breaks,
             split_sources=(
                 policy.scope == "user"
                 and prefs.body_opt_in != prefs.attachment_opt_in
@@ -1671,16 +1947,7 @@ def protect(
     if scan.unreadable_image:
         raise HTTPException(422, "no_image_text")
 
-    def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
-        # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.
-        if source == "body" and policy.scope != "all" and index in scan.numeric_call_ids:
-            return _merge(text, tuple(m for m in matches if not (m.category == "CARD" and m.action == "replace")))
-        return _merge_for_text(text, matches)
-
-    merged: Final = tuple(
-        replacements(i, src, text, matches) for i, ((src, text), matches) in enumerate(zip(parts, spans, strict=True))
-    )
-
+    merged: Final = _merge_replacements(parts, spans, policy, scan)
     hidden: Final = _hidden_checks(parts, merged, context)
     mask_only: Final = _MASK_ONLY | hidden
 
@@ -1716,9 +1983,11 @@ def protect(
     counts: Final[dict[tuple[Source, Category, str, str, Action], int]] = {}  # mutable-ok: count hits
     edits: Final[list[tuple[ReplacementEdit, ...]]] = []  # mutable-ok: offsets for rendering image regions
     output: Final[list[str]] = []  # mutable-ok: collect rewritten parts in input order
+    workflow_texts: Final[dict[int, str]] = {}  # mutable-ok: separate provider copy for typed workflow records
     for (source, text), matches in zip(parts, merged, strict=True):
         changes: list[ReplacementEdit] = []  # mutable-ok: collect one part’s substitutions
         chunks: list[str] = []  # mutable-ok: assemble non-overlapping source slices
+        labels: list[int] = []  # mutable-ok: only labels of successfully replaced workflow fields
         cursor = 0
         for m in matches:
             raw = original(text, m)
@@ -1730,6 +1999,8 @@ def protect(
             )
             if alias and alias != raw and restore.get(alias, raw) == raw:
                 restore[alias] = raw
+                if m.workflow_record:
+                    labels.append(len(chunks))
                 changes.append((m.start, m.end, alias))
                 key = (origin, m.category, m.rule, "[REPLACED]", "replace")
             else:
@@ -1739,7 +2010,13 @@ def protect(
             cursor = m.end
             counts[key] = counts.get(key, 0) + 1
         edits.append(tuple(changes))
-        output.append("".join((*chunks, text[cursor:])))
+        chunks.append(text[cursor:])
+        output.append("".join(chunks))
+        if labels:
+            # The next mandatory credential scan treats Account= as a login, even for a business alias.
+            for index in labels:
+                chunks[index] = _WORKFLOW_LABEL.sub("业务账号标识", chunks[index])
+            workflow_texts[len(output) - 1] = "".join(chunks)
     hits: Final = tuple(
         Hit(source=src, category=cat, rule_id=rule, placeholder=code, action=act, count=count)
         for (src, cat, rule, code, act), count in counts.items()
@@ -1763,6 +2040,7 @@ def protect(
         mapping,
         False,
         changes_by_part,
+        workflow_texts=MappingProxyType(workflow_texts),
         tool_restore=_tool_aliases(tool_inputs, merged, changes_by_part, restore),
         notice=notice,
         privacy_notice=privacy_notice,

@@ -4,7 +4,7 @@ import json
 import re
 import threading
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from types import MappingProxyType
@@ -19,6 +19,7 @@ from litellm.rust_bridge import _rust
 
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
 from .recognizers import EMAIL_PATTERN, PHONE_PATTERN, json_value_ranges, overlaps_ranges
+from .reply_fields import MAX_REPLY_CHARS
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
     is_latin_token_char,
@@ -702,6 +703,71 @@ def attach_privacy_receipt(response: object, receipt: PrivacyPolicyReceipt) -> N
     hidden_params: Final = getattr(response, "_hidden_params", None)
     if is_str_keyed_dict(hidden_params):
         hidden_params["privacy_receipt"] = receipt_dict
+
+
+def _plain_choice(chunk: object, field_name: str) -> tuple[object, object] | None:
+    choices: Final = object_items(get_container_field(chunk, "choices"))
+    if len(choices) != 1 or get_container_field(choices[0], "index") not in (0, None):
+        return None
+    choice: Final = choices[0]
+    part: Final = get_container_field(choice, field_name)
+    if part is None or any(get_container_field(part, k) for k in ("tool_calls", "function_call", "refusal")):
+        return None
+    content: Final = get_container_field(part, "content")
+    return (choice, part) if content is None or isinstance(content, str) else None
+
+
+def restrict_plain_reply(response: object, transform: Callable[[str], str]) -> None:
+    plain: Final = _plain_choice(response, "message")
+    if plain and get_container_field(plain[0], "finish_reason") == "stop":
+        content: Final = get_container_field(plain[1], "content")
+        if isinstance(content, str) and len(content) <= MAX_REPLY_CHARS and content.strip():
+            set_container_field(plain[1], "content", transform(content))
+
+
+def _transform_deltas(parts: Sequence[object], transform: Callable[[str], str]) -> None:
+    original: Final = "".join(str(get_container_field(p, "content")) for p in parts)
+    edited: Final = transform(original) if original.strip() else original
+    if edited != original:
+        for index, target in enumerate(parts):
+            set_container_field(target, "content", edited if index == 0 else "")
+
+
+async def plain_reply_chunks(
+    source: AsyncIterable[object], transform: Callable[[str], str] | None
+) -> AsyncGenerator[object, None]:
+    """Delay only a bounded field answer until we can rule out tools and interrupted replies."""
+    pending: Final[list[object]] = []  # mutable-ok: retain detached chunks until the final choice
+    parts: Final[list[object]] = []  # mutable-ok: references to text deltas in pending
+    size = 0  # rebind-ok: count buffered text across deltas
+    candidate = transform is not None  # rebind-ok: permanently pass through after the first decision
+    async for item in source:
+        chunk = detach_response(item)
+        if not candidate:
+            yield chunk
+            continue
+        plain = _plain_choice(chunk, "delta")
+        if plain:
+            choice, part = plain
+            value = get_container_field(part, "content")
+            if isinstance(value, str) and value:
+                size += len(value)
+                parts.append(part)
+            finish = get_container_field(choice, "finish_reason")
+            if size <= MAX_REPLY_CHARS and len(pending) < MAX_REPLY_CHARS:
+                if finish is None:
+                    pending.append(chunk)
+                    continue
+                if finish == "stop" and transform is not None:
+                    _transform_deltas(parts, transform)
+        candidate = False
+        for saved in pending:
+            yield saved
+        pending.clear()
+        parts.clear()
+        yield chunk
+    for saved in pending:
+        yield saved
 
 
 def restore_response(response: object, restore_map: Mapping[str, str], hook_name: str) -> object:

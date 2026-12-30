@@ -39,6 +39,7 @@ class _Chat:
         *,
         delay: int = 0,
         cooldown: bool = False,
+        attempts: ChatAttempts | None = None,
         backup_origin: str = "https://model.example.invalid/v1",
         backup_guardrail: bool = False,
         primary_provider: str = "openai",
@@ -46,7 +47,9 @@ class _Chat:
         budget_check: FallbackBudgetCheck | None = None,
         rate_limit_check: FallbackRateLimitCheck | None = None,
     ) -> None:
-        self.attempts: Final = ChatAttempts("managed", model_group="first", persist=_persist, max_attempts=3)
+        self.attempts: Final = attempts or ChatAttempts(
+            "managed", model_group="first", persist=_persist, max_attempts=3
+        )
         self.auth: Final = UserAPIKeyAuth(user_id="server")
         self.checked: Final[list[str]] = []  # mutable-ok: observe each authorization at the transport boundary
         self.received: Final[list[str]] = []  # mutable-ok: capture requests independently of the audit
@@ -121,6 +124,36 @@ class _Chat:
                 fallback_model=fallback,
                 authorize=check,
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+@pytest.mark.parametrize(("status", "reason"), [(403, "managed_policy_changed"), (503, "managed_audit_unavailable")])
+async def test_managed_dispatch_denial_stops_before_transport_and_preserves_request_id(
+    monkeypatch: pytest.MonkeyPatch, retry: bool, status: int, reason: str
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Managed
+    from litellm.proxy.management_endpoints.askpepio.store import PrismaAskPepioStore
+
+    async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "AS authorized" not in sql:
+            return ({"call_id": "managed"},)
+        if retry and not chat.received:
+            return ({"authorized": True, "saved": True},)
+        if status == 503:
+            raise RuntimeError("audit storage unavailable")
+        return ({"authorized": False, "saved": False},)
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    managed: Final = Managed("managed", "first", (), {}, store, "bound", None)
+    chat: Final = _Chat(monkeypatch, (504, 200) if retry else (200,), attempts=managed.observe("org"))
+    with pytest.raises(HTTPException) as failure:
+        await chat.send(fallback=None)
+    assert failure.value.status_code == status and failure.value.detail == reason
+    assert failure.value.headers == {"X-Request-ID": managed.call_id}
+    assert chat.received == (["first"] if retry else []) and chat.attempts.blocked.is_set()
 
 
 @pytest.mark.asyncio

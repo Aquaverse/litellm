@@ -49,6 +49,7 @@ class InflightRequestSnapshot:
     effective_policy: EffectiveRequestPolicy | None = None
     policy_receipt: PrivacyPolicyReceipt | None = None
     verified_pages: bool = False
+    hidden_checks: frozenset[str] = frozenset()
 
 
 def _nonempty_str(value: object) -> str:
@@ -501,7 +502,7 @@ class PresidioStateStore:
         with self._lock:
             if s_key:
                 rmap: Final = self._stream_maps.get(s_key)
-                if not rmap:
+                if rmap is None or not (rmap or rmap.reply_filter):
                     return None, s_key
                 existing: Final = self._stream_states.get(s_key)
                 if existing is not None:
@@ -511,7 +512,7 @@ class PresidioStateStore:
                 return created, s_key
             if self._active_fifo_state is None and self._stream_fifo_queue:
                 popped: Final = self._stream_fifo_queue.pop(0)
-                if popped:
+                if popped or popped.reply_filter:
                     self._active_fifo_state = StreamRestoreState(restore_map=popped)
                     self._last_fifo_map = popped
             return self._active_fifo_state, ""

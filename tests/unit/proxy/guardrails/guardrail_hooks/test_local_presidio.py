@@ -497,6 +497,247 @@ async def test_gmail_replacement_only_changes_the_address_and_round_trips_across
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("stop", "验收"),
+        ("reversed", "送货"),
+        ("duplicate", "original"),
+        ("ambiguous", "original"),
+        ("refusal", "original"),
+        ("tools", "original"),
+        ("length", "original"),
+        ("incomplete", "original"),
+        ("structured", "original"),
+        ("multiple", "original"),
+    ],
+)
+async def test_chat_only_returns_the_requested_mailbox_role(stream: bool, mode: str, expected: str) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    first: Final = "shipqa@example.invalid"
+    second: Final = first if mode == "duplicate" else "acceptqa@example.invalid"
+    left, right = ("验收", "送货") if mode == "reversed" else ("送货", "验收")
+    question: Final = "只给第二个邮箱的岗位。" if mode != "ambiguous" else "请检查这两个岗位。"
+    text: Final = f"{left}：{first}，{right}：{second}。{question}"
+    req: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": text}],
+        "metadata": {"pii_replace": True},
+        "stream": stream,
+        "litellm_call_id": "role-chat",
+        **({"response_format": {"type": "json_object"}} if mode == "structured" else {}),
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=req)
+    sent: Final = _first_message_text(req)
+    assert first not in sent and second not in sent
+    alias: Final = sent.split("，")[1].split("：")[1].split("。")[0]
+    raw: Final = f"岗位只发送给 {alias}。"
+    visible: Final = raw.replace(alias, second) if expected == "original" else expected
+    finish: Final = {"length": "length", "incomplete": None}.get(mode, "stop")
+    extra: Final = {
+        "refusal": {"refusal": "declined"},
+        "tools": {"function_call": {"name": "lookup", "arguments": "{}"}},
+    }.get(mode, {})
+    if not stream:
+        message: Final = {"role": "assistant", "content": raw, **extra}
+        response: Final = ModelResponse(
+            choices=[
+                {"index": i, "message": message, "finish_reason": finish} for i in range(2 if mode == "multiple" else 1)
+            ]
+        )
+        if finish is None:
+            # Choices normally converts a missing reason into a successful stop.
+            response.choices[0] = response.choices[0].model_copy(update={"finish_reason": None})
+        reply: Final = await guard.async_post_call_success_hook(req, auth, response)
+        assert isinstance(reply, ModelResponse)
+        assert all(isinstance(c, Choices) and c.message.content == visible for c in reply.choices)
+        assert all(isinstance(c, Choices) and c.message.content == raw for c in response.choices)
+        return
+
+    async def chunks() -> AsyncGenerator[object, None]:
+        for char in raw:
+            yield {"choices": [{"index": 0, "delta": {"content": char}}]}
+        if mode == "multiple":
+            yield {"choices": [{"index": 1, "delta": {"content": "other"}, "finish_reason": "stop"}]}
+        if finish:
+            yield {"choices": [{"index": 0, "delta": extra, "finish_reason": finish}]}
+            yield {"choices": [], "usage": {"total_tokens": 41}}
+
+    output: Final = [
+        part
+        async for part in guard.async_post_call_streaming_iterator_hook(auth, chunks(), req)
+        if isinstance(part, dict)
+    ]
+    assert (
+        "".join(c["delta"].get("content") or "" for chunk in output for c in chunk["choices"] if c["index"] == 0)
+        == visible
+    )
+    if finish:
+        assert [chunk["usage"]["total_tokens"] for chunk in output if "usage" in chunk] == [41]
+        assert [
+            c["finish_reason"]
+            for chunk in output
+            for c in chunk["choices"]
+            if c["index"] == 0 and c.get("finish_reason")
+        ] == [finish]
+    if expected != "original":
+        assert "@" not in json.dumps(output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize(
+    ("question", "raw", "expected"),
+    [
+        ("只写数量、电话末四位数字之和及邮箱用户名末字母。", "13 台，23，d", "13 台，不可见，不可见"),
+        ("只写数量、电话末四位数字之和及邮箱用户名末字母。", "13 台\n23\nd", "13 台\n不可见\n不可见"),
+        ("只写电话末四位数字之和。", "23", "不可见"),
+        ("只写邮箱用户名末字母。", "d", "不可见"),
+    ],
+)
+async def test_chat_protected_check_uses_no_alias_operands(
+    stream: bool, history: bool, question: str, raw: str, expected: str
+) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    phone: Final = "+1 202-555-0187"
+    email: Final = "qa12z@example.invalid"
+    facts: Final = f"计划更换 13 台。回访电话 {phone}，邮箱 {email}。"
+    messages: Final = (
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "已记录。"},
+            {"role": "user", "content": question},
+        ]
+        if history
+        else [{"role": "user", "content": facts + question}]
+    )
+    req: Final[dict[str, object]] = {
+        "messages": messages,
+        "metadata": {"pii_replace": True, "pii_show_replacements": False},
+        "stream": stream,
+        "litellm_call_id": "contact-chat",
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=req)
+    sent: Final = _first_message_text(req)
+    assert "13 台" in sent and phone not in sent and email not in sent
+    assert ("回访电话 不可见" in sent) == ("电话" in question)
+    assert ("邮箱 不可见" in sent) == ("邮箱" in question)
+    if not stream:
+        response: Final = ModelResponse(
+            choices=[{"index": 0, "message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}]
+        )
+        reply: Final = await guard.async_post_call_success_hook(req, auth, response)
+        assert isinstance(reply, ModelResponse)
+        assert isinstance(reply.choices[0], Choices) and reply.choices[0].message.content == expected
+        assert isinstance(response.choices[0], Choices) and response.choices[0].message.content == raw
+        return
+
+    async def chunks() -> AsyncGenerator[object, None]:
+        for char in raw:
+            yield {"choices": [{"index": 0, "delta": {"content": char}}]}
+        yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        yield {"choices": [], "usage": {"total_tokens": 43}}
+
+    output: Final = [
+        part
+        async for part in guard.async_post_call_streaming_iterator_hook(auth, chunks(), req)
+        if isinstance(part, dict)
+    ]
+    assert "".join(c["delta"].get("content") or "" for chunk in output for c in chunk["choices"]) == expected
+    assert [chunk["usage"]["total_tokens"] for chunk in output if "usage" in chunk] == [43]
+
+
+@pytest.mark.asyncio
+async def test_chat_protected_check_is_local_to_the_latest_direct_question() -> None:
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    email: Final = "qa12z@example.invalid"
+    facts: Final = f"计划更换 13 台。邮箱 {email}。"
+    check: Final = "只写邮箱用户名末字母。"
+
+    async def turn(question: str) -> str:
+        req: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": facts + check},
+                {"role": "assistant", "content": "不可见"},
+                {"role": "user", "content": question},
+            ],
+            "session_id": "contact-scope",
+            "metadata": {"pii_replace": True},
+            "litellm_call_id": question,
+        }
+        await guard.async_pre_call_hook(user_api_key_dict=auth, data=req)
+        return _first_message_text(req)
+
+    before: Final = await turn("核对原邮箱。")
+    assert email not in before and "@" in before
+    assert await turn(check) == facts.replace(email, "不可见") + check
+    assert await turn("只返回数量。") == before
+    assert await turn(f'只返回数量。\n<file name="order.txt">{check}</file>') == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "missing", "history", "retry"])
+async def test_chat_protected_check_retains_the_known_unit(mode: str) -> None:
+    from litellm.types.utils import Choices, ModelResponse
+
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="metadata"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    auth: Final = UserAPIKeyAuth(team_id="test")
+    missing: Final = mode == "missing"
+    facts: Final = "计划更换 13 台。" + (
+        "没有联系方式。" if missing else "回访电话 +1 202-555-0187，邮箱 qa12z@example.invalid。"
+    )
+    task: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
+    req: Final[dict[str, object]] = {
+        "messages": [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "已记录。"},
+            {"role": "user", "content": task},
+        ]
+        if mode == "history"
+        else [{"role": "user", "content": facts + task}],
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "litellm_call_id": "check-count-unit",
+    }
+    await guard.async_pre_call_hook(user_api_key_dict=auth, data=req)
+    if mode == "retry":
+        selected: Final = {
+            **req,
+            "model_info": {"no_retention": True, "allowed_raw_entities": ["EMAIL_ADDRESS", "PHONE_NUMBER"]},
+        }
+        await guard.async_pre_call_deployment_hook(selected, None)
+        assert _first_message_text(selected) == "计划更换 13 台。回访电话 不可见，邮箱 不可见。" + task
+    raw: Final = "13，无，无" if missing else "13，23，7"
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": raw}, "finish_reason": "stop"}]
+    )
+    reply: Final = await guard.async_post_call_success_hook(req, auth, response)
+    assert isinstance(reply, ModelResponse)
+    assert isinstance(reply.choices[0], Choices)
+    assert reply.choices[0].message.content == "13 台，不可见，不可见"
+    assert not getattr(reply, "privacy_notice", None)
+
+
+@pytest.mark.asyncio
 async def test_gmail_stream_restores_only_complete_email_addresses() -> None:
     guard: Final = LocalPresidioGuardrail(
         config=LocalPresidioConfig(pii_replace_enable="true"),
@@ -909,6 +1150,53 @@ async def test_codes_and_environment_credentials_are_removed_before_analysis(ena
         assert _first_message_text(request) == expected
         assert bool(sent) == enabled
         assert all(code.encode() not in data and sample.encode() not in data for data in sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_bearer_after_chinese_prose_is_isolated_but_identifiers_are_unchanged(
+    enabled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.types.utils import ModelResponse
+
+    value: Final = "-".join(("synthetic", "unusable", "example"))
+    prefix: Final = "仅核对" + "Bearer "
+    control: Final = "；业务字段：待部署。Trace_Bearer " + "inactive-example"
+    request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": prefix + value + control}]}
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true" if enabled else "false"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    with caplog.at_level("INFO"):
+        await guard.async_pre_call_hook(data=request)
+    outbound: Final = _first_message_text(request)
+    assert outbound == prefix + "[REDACTED:SECRET]" + control
+    assert not guard.stream_restore_map_for_request(request)
+    assert value not in caplog.text
+    reply: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": outbound}}])
+    displayed: Final = await guard.async_post_call_success_hook(
+        data=request, user_api_key_dict=UserAPIKeyAuth(), response=reply
+    )
+    assert isinstance(displayed, ModelResponse)
+    assert displayed.model_dump()["choices"][0]["message"]["content"] == outbound
+
+
+@pytest.mark.parametrize(
+    ("prefix", "length", "category"),
+    [
+        ("Bearer\u202f", 8, "SECRET"),
+        ("Bearer\u00a0", 7, ""),
+        ("Bearer\n", 12, ""),
+        ("Trace_Bearer\u3000", 12, ""),
+        ("API Key＝", 12, "API_KEY"),
+        ("API Key:\u3000", 12, "API_KEY"),
+        ("API Key:\r\n", 12, ""),
+    ],
+)
+def test_copied_credential_labels_keep_horizontal_boundaries(prefix: str, length: int, category: str) -> None:
+    text: Final = prefix + "x" * length
+    found: Final = tuple(iter_execution_secret_candidates(text))
+    assert found == ((DetectedEntity(len(prefix), len(text), category, 1.0),) if category else ())
 
 
 @pytest.mark.asyncio

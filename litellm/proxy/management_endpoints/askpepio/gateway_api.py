@@ -21,7 +21,7 @@ from .auth_service import AskPepioAuthService
 from .endpoints import get_askpepio_auth_service
 from .gateway_corrections import Correction, exceptions, history, repair
 from .gateway_diagnostics import diagnostics, provider_details
-from .gateway_files import File, extract
+from .gateway_files import Extracted, File, extract_file
 from .gateway_ledger import (
     Context,
     Entry,
@@ -37,7 +37,7 @@ from .gateway_ledger import (
     register,
     revision,
 )
-from .gateway_policy import Budgets, Catalog, Category, Contract, Identifier, Preferences, Privacy, Revision, protect
+from .gateway_policy import Budgets, Catalog, Category, Contract, Identifier, Preferences, Privacy, Revision
 from .gateway_providers import ProviderProfiles, router_model, router_models, usd_cny_rate
 from .gateway_setup import (
     ExtendedPermissions,
@@ -48,6 +48,7 @@ from .gateway_setup import (
     refresh_device_models,
     router_catalog,
 )
+from .gateway_tools import Message, protect_chat
 from .jwt_verifier import AskPepioAuthError
 from .key_projection import gateway_models
 from .models import CORE_SETUP_SCOPES, SETUP_SCOPES, AuthenticatedMgmtCaller
@@ -262,15 +263,20 @@ async def preview(admin: _Admin, body: Example) -> _Result:
     await admin.require("gateway.privacy.test")
     if body.file and body.attachment:
         raise HTTPException(422, "ambiguous_attachment")
-    attachment: Final = await asyncio.to_thread(extract, body.file) if body.file else body.attachment
-    if len(body.attachment.encode()) > 102400 or not (body.body or attachment):
+    attachment: Final = await asyncio.to_thread(extract_file, body.file) if body.file else Extracted(body.attachment)
+    if len(body.attachment.encode()) > 102400 or not (body.body or attachment.text):
         raise HTTPException(422, "invalid_sample")
     setting: Final = await revision(admin.store.gateway_reader(), admin.org, "privacy")
-    result: Final = await asyncio.to_thread(
-        protect,
-        (("body", body.body), ("attachment", attachment)),
-        Privacy.model_validate(setting.payload).for_member(body.member_id),
-        body.preferences,
+    result, _, _ = await asyncio.to_thread(
+        protect_chat,
+        messages=(Message(role="user", content=body.body), Message(role="user", content=attachment.text)),
+        tools=None,
+        sources=("body", "attachment"),
+        privacy=Privacy.model_validate(setting.payload).for_member(body.member_id),
+        prefs=body.preferences,
+        message_indexes=(0, 0),
+        word_breaks={1: attachment.word_breaks} if attachment.word_breaks else {},
+        ocr_ranges={1: attachment.ocr_ranges} if attachment.ocr_ranges else {},
     )
     return {"version": setting.version, "blocked": result.blocked, "texts": result.texts, "hits": result.hits[:200]}
 
