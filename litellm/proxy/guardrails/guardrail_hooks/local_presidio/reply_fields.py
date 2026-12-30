@@ -107,8 +107,10 @@ def _ordered_record(text: str, aliases: tuple[str, ...]) -> ReplyFields | None:
 
 _ROLE_FIELD: Final = re.compile(r"([\u4e00-\u9fff]{2,8})[：:]\s*([^\s，,。；;]{1,128})")
 _NOTIFY: Final = re.compile(
-    r"(?:如|若)?改期(?:时)?通知\s*([^\s，,。；;]{1,128})[。；;]\s*(?:改期通知哪个岗位[？?])?只(?:写|答|输出|返回)岗位[。.]?"
+    r"(?:如|若)?改期(?:时)?通知\s*([^\s，,。；;]{1,128})[。；;]\s*(?:改期通知哪个岗位[？?])?只(写|答|给|输出|返回)岗位[。.]?"
 )
+_ORDINAL_DIGITS: Final = "一二三四五六七八九十"
+_MAIL_POSITION: Final = re.compile(rf"第([1-9][0-9]?|[{_ORDINAL_DIGITS}])个邮箱")
 _BATCH_TASK: Final = re.compile(r"只(?:写|答|输出|返回)批次(?:和|及|、)箱数(?:，不写联系方式)?[。.]?")
 _BATCH_ROW: Final = re.compile(
     r"批次[：:]\s*([^。；;，,\n]{1,96})[。；;，,]\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
@@ -117,13 +119,24 @@ _BATCH_ROW: Final = re.compile(
 _BATCH_CODE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 
 
-def _notification_role(text: str) -> str:
+def _notification_role(text: str, emails: tuple[str, ...]) -> str:
     fields, _, question = text.partition("。")
     target: Final = _NOTIFY.fullmatch(question.strip()) if fields else None
     if not target or target[1] in ("[REDACTED]", UNAVAILABLE):
         return ""
-    rows: Final = tuple(_ROLE_FIELD.fullmatch(part.strip()) for part in re.split("[;；]", fields))
+    position: Final = _MAIL_POSITION.fullmatch(target[1])
+    separator: Final = "[;；,，]" if position else "[;；]"
+    rows: Final = tuple(_ROLE_FIELD.fullmatch(part.strip()) for part in re.split(separator, fields))
     if not 2 <= len(rows) <= 16 or len({row[1] for row in rows if row}) != len(rows):
+        return ""
+    if position:
+        if len(set(emails)) != len(rows) or tuple(row[2] for row in rows if row) != emails:
+            return ""
+        value: Final = position[1]
+        index: Final = int(value) - 1 if value.isdecimal() else _ORDINAL_DIGITS.index(value)
+        selected: Final = rows[index] if index < len(rows) else None
+        return selected[1] if selected else ""
+    if target[2] == "给":
         return ""
     matches: Final = tuple(row[1] for row in rows if row and row[2] == target[1])
     return matches[0] if len(matches) == 1 else ""
@@ -158,14 +171,16 @@ def _protected_fields(text: str, hidden: frozenset[str]) -> ReplyFields | None:
     return ReplyFields(quantity=counts[0][1], unit=counts[0][2])
 
 
-def requested_fields(text: str, aliases: tuple[str, ...], hidden: frozenset[str]) -> ReplyFields | None:
+def requested_fields(
+    text: str, aliases: tuple[str, ...], hidden: frozenset[str], emails: tuple[str, ...] = ()
+) -> ReplyFields | None:
     if len(text) > MAX_REPLY_CHARS:
         return None
     if aliases and "原样" in text:
         return _ordered_record(text, aliases)
     if short := _SHORT.search(text.strip()):
         return ReplyFields(unit=short[1])
-    if "岗位" in text and (role := _notification_role(text.strip())):
+    if "岗位" in text and (role := _notification_role(text.strip(), emails)):
         return ReplyFields(resolved=role)
     return contact_fields(text, hidden)
 

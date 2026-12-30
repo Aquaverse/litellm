@@ -2071,6 +2071,29 @@ async def test_only_unique_notification_role_can_complete_a_short_answer(target:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("records", "target", "answer"),
+    [
+        ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "第二个邮箱", "验收"),
+        ("验收：b@example.invalid；发货：a@example.invalid", "第二个邮箱", "发货"),
+        ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第1个邮箱", "入库"),
+        ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第三个邮箱", "配送"),
+    ],
+)
+async def test_unique_role_by_mailbox_position(records: str, target: str, answer: str) -> None:
+    prompt: Final = f"{records}。如改期通知{target}。只给岗位。"
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": prompt}]}
+    )
+    managed: Final = _check_request(checked)
+    outgoing: Final = re.findall(r"[\w.%+-]+@[\w.-]+", str(managed.messages[0].content))
+    assert tuple(outgoing) == tuple(managed.restore)
+    assert outgoing and set(outgoing).isdisjoint(managed.restore.values())
+    await _assert_checked_reply(managed, "送货\n验收", answer)
+    await _assert_checked_reply(managed, "送货\n验收", "送货\n验收", "length")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_desktop_tool_definitions_allow_only_the_current_user_fields(explicit: bool) -> None:
     import hashlib
@@ -2131,6 +2154,12 @@ async def test_single_protected_field_rejects_a_bare_guess(field: str) -> None:
 @pytest.mark.parametrize(
     "prompt",
     [
+        "送货：a@example.invalid，验收：a@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，送货：b@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第三个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第二个邮箱。请说明原因。",
+        "送货：蓝色，验收：b@example.invalid。如改期通知第二个邮箱。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知第二个电话。只给岗位。",
         "发货：蓝色；收货：蓝色。如改期通知 蓝色。只输出岗位。",
         "发货：蓝色；发货：橙色。如改期通知 橙色。只输出岗位。",
         "发货：蓝色；收货：橙色。如改期通知 橙色。请解释依据。",

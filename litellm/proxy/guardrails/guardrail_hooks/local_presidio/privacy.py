@@ -1482,7 +1482,19 @@ def _reply_fields(
         for item, edit in zip(matches[index], edits[index], strict=True)
         if item.rule == "BUSINESS_ACCOUNT" and item.action == "replace" and edit[2] != "[REDACTED]"
     )
-    return requested_fields(question, aliases, hidden)
+    emails: Final = (
+        tuple(
+            edit[2]
+            for item, edit in zip(matches[index], edits[index], strict=True)
+            if item.category == "EMAIL"
+            and item.action == "replace"
+            and edit[2] not in ("[REDACTED]", UNAVAILABLE)
+            and start <= edit[0] < edit[1] <= end
+        )
+        if "个邮箱" in question and "岗位" in question and scan.notice_users == current
+        else ()
+    )
+    return requested_fields(question, aliases, hidden, emails)
 
 
 def protect(
