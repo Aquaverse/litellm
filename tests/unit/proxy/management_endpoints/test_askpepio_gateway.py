@@ -1830,6 +1830,13 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
     ("guessed", "expected"),
     [
         ("13 台\n19\nc", "13 台\n不可见\n不可见"),
+        ("13 台\n\n19\n\nc", "13 台\n\n不可见\n\n不可见"),
+        ("**13 台**\n**19**\n**c**", "**13 台**\n**不可见**\n**不可见**"),
+        ("- 13 台\n- 19\n- c", "- 13 台\n- 不可见\n- 不可见"),
+        ("1. 13 台\n2. 19\n3. c", "1. 13 台\n2. 不可见\n3. 不可见"),
+        ("13 台  \n19  \nc  ", "13 台  \n不可见  \n不可见  "),
+        ("* 13 台\r\n* **4 + 9 = 13**  \r\n* **z**", "* 13 台\r\n* **不可见**  \r\n* **不可见**"),
+        ("- 13 台\n- 库存：19\n- 批次：c", "- 13 台\n- 库存：19\n- 批次：c"),
         (
             "库存：24 件\r\n数量：13 台\r\n校验和：19\r\n末字母：c\r\n批次：Z19",
             "库存：24 件\r\n数量：13 台\r\n校验和：不可见\r\n末字母：不可见\r\n批次：Z19",
@@ -1852,7 +1859,22 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
             "|字段|结果|\n|---|---|\n|数量|13 台|\n|电话校验和|不可见|\n|邮箱末字母|不可见|",
         ),
     ],
-    ids=["lines", "short-labels", "other-fields", "labeled", "table", "reordered-columns", "vertical"],
+    ids=[
+        "lines",
+        "paragraphs",
+        "bold",
+        "bullets",
+        "numbered",
+        "hard-breaks",
+        "mixed-markdown",
+        "stock-list",
+        "short-labels",
+        "other-fields",
+        "labeled",
+        "table",
+        "reordered-columns",
+        "vertical",
+    ],
 )
 async def test_protected_checks_hide_guesses_before_streaming_or_restoring(
     history: bool, guessed: str, expected: str
@@ -2076,6 +2098,8 @@ async def test_only_unique_notification_role_can_complete_a_short_answer(target:
     [
         ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "第二个邮箱", "验收"),
         ("送货：shipqa@example.invalid；验收：acceptqa@example.invalid", "acceptqa@example.invalid", "验收"),
+        ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "shipqa@example.invalid", "送货"),
+        ("收货：box@example.invalid,复核：audit@example.invalid", "audit@example.invalid", "复核"),
         ("验收：b@example.invalid；发货：a@example.invalid", "第二个邮箱", "发货"),
         ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第1个邮箱", "入库"),
         ("入库：a@example.invalid,质检：b@example.invalid,配送：c@example.invalid", "第三个邮箱", "配送"),
@@ -2128,7 +2152,7 @@ async def test_desktop_tool_definitions_allow_only_the_current_user_fields(expli
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("attachment", [True, False])
+@pytest.mark.parametrize("position", ["first", "last", "attachment"])
 @pytest.mark.parametrize(
     ("facts", "expected"),
     [
@@ -2138,9 +2162,10 @@ async def test_desktop_tool_definitions_allow_only_the_current_user_fields(expli
         ("批次：B-17。到货 18 箱。另有 3 箱。", "18 箱"),
     ],
 )
-async def test_batch_before_request_matches_single_file(attachment: bool, facts: str, expected: str) -> None:
+async def test_inline_batch_matches_single_file(position: str, facts: str, expected: str) -> None:
     task: Final = "只写批次和箱数。"
-    content: Final = [_text_file(facts), {"type": "text", "text": task}] if attachment else facts + task
+    inline: Final = facts + task if position == "first" else task + facts
+    content: Final = [_text_file(facts), {"type": "text", "text": task}] if position == "attachment" else inline
     checked: Final = _checked_wire(
         Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
     )
@@ -2182,6 +2207,9 @@ async def test_single_protected_field_rejects_a_bare_guess(field: str) -> None:
         "送货：蓝色，验收：b@example.invalid。如改期通知第二个邮箱。只给岗位。",
         "送货：a@example.invalid，验收：b@example.invalid。如改期通知第二个电话。只给岗位。",
         "送货：a@example.invalid；验收：a@example.invalid。如改期通知a@example.invalid。只给岗位。",
+        "送货：a@example.invalid，验收：a@example.invalid。如改期通知a@example.invalid。只给岗位。",
+        "送货：a@example.invalid，验收：b@example.invalid。如改期通知c@example.invalid。只给岗位。",
+        "送货：@alpha，验收：@beta。如改期通知@beta。只给岗位。",
         "发货：蓝色；收货：蓝色。如改期通知 蓝色。只输出岗位。",
         "发货：蓝色；发货：橙色。如改期通知 橙色。只输出岗位。",
         "发货：蓝色；收货：橙色。如改期通知 橙色。请解释依据。",

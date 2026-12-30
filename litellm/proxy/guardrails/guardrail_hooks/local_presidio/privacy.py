@@ -1424,8 +1424,8 @@ def _batch_reply_fields(question: str, attachment: str | None, organizations: tu
     if question.startswith("批次"):
         record_text, _, instruction = question.removesuffix("。").rpartition("。")
         return batch_fields(instruction, record_text, organizations)
-    task, _, facts = question.partition("\n")
-    return batch_fields(task, facts, organizations)
+    parts: Final = re.split(r"[。\n]", question, maxsplit=1)
+    return batch_fields(parts[0], parts[1], organizations) if len(parts) == 2 else None
 
 
 def _reply_fields(
@@ -1499,7 +1499,7 @@ def _reply_fields(
             and edit[2] not in ("[REDACTED]", UNAVAILABLE)
             and start <= edit[0] < edit[1] <= end
         )
-        if "个邮箱" in question and "岗位" in question and scan.notice_users == current
+        if "岗位" in question and scan.notice_users == current
         else ()
     )
     return requested_fields(question, aliases, hidden, emails)

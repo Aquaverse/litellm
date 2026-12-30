@@ -25,12 +25,28 @@ _CHECK_COLUMNS: Final = re.compile(
     r"数量[、，,](?P<phone>[\u4e00-\u9fff0-9]{2,32}?)(?:以及|及|和|、|，|,)"
     r"(?P<mail>(?:电子)?邮[\u4e00-\u9fff0-9]{1,31})(?=[。？！；;\n]|$)"
 )
+
+
+def _check_row(index: int, value: str) -> str:
+    marker: Final = rf"[ \t]*(?:(?:[-+*]|{index}[.)])[ \t]+)?"
+    return rf"{marker}(?P<bold{index}>\*\*|__|){value}(?P=bold{index})"
+
+
+_ROW_BREAK: Final = r"(?:[ \t]*\r?\n)+"
+_COUNT_ROW: Final = _check_row(1, rf"(?:数量[：: ]*)?\d{{1,9}}(?:[ \t]*[{_UNITS}])?")
+_SUM_ROW: Final = _check_row(2, r"(?:校验和[：:][ \t]*)?(?P<total>\d(?:[\d \t+=＋＝]*\d)?|不可见)")
+_CHAR_ROW: Final = _check_row(3, r"(?:(?:末字母|末字符|字符)[：:][ \t]*)?(?P<character>[a-zA-Z0-9]|不可见)")
 _CHECK_ROWS: Final = re.compile(
-    rf"^([ \t]*(?:数量[：: ]*)?\d{{1,9}}[ \t]*[{_UNITS}]?[ \t]*\r?\n[ \t]*(?:校验和[：:][ \t]*)?)"
-    r"(?:\d[\d \t+=＋＝]*|不可见)(\r?\n[ \t]*(?:(?:末字母|末字符|字符)[：:][ \t]*)?)"
-    r"(?:[a-zA-Z0-9]|不可见)(?=[。.]?[ \t]*\r?$)",
+    rf"^{_COUNT_ROW}{_ROW_BREAK}{_SUM_ROW}{_ROW_BREAK}{_CHAR_ROW}(?=[。.]?[ \t]*\r?$)",
     re.MULTILINE,
 )
+
+
+def _mask_check_rows(match: re.Match[str]) -> str:
+    start, end = match.span("total")
+    left, right = match.span("character")
+    text: Final = match.string
+    return text[match.start() : start] + UNAVAILABLE + text[end:left] + UNAVAILABLE + text[right : match.end()]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +70,7 @@ class ReplyFields:
                 return self.record
             return text
         if self.phone_label:
-            masked: Final = _CHECK_ROWS.sub(rf"\g<1>{UNAVAILABLE}\g<2>{UNAVAILABLE}", text)
+            masked: Final = _CHECK_ROWS.sub(_mask_check_rows, text)
             if not self.quantity or masked != text:
                 return masked
         if self.quantity:
@@ -125,7 +141,7 @@ def _notification_role(text: str, emails: tuple[str, ...]) -> str:
     if not target or target[1] in ("[REDACTED]", UNAVAILABLE):
         return ""
     position: Final = _MAIL_POSITION.fullmatch(target[1])
-    separator: Final = "[;；,，]" if position else "[;；]"
+    separator: Final = "[;；,，]" if position or target[1] in emails else "[;；]"
     rows: Final = tuple(_ROLE_FIELD.fullmatch(part.strip()) for part in re.split(separator, fields))
     if not 2 <= len(rows) <= 16 or len({row[1] for row in rows if row}) != len(rows):
         return ""
