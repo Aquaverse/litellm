@@ -823,6 +823,12 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
 
 
 _FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
+_SHORT_CODE: Final = re.compile(r"[A-Z]{1,3}-?[0-9]{1,4}[A-Z]?")
+_RECORD_QUANTITY: Final = r"[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)"
+_RECORD_CONTENT: Final = re.compile(rf"[:：][^。；;\r\n]{{0,48}}?(?<![A-Za-z0-9]){_RECORD_QUANTITY}")
+_RECORD_TITLE: Final = re.compile(r"【(?:虚拟|模拟)?(?:演练|测试|用例|示例)[ \t]{1,8}")
+_RECORD_FIELD: Final = re.compile(r"(?:^|[\n,，;；。])[ \t]{0,8}(?:标记|题号|批次号?)[ \t:：]{1,8}\Z")
+_RECORD_END: Final = re.compile(r"(?:$|[\r\n,，;；。]|[ \t]{1,8}(?:仓位|库位|货位|联系人)[ \t:：])")
 _RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
 _TEAM_FIELD: Final = re.compile(
     r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
@@ -830,7 +836,7 @@ _TEAM_FIELD: Final = re.compile(
 
 
 _BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?={_RECORD_STATUS.pattern})")
-_TEAM_VALUE: Final = re.compile(r"[ \t]+[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)")
+_TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
 
 
 def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
@@ -865,6 +871,19 @@ def _storage_label(text: str, item: Match) -> bool:
     return before.endswith("联系") and _FIELD_CODE.match(after) is not None
 
 
+def _short_record_code(text: str, item: Match) -> bool:
+    if item.category != "ADDRESS" or item.action != "replace" or not item.preferred:
+        return False
+    if not _SHORT_CODE.fullmatch(text, item.start, item.end):
+        return False
+    if item.start == 0:
+        return text[item.end - 1].isalpha() and _RECORD_CONTENT.match(text, item.end) is not None
+    if text.startswith("】", item.end):
+        return _RECORD_TITLE.fullmatch(text, 0, item.start) is not None
+    label: Final = _RECORD_FIELD.search(text, max(0, item.start - 20), item.start)
+    return label is not None and _RECORD_END.match(text, item.end) is not None
+
+
 def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
     if item.category != "ORGANIZATION" or item.action != "replace":
         return item
@@ -887,7 +906,7 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
 def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
     for item in extra:
         candidate = _organization_field(text, item, policy)
-        if candidate is None:
+        if candidate is None or _short_record_code(text, candidate):
             continue
         if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
             yield item

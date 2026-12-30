@@ -165,6 +165,70 @@ def test_field_context_keeps_independent_person_evidence_and_mandatory_actions()
     assert "仓位" not in _analyze_entities("PERSON", "姓名：仓位 Z9", (), Privacy(scope="all")).texts[0]
 
 
+@pytest.mark.parametrize("part", ("body", "attachment"))
+@pytest.mark.parametrize(
+    ("record", "code"),
+    (
+        ("V047R：待确认 18 箱。", "V047R"),
+        ("J5C:已处理19件。", "J5C"),
+        ("【模拟演练 D23X】待确认 18 箱。", "D23X"),
+        ("标记 F81K。待确认 18 箱。", "F81K"),
+        ("批次：QM-13。待确认 18 箱。", "QM-13"),
+        ("批次 B7 仓位 Z9。待确认 18 箱。", "B7"),
+    ),
+)
+def test_field_context_preserves_short_codes_and_protects_adjacent_contacts(
+    part: privacy.Source, record: str, code: str
+) -> None:
+    email: Final = "desk@example.invalid"
+    street: Final = "北京市海淀区测试路1号"
+    source: Final = f"{record}回访邮箱 {email}。地址：{street}。"
+    result: Final = _analyze_entities("STREET_ADDRESS", source, (code,), Privacy(scope="all"), part=part)
+    assert tuple(result.restore.values()) == (email, street)
+    mail_alias, street_alias = result.restore
+    assert result.texts == (f"{record}回访邮箱 {mail_alias}。地址：{street_alias}。",)
+    assert restore_sensitive_text(result.texts[0], result.restore) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "D23X",
+        "地址：D23X。",
+        "【收货地址 D23X】",
+        "标记 D23X室。",
+        "地址：D23X：北门。",
+        "批次 D23X9。",
+        "D23X：南区入口。随后发货 18 箱。",
+        "标记 D23X 3号楼。",
+    ),
+)
+def test_field_context_protects_ambiguous_or_partial_address_hits(source: str) -> None:
+    result: Final = _analyze_entities("STREET_ADDRESS", source, ("D23X",), Privacy(scope="all"))
+    assert "D23X" not in result.texts[0]
+    assert restore_sensitive_text(result.texts[0], result.restore) == source
+
+
+def test_field_context_short_codes_do_not_exempt_identical_addresses() -> None:
+    source: Final = "标记 D23X。地址：D23X。"
+    result: Final = _analyze_entities(
+        "STREET_ADDRESS", source, ("D23X", "D23X"), Privacy(scope="all"), search_from=(0, source.rindex("D23X"))
+    )
+    assert tuple(result.restore.values()) == ("D23X",)
+    assert result.texts == (f"标记 D23X。地址：{next(iter(result.restore))}。",)
+
+
+def test_field_context_short_codes_respect_mandatory_actions() -> None:
+    source: Final = "标记 D23X。"
+    mask: Final = Privacy(scope="all", rules={"ADDRESS": "mask"})
+    block: Final = Privacy(rules={"ADDRESS": "block"})
+    assert _analyze_entities("STREET_ADDRESS", source, ("D23X",), mask).texts == ("标记 [REDACTED]。",)
+    assert _analyze_entities("STREET_ADDRESS", source, ("D23X",), block).blocked
+    keyword: Final = Keyword(rule_id="reserved", term="D23X", mandatory=True, action="mask")
+    policy: Final = Privacy(scope="all", keywords=(keyword,))
+    assert _analyze_entities("STREET_ADDRESS", source, ("D23X",), policy).texts == ("标记 [REDACTED]。",)
+
+
 @pytest.mark.parametrize("code", ("N12", "QA-907"))
 def test_field_context_distinguishes_order_codes_from_organizations(code: str) -> None:
     source: Final = f"售后单 {code} 计划更换 13 台。"
