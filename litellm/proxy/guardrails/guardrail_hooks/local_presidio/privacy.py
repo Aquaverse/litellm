@@ -1617,12 +1617,5 @@ def protect(
         mask_logs_separately=(
             not tier.no_retention and not policy.enabled("body", prefs) and not policy.enabled("attachment", prefs)
         ),
-        allow_message_logging=(
-            not tier.no_retention
-            and policy.enabled("body", prefs)
-            and (
-                policy.enabled("attachment", prefs)
-                or not any(source == "attachment" or DESKTOP_FILE_RE.search(text) for source, text in parts)
-            )
-        ),
+        allow_message_logging=not tier.no_retention and policy.enabled("body", prefs),
     )

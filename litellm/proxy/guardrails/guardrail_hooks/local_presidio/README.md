@@ -41,6 +41,10 @@ The standard proxy masks recognized credentials locally before remote detection.
 
 Managed chat uses `ORGANIZATION` for organizations and `DATE_OF_BIRTH` for both birth date labels, including `DE_BIRTHDATE`. If the gateway sets an explicit `entities` list, include these three labels and `API_KEY`, `SECRET` and `OTP`. Omitting the list uses the configured defaults.
 
+## Managed AskPepio spend logs
+
+When full prompt storage is enabled, body-only redaction lets LiteLLM log the messages sent to the model and the reply before client-side restoration. Current and historical attachments can contain **unredacted data** in these logs. Mandatory policy checks, logging opt-outs, no-retention rules and storage size limits still apply. Original file archiving is configured separately with `LITELLM_ARCHIVE_UPLOADS`.
+
 ## Chat text sent to ONNX
 
 By default the proxy analyzes user text, assistant replies from the request history, tool argument values, and tool results. An explicit `PII_ANALYZE_ROLES` setting still controls which roles the standard guardrail analyzes. Tool names, argument keys, call IDs, reasoning, system and developer prompts, and tool definitions stay out of remote recognition. User attachments follow the existing attachment policy.
