@@ -1489,12 +1489,22 @@ def _admission_store(
             version: Final = 2 if resource == changed and "lock" in events else 1
             return ({"version": version, "payload": settings[resource]},)
         assert 'INSERT INTO "AskPepio_GatewayCall"' in sql
+        if args[8] == "blocked":
+            import json
+
+            audit: Final = json.loads(str(args[11]))
+            assert args[9] == 0 and audit["reason"] == "privacy_blocked" and audit["outbound_attempts"] == []
+            events.append(f"blocked:{args[0]}")
+            return ({"call_id": args[0]},)
         if args[8] == "denied":
             import json
 
             assert args[0] == args[6] and args[9] == 0
             reason: Final = "managed_admission_busy" if fault == "busy" else "privacy_detector_unavailable"
-            assert json.loads(str(args[11])) == {"reason": "invalid_privacy_settings" if stored else reason}
+            assert json.loads(str(args[11])) == {
+                "reason": "invalid_privacy_settings" if stored else reason,
+                "outbound_attempts": [],
+            }
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
@@ -1519,6 +1529,60 @@ def _admission_store(
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+async def test_blocked_request_id_identifies_zero_dispatches_without_losing_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+    events: Final[list[str]] = []  # mutable-ok: capture the committed call ID
+    store: Final = _admission_store(None, events, monkeypatch, stored={"privacy": {"rules": {"EMAIL": "block"}}})
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.invalid"}]}
+    )
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    failure: Final = proxy_exception_from_http_exception(error.value, {})
+    assert failure.headers and events[-2:] == [f"blocked:{failure.headers['X-Request-ID']}", "commit"]
+    assert error.value.status_code == 403
+    assert failure.to_dict()["provider_specific_fields"] == {
+        "privacy_block": {"reasons": [{"source": "body", "category": "EMAIL"}]}
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_dispatch_audit_is_scoped_content_free_and_independent_of_spend(
+    caplog: pytest.LogCaptureFixture, failure: bool
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from litellm.llms.openai.chat_attempts import ChatAttempt
+
+    writes: Final[list[tuple[object, ...]]] = []  # mutable-ok: observe the isolated audit write
+
+    async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        assert 'UPDATE "AskPepio_GatewayCall" SET audit=jsonb_set' in sql
+        assert "WHERE org_id=$1 AND call_id=$2" in sql and "usage" not in sql and "reserved" not in sql
+        writes.append(args)
+        if failure:
+            raise RuntimeError("sensitive database detail")
+        return ({"call_id": "call"},)
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    managed: Final = gateway_runtime.Managed("call", "demo", (), {"redacted": "private value"}, store, "bound", None)
+    starts: Final = "2026-01-01T00:00:00+00:00"
+    await managed.record_attempts("org", (ChatAttempt("retry", starts, 504), ChatAttempt("final", starts, 200)))
+    assert len(writes) == 1 and writes[0][:2] == ("org", "call")
+    assert json.loads(str(writes[0][2])) == [
+        {"attempt_id": "retry", "started_at": starts, "http_status": 504},
+        {"attempt_id": "final", "started_at": starts, "http_status": 200},
+    ]
+    assert ("event=managed_dispatch_audit_failed call_id=call" in caplog.text) == failure
+    assert "sensitive database detail" not in caplog.text and "private value" not in caplog.text
 
 
 @pytest.mark.asyncio
