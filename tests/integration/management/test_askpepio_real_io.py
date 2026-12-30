@@ -1195,6 +1195,79 @@ async def _managed_chat_store(db: Prisma, privacy: Privacy) -> PrismaAskPepioSto
     return store
 
 
+@pytest.mark.parametrize("include_metadata", (False, True))
+async def test_device_catalog_filters_key_aliases_and_rechecks_a_cached_identity_after_revocation(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch, include_metadata: bool
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    await _managed_chat_store(db, Privacy())
+    names: Final = ("demo", "private")
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/demo", "api_key": "local"}} for name in names
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=db))
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    key: Final = UserAPIKeyAuth(token="ordinary", org_id="org", models=list(names), aliases={"shortcut": "demo"})
+    device: Final = key.model_copy(update={"token": "bound", "metadata": {"askpepio_instance_id": "device"}})
+    ordinary: Final = await proxy_server.model_list(user_api_key_dict=key, include_metadata=include_metadata)
+    assert {row["id"] for row in ordinary["data"]} == {"demo", "private", "shortcut"}
+    managed: Final = await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
+    assert [row["id"] for row in managed["data"]] == ["demo"]
+
+    await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
+    with pytest.raises(HTTPException, match="invalid_instance_or_context") as denied:
+        await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.parametrize("resource", ("privacy", "models"))
+async def test_tightening_policy_withholds_inflight_personal_data_and_denies_the_next_call(
+    db: Prisma, resource: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Catalog, ModelRule, Revision
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = await _managed_chat_store(db, Privacy(scope="all"))
+    email: Final = "contact@example.org"
+    chat: Final = Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": email}]})
+    pending: Final = await admit(store, "org", "bound", chat, None)
+    alias: Final = pending.messages[0].content
+    assert email not in alias
+    assert await pending.display(alias) == email
+
+    policy, reason = (
+        (Privacy(scope="all", rules={"EMAIL": "block"}), "privacy_blocked")
+        if resource == "privacy"
+        else (
+            Catalog(default="demo", models=(ModelRule(model="demo", name="Demo", members=("bob",)),)),
+            "outside_model_scope",
+        )
+    )
+    await publish(
+        store.gateway_reader(),
+        "org",
+        resource,
+        "operator",
+        Revision(expected_version=1, operation_id="tighten"),
+        policy,
+    )
+    assert await pending.display(alias) == alias
+    with pytest.raises(HTTPException, match=reason) as denied:
+        await admit(store, "org", "bound", chat, None)
+    assert denied.value.status_code == 403
+
+
 async def test_managed_image_passthrough_preserves_vision_input_and_audits_without_payload(db: Prisma) -> None:
     import base64
     import io
