@@ -993,6 +993,7 @@ def test_independent_chat_choices_cover_native_and_inline_files(
     parts: Final = [{"type": "text", "text": text}, {"type": "file", "file": file}]
     request: Final = {"model": "m", "metadata": metadata, "messages": [{"role": "user", "content": parts}]}
     result: Final = _checked_wire(Privacy.model_validate({"scope": scope}), request).protected
+    assert result.allow_message_logging is expected_body
     assert set(result.restore.values()) == (
         ({"body@example.org", "last@example.org"} if expected_body else set())
         | ({"inline@example.org", "native@example.org"} if expected_attachment else set())
@@ -2514,12 +2515,46 @@ async def _managed_deltas(
     return tuple(ChoiceDelta.model_validate(choice["delta"]) for choice in choices)
 
 
+def _body_only_reply_with_history(email: str, picture: str) -> tuple[gateway_runtime.Managed, str]:
+    import base64
+
+    file: Final = {"filename": "note.txt", "file_data": base64.b64encode(b"file@example.org").decode()}
+    parts: Final = [
+        {"type": "text", "text": email},
+        {"type": "image_url", "image_url": {"url": picture, "detail": "high"}},
+        {"type": "file", "file": file},
+    ]
+    request: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_replace_body": True, "pii_replace_attachment": False},
+        "messages": [
+            {"role": "user", "content": parts},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "hello"},
+        ],
+    }
+    policy: Final = Privacy(rules={"SECRET": "mask", "ACCOUNT": "mask", "PUBLIC_KEY": "mask", "PRIVATE_KEY": "mask"})
+    checked: Final = _checked_wire(policy, request)
+    managed: Final = gateway_runtime.Managed(
+        "call",
+        "demo",
+        checked.messages,
+        checked.protected.restore,
+        _restoration_store(),
+        "active",
+        None,
+        allow_message_logging=checked.protected.allow_message_logging,
+    )
+    return managed, next(alias for alias, raw in managed.restore.items() if raw == email)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [True, False])
 @pytest.mark.parametrize("with_guardrail", [False, True])
 @pytest.mark.parametrize("ledger", [False, True])
+@pytest.mark.parametrize("with_history_files", [False, True])
 async def test_managed_spend_logs_keep_only_the_provider_exchange(
-    monkeypatch: pytest.MonkeyPatch, store: bool, with_guardrail: bool, ledger: bool
+    monkeypatch: pytest.MonkeyPatch, store: bool, with_guardrail: bool, ledger: bool, with_history_files: bool
 ) -> None:
     import json
     from datetime import datetime, timezone
@@ -2540,7 +2575,12 @@ async def test_managed_spend_logs_keep_only_the_provider_exchange(
     )
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
     email: Final = "reader@example.org"
-    managed, alias = _managed_reply(email, key="active", ui=True, show=True)
+    picture: Final = _picture_url() if with_history_files else None
+    managed, alias = (
+        _body_only_reply_with_history(email, picture)
+        if picture
+        else _managed_reply(email, key="active", ui=True, show=True)
+    )
     body: Final = {**managed.sanitized(), "litellm_call_id": managed.call_id}
     if with_guardrail:
         with gateway_placeholders((), managed_call=managed.call_id):
@@ -2570,7 +2610,15 @@ async def test_managed_spend_logs_keep_only_the_provider_exchange(
     response: Final = json.loads(row["response"])
     assert email not in str(row) and "privacy_notice" not in str(row)
     if store:
-        assert alias in request["messages"][-1]["content"]
+        if picture:
+            assert request["messages"][-1] == {"role": "user", "content": "hello"}
+            assert request["messages"][0]["content"] == [
+                {"type": "text", "text": alias},
+                {"type": "image_url", "image_url": {"url": picture, "detail": "high"}},
+                {"type": "text", "text": "note.txt\nfile@example.org"},
+            ]
+        else:
+            assert alias in request["messages"][-1]["content"]
         assert response["choices"][0]["message"]["content"] == alias
     else:
         assert (request, response) == ({}, {})
@@ -2580,19 +2628,33 @@ async def test_managed_spend_logs_keep_only_the_provider_exchange(
     ("source", "text", "body", "attachment", "allowed"),
     [
         ("body", "reader@example.org", False, True, False),
-        ("attachment", "reader@example.org", True, False, False),
-        ("body", '<file name="office.txt">reader@example.org</file>', True, False, False),
+        ("attachment", "reader@example.org", True, False, True),
+        ("body", '<file name="office.txt">reader@example.org</file>', True, False, True),
         ("body", "Nothing private", True, False, True),
         ("attachment", "reader@example.org", True, True, True),
     ],
 )
-def test_managed_message_logging_requires_protection_for_the_supplied_sources(
+def test_managed_message_logging_follows_body_protection(
     source: Source, text: str, body: bool, attachment: bool, allowed: bool
 ) -> None:
     prefs: Final = Preferences(body_opt_in=body, attachment_opt_in=attachment)
-    protected: Final = protect(((source, text),), Privacy(), prefs)
+    metadata: Final = {"pii_replace": True, "pii_replace_body": body, "pii_replace_attachment": attachment}
+    protected: Final = protect(((source, text),), Privacy(), prefs, metadata=metadata)
     assert protected.allow_message_logging is allowed
-    assert not allowed or "reader@example.org" not in str(protected.texts)
+    if attachment and source == "attachment":
+        assert "reader@example.org" not in str(protected.texts)
+    else:
+        assert protected.texts == (text,)
+
+
+def test_no_retention_disables_body_only_logging_with_attachments() -> None:
+    protected: Final = protect(
+        (("attachment", "reader@example.org"), ("body", "hello")),
+        Privacy(),
+        Preferences(body_opt_in=True),
+        metadata={"request_privacy_policy": {"no_retention": True}},
+    )
+    assert not protected.allow_message_logging
 
 
 @pytest.mark.asyncio
