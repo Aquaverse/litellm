@@ -327,6 +327,63 @@ def test_office_inline_parts_are_replaced_by_text_and_block_rules_span_runs() ->
     assert "internal@test.org" not in protected.texts[0] and protected.hits[0].category == "EMAIL"
 
 
+@pytest.mark.parametrize(
+    ("missing_page", "blank_pages", "error"),
+    [
+        (1, (), "no_image_text"),
+        (2, (), "no_image_text"),
+        (None, (), None),
+        (None, (1,), None),
+        (None, (2,), None),
+        (None, (1, 2), "empty_or_oversize_attachment"),
+    ],
+)
+def test_pdf_page_with_no_readable_content_cannot_drop_order_updates(
+    monkeypatch: pytest.MonkeyPatch, missing_page: int | None, blank_pages: tuple[int, ...], error: str | None
+) -> None:
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    first: Final = "" if 1 in blank_pages else "Batch B7, 18 sets, 2027-01-02"
+    last: Final = "" if 2 in blank_pages else "Batch B7, 24 sets, 2027-01-04"
+    pages: Final = (Image.new("RGB", (360, 100), "white"), Image.new("RGB", (360, 100), "white"))
+    for page, text in zip(pages, (first, last), strict=True):
+        ImageDraw.Draw(page).text((20, 40), text, fill="black")
+    buf: Final = io.BytesIO()
+    pages[0].save(buf, format="PDF", save_all=True, append_images=[pages[1]], resolution=144)
+    file: Final = gateway_files.File(filename="orders.pdf", file_data=base64.b64encode(buf.getvalue()).decode())
+    scans: Final = iter(
+        (OcrLine(text, ()),) if text and number != missing_page else () for number, text in enumerate((first, last), 1)
+    )
+    ocr: Final = gateway_files.LocalOCR(lambda _: next(scans))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    if error is not None:
+        with pytest.raises(HTTPException, match=error) as exc:
+            gateway_files.extract(file)
+        assert exc.value.status_code == 422
+    else:
+        assert gateway_files.extract(file) == f"orders.pdf\n{first}\n\n{last}"
+
+
+def test_pdf_page_with_text_layer_remains_readable_when_ocr_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    layer: Final = "Batch B7, 24 sets, 2027-01-04"
+    png: Final = base64.b64decode(_picture_url(text=layer).partition(",")[2])
+    ocr: Final = gateway_files.LocalOCR(lambda _: ())
+    monkeypatch.setattr(gateway_files, "render_pdf", lambda raw, limit: ((png, layer),))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: ocr)
+    file: Final = gateway_files.File(filename="orders.pdf", file_data=base64.b64encode(b"pdf").decode())
+    assert gateway_files.extract(file) == f"orders.pdf\n{layer}"
+
+
 def test_unreadable_or_remote_attachments_never_fall_back_to_original_content() -> None:
     import base64
     import json
@@ -2997,6 +3054,68 @@ def test_credentials_are_never_reversible_and_support_independent_blocking(categ
     assert protect(
         parts, Privacy.model_validate({"scope": "all", "rules": {category: "off"}}), Preferences()
     ).texts == (text, text)
+
+
+def _credential_messages(via: str, text: str) -> list[dict[str, object]]:
+    import json
+
+    message: Final[dict[str, object]] = {"role": "user", "content": text}
+    question: Final[dict[str, object]] = {"role": "user", "content": "只写业务字段。"}
+    if via == "body":
+        return [message]
+    if via == "history":
+        return [message, {"role": "assistant", "content": "收到。"}, question]
+    arguments: Final = {"note": text} if via == "arguments" else {}
+    function: Final = {"name": "read_record", "arguments": json.dumps(arguments, ensure_ascii=False)}
+    call: Final = {"id": "one", "type": "function", "function": function}
+    return [
+        {"role": "user", "content": "请复核。"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "one", "content": text if via == "result" else "收到。"},
+        question,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "fact"), [("bearer", "待部署"), ("api_key", "45 分钟")], ids=["bearer", "api-key"])
+@pytest.mark.parametrize("via", ["body", "history", "arguments", "result"])
+@pytest.mark.parametrize("scenario", ["block", "mask", "replace", "removed"])
+async def test_credential_marker_next_to_chinese_preserves_business_facts(
+    kind: str, fact: str, via: str, scenario: str
+) -> None:
+    value: Final = "-".join(("synthetic", "invalid", kind))
+    label: Final = "Bearer " if kind == "bearer" else "API Key: "
+    marker: Final = "" if scenario == "removed" else f"仅核对{label}{value}；"
+    messages: Final = _credential_messages(via, f"{marker}业务字段：{fact}。")
+    rules: Final = {"SECRET": scenario} if scenario in ("mask", "replace") else {}
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": rules})
+    metadata: Final = {"pii_replace": False, "pii_show_replacements": True}
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": messages, "metadata": metadata})
+    protected: Final = checked.protected
+    assert not protected.restore and not protected.tool_restore
+    assert value not in str((protected.notice, protected.privacy_notice, protected.hits))
+    if scenario == "block":
+        assert protected.blocked and protected.block_error().status_code == 403
+        assert protected.block_reasons == (("body", "SECRET"),)
+        assert not checked.messages and not protected.texts
+        return
+    assert not protected.blocked
+    managed: Final = _check_request(checked)
+    outbound: Final = str(managed.sanitized()["messages"])
+    assert fact in outbound and value not in outbound
+    assert ("[REDACTED]" in outbound) is (scenario != "removed")
+    await _assert_checked_reply(managed, fact, fact)
+
+
+@pytest.mark.parametrize("label", ["Bearer ", "API Key: "], ids=["bearer", "api-key"])
+def test_credential_markers_and_unlabeled_echoes_stay_out_of_spend_logs(label: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+
+    value: Final = "-".join(("synthetic", "unusable", "example"))
+    request: Final = f"仅核对{label}{value}；状态：待部署。"
+    masked: Final = mask_spend_texts((request, f"回显：{value}。"), Privacy(), gateway_detector())
+    assert value not in str(masked)
+    assert "待部署" in masked[0] and masked[1] == "回显：[REDACTED]。"
 
 
 def test_credentials_in_tool_arguments_preserve_unrelated_fields_and_do_not_enter_restore_map() -> None:

@@ -1153,6 +1153,35 @@ async def test_codes_and_environment_credentials_are_removed_before_analysis(ena
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_bearer_after_chinese_prose_is_isolated_but_identifiers_are_unchanged(
+    enabled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.types.utils import ModelResponse
+
+    value: Final = "-".join(("synthetic", "unusable", "example"))
+    prefix: Final = "仅核对" + "Bearer "
+    control: Final = "；业务字段：待部署。Trace_Bearer " + "inactive-example"
+    request: Final[dict[str, object]] = {"messages": [{"role": "user", "content": prefix + value + control}]}
+    guard: Final = LocalPresidioGuardrail(
+        config=LocalPresidioConfig(pii_replace_enable="true" if enabled else "false"),
+        dependencies=LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer()),
+    )
+    with caplog.at_level("INFO"):
+        await guard.async_pre_call_hook(data=request)
+    outbound: Final = _first_message_text(request)
+    assert outbound == prefix + "[REDACTED:SECRET]" + control
+    assert not guard.stream_restore_map_for_request(request)
+    assert value not in caplog.text
+    reply: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": outbound}}])
+    displayed: Final = await guard.async_post_call_success_hook(
+        data=request, user_api_key_dict=UserAPIKeyAuth(), response=reply
+    )
+    assert isinstance(displayed, ModelResponse)
+    assert displayed.model_dump()["choices"][0]["message"]["content"] == outbound
+
+
+@pytest.mark.asyncio
 async def test_analyzer_reclassifying_an_isolated_token_keeps_only_the_marker() -> None:
     marker: Final = "[REDACTED:SECRET]"
     prefix: Final = "MY_APP_TOKEN="

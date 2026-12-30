@@ -103,6 +103,14 @@ def _validate_image(raw: bytes, mime: str | None = None) -> None:
         raise HTTPException(422, "unreadable_attachment") from None
 
 
+def _require_blank_image(raw: bytes) -> None:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as image:
+        if image.getcolors(maxcolors=1) is None:
+            raise HTTPException(422, "no_image_text")
+
+
 class LocalOCR:
     def __init__(self, backend: OcrBackendProtocol | None = None) -> None:
         self.engine: Final = OcrManager(gateway_detector().config, backend)
@@ -139,12 +147,8 @@ class ImagePart:
         if "\x00" in text or len(text) > 100000:
             raise HTTPException(422, "invalid_image_text")
         if not text.strip():
-            from PIL import Image
-
-            with Image.open(io.BytesIO(self.raw)) as image:
-                if image.getcolors(maxcolors=1) is not None:
-                    return OcrLine("", ())
-            raise HTTPException(422, "no_image_text")
+            _require_blank_image(self.raw)
+            return OcrLine("", ())
 
         def words() -> Iterator[OcrWordBox]:
             offset = 0  # rebind-ok: account for the separating newline in the joined text
@@ -184,10 +188,15 @@ def _image(image: ImageURL) -> ImagePart:
     return ImagePart(Picture(type="image_url", image_url=image), raw)
 
 
+def _pdf_page_text(png: bytes, layer: str) -> str:
+    text: Final = "\n".join(dict.fromkeys((layer, local_ocr().read(png).strip()))).strip()
+    if not text:
+        _require_blank_image(png)
+    return text
+
+
 def _pdf(raw: bytes) -> str:
-    return "\n\n".join(
-        "\n".join(dict.fromkeys((text, local_ocr().read(png).strip()))).strip() for png, text in render_pdf(raw, 12)
-    )
+    return "\n\n".join(_pdf_page_text(png, layer) for png, layer in render_pdf(raw, 12))
 
 
 def _xml(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:

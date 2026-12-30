@@ -330,7 +330,13 @@ _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
         ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "aiza", "sk_", "rk_", "npm_"),
     ),
     _SecretRule("API_KEY", re.compile(r"(?<![A-Z0-9])AKIA[A-Z0-9]{16}(?![A-Z0-9])"), 0, ("akia",)),
-    _SecretRule("SECRET", re.compile(r"(?i)\bBearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"), 1, ("bearer",)),
+    # Han prose can touch the scheme directly. Both sides are word characters in Unicode.
+    _SecretRule(
+        "SECRET",
+        re.compile(r"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer[ \t]+([A-Za-z0-9._~+/=-]{8,})"),
+        1,
+        ("bearer",),
+    ),
     _SecretRule(
         "SECRET",
         re.compile(
