@@ -301,6 +301,7 @@ def protect_chat(
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
     blocked_pages: tuple[Category, ...] = (),
+    unreadable_image: bool = False,
 ) -> tuple[Protection, tuple[Message, ...], tuple[Tool, ...] | None]:
     # Collect decoded JSON leaves with the message bodies so one request shares one alias map.
     schemas: Final = {tool.function.name: tool.function.parameters for tool in tools or ()}
@@ -389,7 +390,8 @@ def protect_chat(
         tool_inputs=frozenset(i for i, msg in enumerate(messages) if tools and msg.role in ("user", "tool")),
         acknowledgements=acknowledgements,
         blocked_pages=blocked_pages,
-        ocr_texts=frozenset(image_texts),
+        ocr_fields=range(image_start, image_start + len(image_texts)),
+        unreadable_image=unreadable_image,
     )
     protected: Final = protect(
         bodies + tuple(parts), privacy, prefs, detector=detector, context=context, metadata=metadata

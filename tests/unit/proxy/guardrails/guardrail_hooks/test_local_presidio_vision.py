@@ -788,3 +788,97 @@ def test_empty_ocr_is_distinct_from_invalid_output(monkeypatch: pytest.MonkeyPat
     with pytest.raises(HTTPException, match=reason) as denial:
         recognize(encode(_image(1)), time.monotonic() + 30)
     assert denial.value.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("label", "kind"),
+    [
+        ("pass\nword", "PASSWORD"),
+        ("password \n", "PASSWORD"),
+        ("密 码", "PASSWORD"),
+        ("口 令", "PASSWORD"),
+        ("登 录 账 号", "LOGIN_ACCOUNT"),
+        ("API K ey", "API_KEY"),
+        ("私 钥", "PRIVATE_KEY"),
+        ("公 钥", "PUBLIC_KEY"),
+    ],
+)
+def test_ocr_label_breaks_preserve_value_positions(label: str, kind: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    value: Final = "demo_reader"
+    text: Final = "header\n" + label + "：\n" + value + "\nordinary text"
+    assert [(hit.entity_type, text[hit.start : hit.end]) for hit in ocr_credentials(text)] == [(kind, value)]
+
+
+@pytest.mark.parametrize("text", ["compass word=sample", "pass word policy", "任 务：样本", "user name list"])
+def test_ocr_label_boundaries(text: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    assert not ocr_credentials(text)
+
+
+def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    texts: Final = iter(("", "pass\nword=" + "sample", "登录账 号：" + "reader"))
+
+    def recognize(*_args: object) -> vision_pixels.Scan:
+        text: Final = next(texts)
+        if not text:
+            raise HTTPException(422, "no_image_text")
+        return vision_pixels.Scan(text, ())
+
+    monkeypatch.setattr(attachment_vision, "recognize", recognize)
+    parts: Final = [{"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2, 3)]
+    with respx.mock as provider, pytest.raises(HTTPException, match="privacy_blocked") as denial:
+        _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, Privacy())
+    assert not provider.calls
+    error: Final = proxy_exception_from_http_exception(denial.value, {})
+    assert error.provider_specific_fields == {
+        "privacy_block": {
+            "reasons": [
+                {"source": "attachment", "category": "SECRET"},
+                {"source": "attachment", "category": "ACCOUNT"},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize("reason", ["no_image_text", "invalid_image_text", "attachment_busy"])
+@pytest.mark.parametrize("secret", [True, False])
+def test_mixed_ocr_preserves_body_denial_and_image_errors(
+    monkeypatch: pytest.MonkeyPatch, reason: str, secret: bool
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    status: Final = 503 if reason == "attachment_busy" else 422
+
+    def recognize(*_args: object) -> vision_pixels.Scan:
+        raise HTTPException(status, reason)
+
+    monkeypatch.setattr(attachment_vision, "recognize", recognize)
+    parts: Final = [
+        {"type": "text", "text": "password=" + "sample" if secret else "public"},
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+    ]
+    request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    with respx.mock as provider:
+        if secret and reason == "no_image_text":
+            result: Final = _checked(request, Privacy())
+            assert result.protected.block_reasons == (("body", "SECRET"),)
+            assert result.protected.blocked and not result.messages
+        else:
+            with pytest.raises(HTTPException, match=reason) as failure:
+                _checked(request, Privacy())
+            assert failure.value.status_code == status
+        assert not provider.calls
+
+
+@pytest.mark.parametrize("field", ["姓名：", "任 务：", "Phone: ", "备注："])
+def test_ocr_label_does_not_consume_next_form_field(field: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    assert not ocr_credentials("密 码：\n" + field + "sample")

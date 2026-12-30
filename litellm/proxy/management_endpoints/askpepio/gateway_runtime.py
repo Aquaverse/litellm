@@ -30,7 +30,12 @@ from litellm.llms.openai.chat_attempts import ChatAttempt
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import check_target, image_url
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import (
+    check_target,
+    image_url,
+    require_readable,
+    scan_readable,
+)
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
     MAX_CHAT_CHARS,
     Message,
@@ -521,7 +526,7 @@ def _check(
         check_target(chat.model)
         if "image" not in cfg.admitted_modalities:
             raise HTTPException(422, "unsupported_modality")
-    pages, blocked_pages = (
+    vision_result: Final = (
         managed_pages(
             tuple((image.raw, image.layer) for image in images.values()),
             privacy,
@@ -532,8 +537,9 @@ def _check(
         if vision
         else ((), ())
     )
-    scans: Final = tuple(image.scan() for image in images.values()) if scan and not vision else ()
-    recognized: Final = tuple(page.scan.text for page in pages) or tuple(line.text for line in scans)
+    pages, blocked_pages = vision_result or ((), ())
+    local: Final = scan_readable(images.values(), ImagePart.scan) if scan and not vision else ()
+    recognized: Final = tuple(page.scan.text for page in pages) or tuple(line.text if line else "" for line in local)
     protected, messages, tools = protect_chat(
         chat.messages,
         chat.tools,
@@ -544,6 +550,7 @@ def _check(
         image_positions=tuple(images) if recognized else (),
         visual_spans=tuple(page.spans for page in pages),
         blocked_pages=blocked_pages,
+        unreadable_image=vision_result is None or None in local,
         visual_names=frozenset(images) if vision else frozenset(),
         session=_analysis_session(org, chat, access, cache, sources),
         metadata=chat.metadata,
@@ -551,6 +558,7 @@ def _check(
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)
+    scans: Final = require_readable(local)
     pictures: Final = (
         {
             i: Picture(

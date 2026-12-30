@@ -4228,7 +4228,7 @@ def test_blank_image_does_not_skip_mandatory_checks_on_later_images(monkeypatch:
     assert result.protected.block_reasons == (("attachment", "SECRET"),)
 
 
-@pytest.mark.parametrize("text", ["passwo rd=" + "sample", " ", ""])
+@pytest.mark.parametrize("text", ["passwo rd=" + "sample", "密\u202f码＝" + "sample", " ", ""])
 def test_local_image_preflight_handles_split_labels_and_empty_ocr(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
     from litellm.proxy.management_endpoints.askpepio import gateway_files
@@ -4244,3 +4244,73 @@ def test_local_image_preflight_handles_split_labels_and_empty_ocr(monkeypatch: p
     result: Final = _checked_image(Privacy(), parts)
     assert result.protected.blocked and not result.messages
     assert result.protected.block_reasons == (("attachment", "SECRET"),)
+
+
+@pytest.mark.parametrize("text", ["会议室\n松林厅", "通讯录\n客户名片"])
+def test_ocr_layout_does_not_change_matching_chat_text(text: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+
+    messages: Final = (Message(role="user", content=text),)
+    result: Final = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences(), (text,))[0]
+    assert result.texts[0] != text
+    assert result.texts[-1] == text
+    strict: Final = Privacy(scope="all", rules={"PERSON": "block"})
+    denied: Final = protect_chat(messages, None, ("body",), strict, Preferences(), (text,))[0]
+    assert ("attachment", "PERSON") in denied.block_reasons
+
+
+def test_ocr_layout_keeps_named_contacts_protected() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+
+    text: Final = "通讯录\n姓名\n松林厅\n客户姓名\n王小明"
+    messages: Final = (Message(role="user", content="check"),)
+    result: Final = protect_chat(messages, None, ("body",), Privacy(scope="all"), Preferences(), (text,))[0]
+    assert result.texts[-1].startswith("通讯录\n")
+    assert "松林厅" not in result.texts[-1] and "王小明" not in result.texts[-1]
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_mixed_ocr_reports_all_readable_credentials(monkeypatch: pytest.MonkeyPatch, empty_first: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    text: Final = "登录账 号：" + "reader" + "\n密 码：" + "sample"
+    pages: Final = [(OcrLine(text, ()),), ()]
+    scans: Final = iter(reversed(pages) if empty_first else pages)
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: gateway_files.LocalOCR(lambda _: next(scans)))
+    parts: Final[list[dict[str, object]]] = [{"type": "image_url", "image_url": {"url": _picture_url()}} for _ in pages]
+    result: Final = _checked_image(Privacy(), parts)
+    assert result.protected.blocked and not result.messages
+    assert set(result.protected.block_reasons) == {("attachment", "ACCOUNT"), ("attachment", "SECRET")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["no_image_text", "invalid_image_text"])
+async def test_image_rejection_trace(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from fastapi import Request
+
+    audit: Final = AsyncMock()
+    monkeypatch.setattr(gateway_runtime, "enabled", lambda _: True)
+    monkeypatch.setattr(gateway_runtime, "_prepare_managed", AsyncMock(side_effect=HTTPException(422, reason)))
+    monkeypatch.setattr(gateway_runtime, "_record_denial", audit)
+    auth: Final = UserAPIKeyAuth(org_id="org")
+    with pytest.raises(HTTPException, match=reason) as failure:
+        await gateway_runtime.prepare(Request({"type": "http", "headers": []}), auth)
+    assert failure.value.headers and failure.value.headers["X-Request-ID"]
+    audit.assert_awaited_once_with("org", "", failure.value.headers["X-Request-ID"], reason)
+
+
+@pytest.mark.parametrize("label", ["用 户 名", "API K E Y", "私 钥", "公 钥", "密 码"])
+@pytest.mark.parametrize("gap", ["\n", " ", "\t", "\u3000"])
+def test_ocr_label_after_empty_field_masks_the_value(label: str, gap: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import Message, protect_chat
+
+    policy: Final = Privacy(
+        scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask", "PRIVATE_KEY": "mask", "PUBLIC_KEY": "mask"}
+    )
+    prefix: Final = label + "：" + gap + label + "："
+    messages: Final = (Message(role="user", content="check"),)
+    result: Final = protect_chat(messages, None, ("body",), policy, Preferences(), (prefix + "demo_reader",))[0]
+    assert result.texts[-1] == prefix + "[REDACTED]"

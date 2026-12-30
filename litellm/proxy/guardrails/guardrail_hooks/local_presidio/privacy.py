@@ -49,6 +49,7 @@ from .person_rules import (
     chinese_contact_intro,
     chinese_name_end,
     find_labeled_chinese_name_ranges,
+    is_ocr_layout_label,
     is_plausible_chinese_name,
 )
 from .recipient_policy import extract_privacy_constraints
@@ -988,8 +989,9 @@ def _scan(
     )
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
+    ocr_texts: Final = frozenset(parts[i][1] for i in context.ocr_fields)
     secrets: Final = {
-        text: ocr_credentials(text) if text in context.ocr_texts else tuple(iter_execution_secret_candidates(text))
+        text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
     match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
@@ -1004,7 +1006,11 @@ def _scan(
         (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
         for i, key in enumerate(match_keys)
     )
-    if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):
+    if (
+        context.unreadable_image
+        or context.blocked_pages
+        or any(any(m.action == "block" for m in matches) for matches in local)
+    ):
         return local
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
@@ -1065,6 +1071,12 @@ def _scan(
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
+            and not (
+                index in context.ocr_fields
+                and m.category == "PERSON"
+                and m.action == "replace"
+                and is_ocr_layout_label(text, m.start, m.end)
+            )
             and not (m.action == "replace" and _covers_contact_list(parts[index][1], m, contacts, ends))
             and (
                 index not in ranges
@@ -1339,7 +1351,7 @@ def managed_pages(
     prefs: Preferences,
     metadata: Mapping[str, object] | None,
     deadline: float,
-) -> tuple[tuple[Page, ...], tuple[Category, ...]]:
+) -> tuple[tuple[Page, ...], tuple[Category, ...]] | None:
     cfg: Final = gateway_detector().config
     vision: Final = cfg.attachment_vision
     if not vision:
@@ -1380,6 +1392,11 @@ def managed_pages(
         )
     except PrivacyBlocked as exc:
         return (), tuple(category for _, category in exc.reasons)
+    except HTTPException as exc:
+        if exc.status_code == 422 and exc.detail == "no_image_text":
+            # Complete the local body checks before reporting an unreadable attachment.
+            return None
+        raise
     return pages, ()
 
 
@@ -1555,6 +1572,8 @@ def protect(
     rejection: Final = _blocked_protection(parts, spans, scan.blocked_pages)
     if rejection:
         return rejection
+    if scan.unreadable_image:
+        raise HTTPException(422, "no_image_text")
 
     def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.

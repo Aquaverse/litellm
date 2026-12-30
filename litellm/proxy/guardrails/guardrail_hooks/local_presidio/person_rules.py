@@ -342,6 +342,20 @@ def supplemental_chinese_names(text: str, rows: Sequence[DetectedEntity]) -> Ite
             yield DetectedEntity(left, right, "PERSON", 0.95, context_validated=True)
 
 
+_ROOM_FIELD: Final = re.compile(r"(?:^|\n)[ \t]*(?:会议室|会议地点|会场|会议场地)[ \t:：]*(?:\r?\n[ \t]*)?\Z")
+_LINE_END: Final = re.compile(r"[ \t]*(?:\r?\n|\Z)")
+
+
+def is_ocr_layout_label(text: str, start: int, end: int) -> bool:
+    """Disambiguate standalone directory headings and explicitly labelled meeting rooms."""
+    if not _LINE_END.match(text, end):
+        return False
+    value: Final = text[start:end]
+    if start == 0 and value in ("通讯录", "通讯簿", "地址簿"):
+        return True
+    return value.endswith(("厅", "室")) and bool(_ROOM_FIELD.search(text, max(0, start - 32), start))
+
+
 def has_explicit_chinese_name_context(text: str, start: int, end: int) -> bool:
     name: Final = text[start:end]
     if name in _ZH_NON_NAMES or not _ZH_NAME_SHAPE.fullmatch(name):
