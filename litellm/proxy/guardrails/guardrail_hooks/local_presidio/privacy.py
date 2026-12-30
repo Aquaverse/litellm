@@ -1043,7 +1043,7 @@ def _ocr_masks(text: str, matches: tuple[Match, ...], labels: Mapping[int, Detec
         and item.end <= value.end
         and not re.search(r"[:：=＝\s]", text[value.start : value.end])
     }
-    confirmed: Final = frozenset(matches) if repeated else frozenset()
+    confirmed: Final[frozenset[Match]] = frozenset(matches) if repeated else frozenset()
     for match in matches:
         narrowed = _ocr_value(match, labels)
         target = repeated.get((narrowed.start, narrowed.end, narrowed.category))
