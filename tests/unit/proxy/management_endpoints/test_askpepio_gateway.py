@@ -2307,6 +2307,25 @@ async def test_unique_role_by_mailbox_or_position(records: str, target: str, ans
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("records", "question", "expected"),
+    [
+        ("送货：ship@example.invalid，验收：accept@example.invalid", "只给第二个邮箱的岗位。", "验收"),
+        ("验收：a@example.invalid；送货：b@example.invalid", "只输出第2个邮箱的岗位。", "送货"),
+        ("送货：a@example.invalid，验收：a@example.invalid", "只给第二个邮箱的岗位。", "需确认"),
+        ("送货：a@example.invalid，验收：b@example.invalid", "只给第三个邮箱的岗位。", "需确认"),
+        ("送货：a@example.invalid，验收：b@example.invalid", "只给第二个邮箱的岗位。并解释。", "需确认"),
+        ("送货：蓝色，验收：橙色", "只给第二个邮箱的岗位。", "需确认"),
+    ],
+)
+async def test_direct_mailbox_position_requires_unambiguous_roles(records: str, question: str, expected: str) -> None:
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": records + "。" + question}]}
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), body))
+    await _assert_checked_reply(managed, "需确认", expected)
+    await _assert_checked_reply(managed, "需确认", "需确认", "length")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_desktop_tool_definitions_allow_only_the_current_user_fields(explicit: bool) -> None:
     import hashlib
@@ -2345,6 +2364,9 @@ async def test_desktop_tool_definitions_allow_only_the_current_user_fields(expli
     ("facts", "expected"),
     [
         ("批次：B-17。到货 18 箱。", "批次：B-17\n箱数：18 箱"),
+        ("批次 B7。到货 18 箱。", "批次：B7\n箱数：18 箱"),
+        ("标记 B7。到货 18 箱。", "18 箱"),
+        ("批次 B7。到货 18 箱。另有 2 箱。", "18 箱"),
         ("标记：B-17。到货 18 箱。", "18 箱"),
         ("批次：B-17。到货 18 箱。批次：C-19。到货 21 箱。", "18 箱"),
         ("批次：B-17。到货 18 箱。另有 3 箱。", "18 箱"),
@@ -2496,6 +2518,27 @@ async def test_managed_answer_discards_replayed_privacy_details(allowed: bool, l
     history: Final = [*body["messages"], {"role": "assistant", "content": text}, {"role": "user", "content": "继续"}]
     replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
     assert replay.messages[1].content == "12 台"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_prose", [True, False])
+async def test_only_trailing_chain_of_mapping_footers_is_removed(with_prose: bool) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+
+    first: Final = build_replacement_notice({"prior@example.invalid": "alias@example.invalid"}, "zh")
+    second: Final = build_replacement_notice({"old@example.invalid": "other@example.invalid"}, "en").replace(
+        "\n", "\r\n"
+    )
+    example: Final = build_replacement_notice({"A": "B"}, "zh") + "\n继续核对"
+    prose: Final = "7 件" + (example if with_prose else "")
+    answer: Final = prose + first + "  " + second + first + "\n"
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "只报数量。"}]}
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), body))
+    await _assert_checked_reply(managed, answer, prose)
+    history: Final = [{"role": "assistant", "content": answer}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[0].content == prose
+    assert not replay.protected.restore
 
 
 @pytest.mark.asyncio

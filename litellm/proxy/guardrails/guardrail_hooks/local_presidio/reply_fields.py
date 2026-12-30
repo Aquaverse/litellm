@@ -127,9 +127,10 @@ _NOTIFY: Final = re.compile(
 )
 _ORDINAL_DIGITS: Final = "一二三四五六七八九十"
 _MAIL_POSITION: Final = re.compile(rf"第([1-9][0-9]?|[{_ORDINAL_DIGITS}])个邮箱")
+_DIRECT_MAIL_ROLE: Final = re.compile(rf"只(?:写|答|给|输出|返回)({_MAIL_POSITION.pattern})的岗位[。.]?")
 _BATCH_TASK: Final = re.compile(r"只(?:写|答|输出|返回)批次(?:和|及|、)箱数(?:，不写联系方式)?[。.]?")
 _BATCH_ROW: Final = re.compile(
-    r"批次[：:]\s*([^。；;，,\n]{1,96})[。；;，,]\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
+    r"批次(?:[：:]\s*|[ \t]+)([^。；;，,\n]{1,96})[。；;，,]\s*(?:到货|共|数量[：:])?\s*([0-9]{1,9})\s*箱"
     r"[。.]?(?:回访邮箱\s*[^@\s]+@[^@\s。]+。?)?"
 )
 _BATCH_CODE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -137,7 +138,7 @@ _BATCH_CODE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 
 def _notification_role(text: str, emails: tuple[str, ...]) -> str:
     fields, _, question = text.partition("。")
-    target: Final = _NOTIFY.fullmatch(question.strip()) if fields else None
+    target: Final = _NOTIFY.fullmatch(question.strip()) or _DIRECT_MAIL_ROLE.fullmatch(question.strip())
     if not target or target[1] in ("[REDACTED]", UNAVAILABLE):
         return ""
     position: Final = _MAIL_POSITION.fullmatch(target[1])
