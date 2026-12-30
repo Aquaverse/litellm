@@ -37,7 +37,7 @@ _CLIPPED_NOTICE_ITEM_PATTERN: Final = r"\x60[^\x60\r\n]*\x60[ \t]*→[ \t]*\x60[
 
 _NOTICE_RE: Final = re.compile(
     rf"(?:\A|(?:\r?\n){{1,2}})---\r?\n{_NOTICE_TITLE_PATTERN}(?:[ \t]*(?:{_NOTICE_SUBTITLE_PATTERN}))?"
-    rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?\s*\Z"
+    rf"(?:\r?\n- {_NOTICE_PAIR_PATTERN})+(?:\r?\n- … \+\d+)?"
 )
 _NOTICE_START: Final = re.compile(
     r"(?:\A|(?:\r?\n){1,2})(?:(?P<header>---\r?\n🔒)|(?:\r|-{0,2}|---(?:\r|\r?\n)?)\Z)|\r\Z"
@@ -817,7 +817,15 @@ def openclaw_runtime_session(messages: object) -> str:
 
 
 def strip_replacement_notice(text: str) -> str:
-    return _NOTICE_RE.sub("", text)
+    if "🔒" not in text:
+        return text
+    # Replayed replies can carry multiple footers. Prose between them ends the preceding chain.
+    start = end = 0  # rebind-ok: track the last uninterrupted run of complete notices
+    for match in _NOTICE_RE.finditer(text):
+        if not end or text[end : match.start()].strip():
+            start = match.start()
+        end = match.end()
+    return text[:start] if end and not text[end:].strip() else text
 
 
 class NoticeBuffer:

@@ -788,3 +788,238 @@ def test_empty_ocr_is_distinct_from_invalid_output(monkeypatch: pytest.MonkeyPat
     with pytest.raises(HTTPException, match=reason) as denial:
         recognize(encode(_image(1)), time.monotonic() + 30)
     assert denial.value.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("label", "kind"),
+    [
+        ("pass\nword", "PASSWORD"),
+        ("password \n", "PASSWORD"),
+        ("密 码", "PASSWORD"),
+        ("口 令", "PASSWORD"),
+        ("登 录 账 号", "LOGIN_ACCOUNT"),
+        ("API K ey", "API_KEY"),
+        ("私 钥", "PRIVATE_KEY"),
+        ("公 钥", "PUBLIC_KEY"),
+    ],
+)
+def test_ocr_label_breaks_preserve_value_positions(label: str, kind: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    value: Final = "demo_reader"
+    text: Final = "header\n" + label + "：\n" + value + "\nordinary text"
+    assert [(hit.entity_type, text[hit.start : hit.end]) for hit in ocr_credentials(text)] == [(kind, value)]
+
+
+@pytest.mark.parametrize("text", ["compass word=sample", "pass word policy", "任 务：样本", "user name list"])
+def test_ocr_label_boundaries(text: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    assert not ocr_credentials(text)
+
+
+def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    texts: Final = iter(("", "pass\nword=" + "sample", "登录账 号：" + "reader"))
+
+    def recognize(*_args: object) -> vision_pixels.Scan:
+        text: Final = next(texts)
+        if not text:
+            raise HTTPException(422, "no_image_text")
+        return vision_pixels.Scan(text, ())
+
+    monkeypatch.setattr(attachment_vision, "recognize", recognize)
+    parts: Final = [{"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2, 3)]
+    with respx.mock as provider, pytest.raises(HTTPException, match="privacy_blocked") as denial:
+        _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, Privacy())
+    assert not provider.calls
+    error: Final = proxy_exception_from_http_exception(denial.value, {})
+    assert error.provider_specific_fields == {
+        "privacy_block": {
+            "reasons": [
+                {"source": "attachment", "category": "SECRET"},
+                {"source": "attachment", "category": "ACCOUNT"},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize("reason", ["no_image_text", "invalid_image_text", "attachment_busy"])
+@pytest.mark.parametrize("secret", [True, False])
+def test_mixed_ocr_preserves_body_denial_and_image_errors(
+    monkeypatch: pytest.MonkeyPatch, reason: str, secret: bool
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
+    status: Final = 503 if reason == "attachment_busy" else 422
+
+    def recognize(*_args: object) -> vision_pixels.Scan:
+        raise HTTPException(status, reason)
+
+    monkeypatch.setattr(attachment_vision, "recognize", recognize)
+    parts: Final = [
+        {"type": "text", "text": "password=" + "sample" if secret else "public"},
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+    ]
+    request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    with respx.mock as provider:
+        if secret and reason == "no_image_text":
+            result: Final = _checked(request, Privacy())
+            assert result.protected.block_reasons == (("body", "SECRET"),)
+            assert result.protected.blocked and not result.messages
+        else:
+            with pytest.raises(HTTPException, match=reason) as failure:
+                _checked(request, Privacy())
+            assert failure.value.status_code == status
+        assert not provider.calls
+
+
+@pytest.mark.parametrize("field", ["姓名：", "任 务：", "Phone: ", "备注："])
+def test_ocr_label_does_not_consume_next_form_field(field: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import ocr_credentials
+
+    assert not ocr_credentials("密 码：\n" + field + "sample")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "candidate", "suffix", "retained"),
+    [
+        ("会场：", "青竹厅", "", "青竹厅"),
+        ("会议室\n", "白鹭室", "\n内部交流", "白鹭室"),
+        ("会议室\n", "白鹭路12号303室", "", ""),
+        ("会议场地：", "平安路三号楼二室", "", ""),
+        ("会议地点：", "张明的办公室", "", ""),
+        ("会议场地：", "王强私人工作室", "", ""),
+        ("会议地点：", "王强的家客厅", "", ""),
+        ("会议地点：", "陈家客厅", "", ""),
+        ("会场：", "林总办公室", "", ""),
+        ("会场：", "赵的茶室", "", ""),
+        ("地址：", "青竹厅", "", ""),
+        ("地址：", "育才路38号\n单据编号 618", "", "\n单据编号 618"),
+        ("地址：", "育才路38号\n以", "上为本页内容", "\n以"),
+        ("地址：", "育才路38号\n3号楼502室", "", ""),
+        ("地址：", "育才路38号\n记录路66号", "", ""),
+    ],
+)
+def test_ocr_address_boundaries(prefix: str, candidate: str, suffix: str, retained: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    text: Final = prefix + candidate + suffix
+    hit: Final = dict(start=len(prefix), end=len(prefix + candidate), entity_type="STREET_ADDRESS", score=1.0)
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    context: Final = ScanContext(ocr_fields=range(1))
+    with respx.mock as provider:
+        provider.post(_URL + "/analyze").respond(json=[hit])
+        result: Final = protect(
+            (("attachment", text),), Privacy(scope="all"), Preferences(), detector=detector, context=context
+        )
+        assert tuple(text[start:end] for start, end, _ in result.edits[0]) == (
+            () if candidate == retained else (candidate.removesuffix(retained),)
+        )
+        blocked: Final = protect(
+            (("attachment", text),),
+            Privacy(scope="all", rules={"ADDRESS": "block"}),
+            Preferences(),
+            detector=detector,
+            context=context,
+        )
+        assert ("attachment", "ADDRESS") in blocked.block_reasons
+
+
+def test_ocr_masked_credentials_do_not_assign_the_next_line_to_a_password() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    login: Final = "reader" + str(42)
+    password: Final = "exercise-" + str(81)
+    account: Final = "账 号：" + login
+    secret: Final = "密码：" + password
+    text: Final = f"表格\n{account}\n{secret}\n待发送"
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    with respx.mock as provider:
+        analyze: Final = provider.post(_URL + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("attachment", text),),
+            Privacy(scope="all", rules={"SECRET": "mask", "ACCOUNT": "mask"}),
+            Preferences(),
+            detector=detector,
+            context=ScanContext(ocr_fields=range(1)),
+        )
+        assert result.texts == ("表格\n账 号：[REDACTED]\n密码：[REDACTED]\n待发送",)
+        assert json.loads(analyze.calls.last.request.content)["text"] == text.replace(
+            account, " " * len(account)
+        ).replace(secret, " " * len(secret))
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "account： 登 录 账 号：",
+        "account：\taccount：",
+        "public key： 公 钥：",
+        "private key： 私 钥：",
+        "api key： api key：",
+    ],
+)
+def test_ocr_label_preserves_empty_field_before_confirmed_value(prefix: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+
+    text: Final = prefix + "reader" + str(42)
+    context: Final = ScanContext(ocr_fields=range(1))
+    policy: Final = Privacy(
+        scope="all", rules={"ACCOUNT": "mask", "SECRET": "mask", "PUBLIC_KEY": "mask", "PRIVATE_KEY": "mask"}
+    )
+    detector: Final = PiiDetector(LocalPresidioConfig(remote_analyzer_url=_URL))
+    with respx.mock as provider:
+        analyze: Final = provider.post(_URL + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("attachment", text + "\nReport"),), policy, Preferences(), detector=detector, context=context
+        )
+        assert result.texts == (prefix + "[REDACTED]\nReport",)
+        assert json.loads(analyze.calls.last.request.content)["text"] == " " * len(text) + "\nReport"
+        denied: Final = protect(
+            (("attachment", text),), Privacy(scope="all"), Preferences(), detector=detector, context=context
+        )
+        assert denied.blocked and len(analyze.calls) == 1
+
+
+@pytest.mark.parametrize("suffix", ["account", "account：", "account：part：value", "account：sample"])
+def test_ocr_label_keeps_ambiguous_or_literal_account_values_masked(suffix: str) -> None:
+    text: Final = "account： " + suffix
+    result: Final = protect(
+        (("body", text), ("attachment", text)),
+        Privacy(scope="all", rules={"ACCOUNT": "mask"}),
+        Preferences(),
+        context=ScanContext(ocr_fields=range(1, 2)),
+    )
+    expected: Final = "account： [REDACTED]"
+    assert result.texts == (expected, "account： account：[REDACTED]" if suffix == "account：sample" else expected)
+
+
+def test_cjk_image_label_stays_visible_beside_a_narrow_value() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager, redact_image_bytes
+
+    pytest.importorskip("rapidocr_onnxruntime")
+    path: Final = find_font_path(True)
+    if not path:
+        pytest.skip("The OCR integration suite needs a CJK font")
+    source: Final = Image.new("RGB", (880, 150), "white")
+    font: Final = ImageFont.truetype(path, 44)
+    title: Final = "证件号"
+    digits: Final = "3" * 18
+    draw: Final = ImageDraw.Draw(source)
+    draw.text((50, 42), title + "：" + digits, fill="black", font=font)
+    original: Final = encode(source)
+    lines: Final = OcrManager(LocalPresidioConfig(ocr_engine="rapidocr")).ocr_lines_for(original, cache=False)
+    assert lines and len(lines) == 1
+    line: Final = lines[0]
+    start: Final = max(line.text.index(symbol) for symbol in "：:" if symbol in line.text) + 1
+    rendered: Final = redact_image_bytes(original, ((line, ((start, len(line.text), ""),)),))
+    assert rendered
+    with Image.open(io.BytesIO(rendered)) as picture:
+        label: Final = draw.textbbox((50, 42), title, font=font)
+        assert picture.crop(label).tobytes() == source.crop(label).tobytes()
+        left: Final = int(50 + draw.textlength(title + "：", font=font))
+        assert picture.crop((left, 40, 850, 100)).getextrema() == ((255, 255),) * 3

@@ -342,6 +342,28 @@ def supplemental_chinese_names(text: str, rows: Sequence[DetectedEntity]) -> Ite
             yield DetectedEntity(left, right, "PERSON", 0.95, context_validated=True)
 
 
+_ROOM_FIELD: Final = re.compile(r"(?:^|\n)[ \t]*(?:会议室|会议地点|会场|会议场地)[ \t:：]*(?:\r?\n[ \t]*)?\Z")
+_ROOM_NAME: Final = re.compile(r"[\u4e00-\u9fff]{2,3}[厅室]")
+_ROOM_ADDRESS: Final = re.compile(
+    r"[省市县区镇乡村路街巷道弄号院楼栋幢座层的家宅]|大厦|单元|私人|办公室|工作室|客厅|卧室|[零〇一二三四五六七八九十]+室"
+)
+_LINE_END: Final = re.compile(r"[ \t]*(?:\r?\n|\Z)")
+
+
+def is_ocr_layout_label(text: str, start: int, end: int, *, address: bool = False) -> bool:
+    """Disambiguate standalone directory headings and explicitly labelled meeting rooms."""
+    if not _LINE_END.match(text, end):
+        return False
+    value: Final = text[start:end]
+    if not address and start == 0 and value in ("通讯录", "通讯簿", "地址簿"):
+        return True
+    return (
+        _ROOM_NAME.fullmatch(value) is not None
+        and not _ROOM_ADDRESS.search(value)
+        and _ROOM_FIELD.search(text, max(0, start - 32), start) is not None
+    )
+
+
 def has_explicit_chinese_name_context(text: str, start: int, end: int) -> bool:
     name: Final = text[start:end]
     if name in _ZH_NON_NAMES or not _ZH_NAME_SHAPE.fullmatch(name):

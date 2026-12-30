@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from itertools import chain, groupby, islice
 from types import MappingProxyType
@@ -24,7 +24,15 @@ from litellm.rust_bridge import _rust
 
 from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
-from .attachment_vision import Page, ocr_credentials, prepare_pages, restrict_external
+from .attachment_vision import (
+    Page,
+    is_ocr_footer,
+    ocr_credential_labels,
+    ocr_credentials,
+    prepare_pages,
+    restrict_external,
+)
+from .business_context import is_generic_unit
 from .chat_analysis import ManagedSession, ScanContext, dialogue_analyses
 from .config import LocalPresidioConfig
 from .contact_checks import UNAVAILABLE, requested_checks
@@ -49,6 +57,7 @@ from .person_rules import (
     chinese_contact_intro,
     chinese_name_end,
     find_labeled_chinese_name_ranges,
+    is_ocr_layout_label,
     is_plausible_chinese_name,
 )
 from .recipient_policy import extract_privacy_constraints
@@ -823,6 +832,21 @@ def _covers_contact_list(text: str, guess: Match, contacts: Mapping[int, Match],
 
 
 _FIELD_CODE: Final = re.compile(r"[A-Z]{1,8}-?[0-9]{1,12}(?=[\s,，;；。]|$)")
+_SHORT_CODE: Final = re.compile(r"[A-Z]{1,3}-?[0-9]{1,4}[A-Z]?")
+_RECORD_HEADING: Final = re.compile(
+    rf"(?m)^[ \t]{{0,8}}(?P<code>{_SHORT_CODE.pattern})[:：][ \t]{{0,8}}"
+    r"(?=(?:[\u4e00-\u9fff]{0,16}(?:登记|受理|处理|完成|收到|签收|核对|发放|入库|出库)[\u4e00-\u9fff]{0,12}"
+    r"[ \t]{0,8}[0-9]{1,9}[ \t]{0,8}[件台套个箱份场条张单批项次册辆](?=[\s,，;；。]|$)"
+    r"|(?i:(?:[a-z][a-z -]{0,40} )?(?:received|processed|completed|registered|shipped|delivered)"
+    r"[ \t]{1,8}[0-9]{1,9}[ \t]{1,8}[a-z])))"
+)
+_RECORD_QUANTITY: Final = r"[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)"
+_RECORD_CONTENT: Final = re.compile(rf"[:：][^。；;\r\n]{{0,48}}?(?<![A-Za-z0-9]){_RECORD_QUANTITY}")
+_RECORD_TITLE: Final = re.compile(r"【(?:虚拟|模拟)?(?:演练|测试|用例|示例)[ \t]{1,8}")
+_RECORD_LABEL: Final = r"[ \t]{0,8}(?:标记|题号|批次号?)[ \t:：]{1,8}"
+_RECORD_FIELD: Final = re.compile(rf"(?:^|[\n,，;；。]){_RECORD_LABEL}\Z")
+_RECORD_LINE: Final = re.compile(rf"{_RECORD_LABEL}{_SHORT_CODE.pattern}(?=[\r\n]|$)")
+_RECORD_END: Final = re.compile(r"(?:$|[\r\n,，;；。]|[ \t]{1,8}(?:仓位|库位|货位|联系人)[ \t:：])")
 _RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
 _TEAM_FIELD: Final = re.compile(
     r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
@@ -830,7 +854,7 @@ _TEAM_FIELD: Final = re.compile(
 
 
 _BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?={_RECORD_STATUS.pattern})")
-_TEAM_VALUE: Final = re.compile(r"[ \t]+[0-9]{1,9}[ \t]*[件台套个箱份](?=[\s,，;；。]|$)")
+_TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
 
 
 def _business_fields(text: str, policy: Privacy, enabled: bool, ranges: InputRanges) -> Iterator[Match]:
@@ -865,6 +889,47 @@ def _storage_label(text: str, item: Match) -> bool:
     return before.endswith("联系") and _FIELD_CODE.match(after) is not None
 
 
+def _short_record_code(text: str, item: Match) -> bool:
+    if item.action != "replace" or not item.preferred:
+        return False
+    if item.category == "ORGANIZATION":
+        line_start: Final = text.rfind("\n", max(0, item.start - 18), item.start) + 1
+        heading: Final = _RECORD_HEADING.match(text, line_start)
+        return heading is not None and heading.start("code") < item.start and heading.end("code") == item.end
+    if item.category != "ADDRESS":
+        return False
+    if not _SHORT_CODE.fullmatch(text, item.start, item.end):
+        return False
+    if item.start == 0:
+        return text[item.end - 1].isalpha() and _RECORD_CONTENT.match(text, item.end) is not None
+    if text.startswith("】", item.end):
+        return _RECORD_TITLE.fullmatch(text, 0, item.start) is not None
+    label: Final = _RECORD_FIELD.search(text, max(0, item.start - 20), item.start)
+    return label is not None and _RECORD_END.match(text, item.end) is not None
+
+
+def _trim_address_at_record(text: str, item: Match) -> Match:
+    if item.category != "ADDRESS" or item.action != "replace" or not item.preferred:
+        return item
+    split: Final = text.rfind("\n", max(item.start + 1, item.end - 64), item.end)
+    if split < 0:
+        return item
+    boundary: Final = split - 1 if text[split - 1] == "\r" else split
+    if boundary <= item.start:
+        return item
+    heading: Final = _RECORD_HEADING.match(text, split + 1)
+    if heading:
+        if item.end < heading.end("code"):
+            return item
+        if item.end > heading.end() and not is_generic_unit(text, heading.end(), item.end):
+            return item
+    elif not is_generic_unit(text, split + 1, item.end):
+        label: Final = _RECORD_LINE.match(text, split + 1)
+        if not label or label.end() != item.end:
+            return item
+    return Match(item.start, boundary, item.category, item.rule, item.action, preferred=True)
+
+
 def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
     if item.category != "ORGANIZATION" or item.action != "replace":
         return item
@@ -884,15 +949,22 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
     return item
 
 
+def _operational_role(text: str, item: Match) -> bool:
+    candidate: Final = item.category in {"ORGANIZATION", "PERSON"} or (item.category == "ADDRESS" and item.preferred)
+    return candidate and item.action == "replace" and is_generic_unit(text, item.start, item.end)
+
+
 def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
     for item in extra:
+        if _operational_role(text, item):
+            continue
         candidate = _organization_field(text, item, policy)
-        if candidate is None:
+        if candidate is None or _short_record_code(text, candidate):
             continue
         if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
             yield item
         else:
-            yield candidate
+            yield _trim_address_at_record(text, candidate)
 
 
 def _remote_addresses(text: str, matches: tuple[Match, ...]) -> Iterator[Match]:
@@ -951,6 +1023,46 @@ def _visual_matches(text: str, policy: Privacy, spans: tuple[SpanTuple, ...], en
                     yield Match(start, end, category, category, action)
 
 
+def _ocr_value(match: Match, labels: Mapping[int, DetectedEntity]) -> Match:
+    # The legacy secret pattern can cover a field whose value was also matched separately.
+    if match.category == "SECRET" and match.action == "mask":
+        value: Final = labels.get(match.start)
+        if value and value.start < match.end <= value.end:
+            return replace(match, start=value.start)
+    return match
+
+
+def _ocr_masks(text: str, matches: tuple[Match, ...], labels: Mapping[int, DetectedEntity]) -> Iterator[Match]:
+    # A repeated label can itself look like the preceding field's value. Require a separate mask for the real value.
+    repeated: Final = {
+        (item.start, item.end, _CREDENTIALS.get(item.entity_type, "SECRET")): value
+        for item in labels.values()
+        if (value := labels.get(item.start))
+        and value.entity_type == item.entity_type
+        and text[item.start - 1] in " \t"
+        and item.end <= value.end
+        and not re.search(r"[:：=＝\s]", text[value.start : value.end])
+    }
+    confirmed: Final[frozenset[Match]] = frozenset(matches) if repeated else frozenset()
+    for match in matches:
+        narrowed = _ocr_value(match, labels)
+        target = repeated.get((narrowed.start, narrowed.end, narrowed.category))
+        if target and narrowed.action == "mask" and replace(narrowed, start=target.start, end=target.end) in confirmed:
+            continue
+        yield narrowed
+
+
+def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
+    if match.action != "replace" or match.category not in {"PERSON", "ADDRESS"}:
+        return False
+    address: Final = match.category == "ADDRESS"
+    if is_ocr_layout_label(text, match.start, match.end, address=address):
+        return True
+    if not address or not match.preferred or not local:
+        return False
+    return local.category == "ADDRESS" and is_ocr_footer(text, local.end, match.end)
+
+
 def _scan(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -969,8 +1081,9 @@ def _scan(
     )
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
+    ocr_texts: Final = frozenset(parts[i][1] for i in context.ocr_fields)
     secrets: Final = {
-        text: ocr_credentials(text) if text in context.ocr_texts else tuple(iter_execution_secret_candidates(text))
+        text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
     match_keys: Final = tuple((*key, inline.get(i, ())) for i, key in enumerate(keys))
@@ -981,11 +1094,22 @@ def _scan(
         for text, enabled, windows, files in dict.fromkeys(match_keys)
     }
 
+    labels: Final = {
+        i: ocr_credential_labels(parts[i][1], items) for i in context.ocr_fields if (items := secrets.get(parts[i][1]))
+    }
+
     local: Final = tuple(
-        (*matches_by_key[key], *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]))
+        (
+            *(_ocr_masks(key[0], matches_by_key[key], labels[i]) if i in labels else matches_by_key[key]),
+            *_visual_matches(key[0], policy, context.visual.get(i, ()), key[1]),
+        )
         for i, key in enumerate(match_keys)
     )
-    if context.blocked_pages or any(any(m.action == "block" for m in matches) for matches in local):
+    if (
+        context.unreadable_image
+        or context.blocked_pages
+        or any(any(m.action == "block" for m in matches) for matches in local)
+    ):
         return local
     if not active or not (blocking or any(enabled for _, enabled, _ in keys)):
         return local
@@ -993,13 +1117,14 @@ def _scan(
     def segments(index: int, text: str, enabled: bool) -> tuple[tuple[int, str], ...]:
         if index in context.visual or not text.strip() or not (blocking or enabled):
             return ()
-        if index not in model_ranges:
+        if index not in model_ranges and not labels.get(index):
             return ((0, text),)
-        windows: Final = model_ranges[index]
+        windows: Final = model_ranges.get(index, ((0, len(text)),))
         if not windows:
             return ()
-        # Isolate credentials before slicing so removing a field label cannot expose its value.
-        sample: Final = _sample(text, secrets[text])
+        # Hide the label too. A blanked password can otherwise make the analyzer read the next row as its value.
+        fields_to_hide: Final = tuple(replace(item, start=s) for s, item in labels.get(index, {}).items())
+        sample: Final = _sample(text, (*secrets[text], *fields_to_hide))
         return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
 
     fields: Final = tuple(segments(i, text, enabled) for i, (text, enabled, _) in enumerate(keys))
@@ -1040,12 +1165,14 @@ def _scan(
         contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
         ends: Final = frozenset(m.end for m in contacts.values())
         text: Final = parts[index][1]
+
         extra: Final = (
             m
             for m in detected(index)
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
+            and not (index in context.ocr_fields and _ocr_layout_match(text, m, contacts.get(m.start)))
             and not (m.action == "replace" and _covers_contact_list(parts[index][1], m, contacts, ends))
             and (
                 index not in ranges
@@ -1320,7 +1447,7 @@ def managed_pages(
     prefs: Preferences,
     metadata: Mapping[str, object] | None,
     deadline: float,
-) -> tuple[tuple[Page, ...], tuple[Category, ...]]:
+) -> tuple[tuple[Page, ...], tuple[Category, ...]] | None:
     cfg: Final = gateway_detector().config
     vision: Final = cfg.attachment_vision
     if not vision:
@@ -1361,6 +1488,11 @@ def managed_pages(
         )
     except PrivacyBlocked as exc:
         return (), tuple(category for _, category in exc.reasons)
+    except HTTPException as exc:
+        if exc.status_code == 422 and exc.detail == "no_image_text":
+            # Complete the local body checks before reporting an unreadable attachment.
+            return None
+        raise
     return pages, ()
 
 
@@ -1536,6 +1668,8 @@ def protect(
     rejection: Final = _blocked_protection(parts, spans, scan.blocked_pages)
     if rejection:
         return rejection
+    if scan.unreadable_image:
+        raise HTTPException(422, "no_image_text")
 
     def replacements(index: int, source: Source, text: str, matches: tuple[Match, ...]) -> tuple[Match, ...]:
         # The provider needs the same call ID on both sides of a tool exchange. Its numeric suffix can look like a card.

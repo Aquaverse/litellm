@@ -7,10 +7,10 @@ import io
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, TypeVar
 
 import httpx
 from fastapi import HTTPException
@@ -28,10 +28,49 @@ from .vision_pixels import Scan, compact, deskew, encode, normalize, recognize, 
 
 LocalCheck: TypeAlias = Callable[[str], tuple[SpanTuple, ...]]
 
-# RapidOCR can split a label inside a word. Never rewrite text used for glyph offsets.
-_PASSWORD_LABEL: Final = re.compile(
-    r"(?i)(?<![a-z0-9_])p[ \t]*a[ \t]*s[ \t]*s[ \t]*w[ \t]*o[ \t]*r[ \t]*d(?=\s*[:=：])"
+# Normalize only labels adjoining a field separator. Keep values and OCR box offsets intact.
+_OCR_LABELS: Final = "|".join(
+    r"\s*".join(label)
+    for label in (
+        "password",
+        "passwd",
+        "pwd",
+        "密码",
+        "口令",
+        "登录账号",
+        "登录账户",
+        "账号",
+        "帐号",
+        "账户",
+        "用户名",
+        "登录名",
+        "username",
+        "loginid",
+        "loginname",
+        "account",
+        "apikey",
+        "accesskey",
+        "clientsecret",
+        "密钥",
+        "公钥",
+        "私钥",
+        "publickey",
+        "privatekey",
+    )
 )
+_OCR_FIELD: Final = re.compile(rf"(?<![a-z0-9_])({_OCR_LABELS})\s*([:=：＝])(\s*)(?=\S)", re.I)
+_FORM_FIELD: Final = re.compile(
+    r"(?:姓\s*名|手\s*机|电\s*话|邮\s*箱|地\s*址|项\s*目|任\s*务|备\s*注|授权人|phone|name|email|address)\s*[:：]", re.I
+)
+
+
+def _join_label(match: re.Match[str]) -> str:
+    # End empty fields before another label so the matcher cannot consume it as the value.
+    if _OCR_FIELD.match(match.string, match.end()):
+        return match[0][:-1] + "\n"
+    if "\n" in match[3] and _FORM_FIELD.match(match.string, match.end()):
+        return match[0]
+    return ("".join(match[1].split()) + match[2].replace("＝", "=")).ljust(len(match[0]))
 
 
 RecordCredential: TypeAlias = Callable[[str], None]
@@ -39,11 +78,33 @@ RecordCredential: TypeAlias = Callable[[str], None]
 
 def ocr_credentials(text: str) -> tuple[DetectedEntity, ...]:
     # Keep the field width so candidate offsets still refer to the original OCR boxes.
-    normalized: Final = _PASSWORD_LABEL.sub(lambda m: "password".ljust(len(m[0])), text)
+    normalized: Final = _OCR_FIELD.sub(_join_label, text)
     original: Final = tuple(iter_execution_secret_candidates(text))
     if text == normalized:
         return original
     return tuple(dict.fromkeys((*original, *iter_execution_secret_candidates(normalized))))
+
+
+def ocr_credential_labels(text: str, credentials: tuple[DetectedEntity, ...]) -> Mapping[int, DetectedEntity]:
+    values: Final = {item.start: item for item in credentials}
+    return {
+        label.start(): values[label.end()]
+        for label in _OCR_FIELD.finditer(text)
+        if label.end() in values and "\n" not in label[0]
+    }
+
+
+_FORM_FOOTER: Final = re.compile(
+    r"(?<=\d[号室])[ \t]*\r?\n[ \t]*(?:"
+    r"(?:记录|单据|档案|页码|序号|工单|表单|批次|流水)(?:编号|号)?[ \t:：#-]*\d{1,8}"
+    r"|以上(?:为|是)(?:本[页次单表]|全部)(?:内容|记录|信息|明细|数据)"
+    r")[ \t]*(?=\r?\n|\Z)"
+)
+
+
+def is_ocr_footer(text: str, address_end: int, candidate_end: int) -> bool:
+    footer: Final = _FORM_FOOTER.match(text, address_end)
+    return footer is not None and address_end < candidate_end <= footer.end()
 
 
 def _check_credentials(text: str, record: RecordCredential | None) -> None:
@@ -239,6 +300,30 @@ def _classify(
     return Page(current.png, current.scan, tuple(dict.fromkeys((*current.spans, *hits))), current.deadline)
 
 
+_Input = TypeVar("_Input")
+_Scanned = TypeVar("_Scanned")
+
+
+def scan_readable(inputs: Iterable[_Input], scan: Callable[[_Input], _Scanned]) -> tuple[_Scanned | None, ...]:
+    """Keep empty pages in place so managed callers can reject after checking sibling pages."""
+
+    def read(item: _Input) -> _Scanned | None:
+        try:
+            return scan(item)
+        except HTTPException as exc:
+            if exc.status_code != 422 or exc.detail != "no_image_text":
+                raise
+            return None
+
+    return tuple(read(item) for item in inputs)
+
+
+def require_readable(scans: tuple[_Scanned | None, ...]) -> tuple[_Scanned, ...]:
+    if None in scans:
+        raise HTTPException(422, "no_image_text")
+    return tuple(page for page in scans if page is not None)
+
+
 def prepare_pages(
     cfg: AttachmentVision,
     inputs: tuple[tuple[bytes, str], ...],
@@ -274,8 +359,17 @@ def prepare_pages(
             if layer:
                 _check_credentials(layer, record)
                 check(layer)
-        pages: Final = tuple(_scan(normalize(raw), check, deadline, record) for raw, _ in inputs)
+
+        def read(raw: bytes) -> Page:
+            return _scan(normalize(raw), check, deadline, record)
+
+        scans: Final = (
+            scan_readable((raw for raw, _ in inputs), read)
+            if before_classify
+            else tuple(read(raw) for raw, _ in inputs)
+        )
         verify()
+        pages: Final = require_readable(scans)
 
         def check_retry(text: str) -> tuple[SpanTuple, ...]:
             spans: Final = check(text)
