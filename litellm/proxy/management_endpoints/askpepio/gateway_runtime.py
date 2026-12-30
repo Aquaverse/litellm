@@ -15,6 +15,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Final, Literal, Self
 from uuid import uuid4
 
@@ -26,7 +27,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
-from litellm.llms.openai.chat_attempts import ChatAttempt
+from litellm.llms.openai.chat_attempts import ChatAttempt, ChatAttempts
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
@@ -203,13 +204,36 @@ class Managed:
     def _tool_names(self) -> frozenset[str]:
         return frozenset(t.function.name for t in self.tools or ())
 
-    async def record_attempts(self, org: str, attempts: tuple[ChatAttempt, ...]) -> None:
+    policy_version: int | None = None
+    fallback_model: str | None = None
+    context_id: str | None = field(default=None, repr=False)
+    output_limit: int | None = None
+
+    def observe(self, org: str) -> ChatAttempts:
+        return ChatAttempts(
+            self.call_id,
+            model_group=self.model,
+            policy_version=self.policy_version,
+            persist=partial(self.record_attempts, org, required=True),
+            max_attempts=3 if self.fallback_model else 2,
+        )
+
+    async def record_attempts(self, org: str, attempts: tuple[ChatAttempt, ...], *, required: bool = False) -> None:
         try:
+            if attempts and attempts[-1].kind == "fallback" and attempts[-1].state == "reserved":
+                from .gateway_failover import authorize
+
+                if not self.fallback_model:
+                    raise RuntimeError("managed_backup_forbidden")
+                await authorize(self, org, self.fallback_model, attempts=attempts)
+                return
             await asyncio.wait_for(
                 record_dispatches(self.store.gateway_reader(), org, self.call_id, attempts), timeout=1
             )
         except Exception:  # noqa: BLE001  # Preserve the provider response or original exception on audit failure.
             verbose_proxy_logger.warning("event=managed_dispatch_audit_failed call_id=%s", self.call_id)
+            if required:
+                raise HTTPException(503, "managed_audit_unavailable", headers={"X-Request-ID": self.call_id}) from None
 
     async def _allowed(self) -> bool:
         return await can_restore(self.store.gateway_reader(), self.call_id, self.key, self.preference_key)
@@ -257,9 +281,20 @@ class Managed:
         )
         return copy
 
-    def stream(self, source: AsyncGenerator[str | bytes, None]) -> AsyncGenerator[str, None]:
+    def stream(
+        self, source: AsyncGenerator[str | bytes, None], attempts: ChatAttempts | None = None
+    ) -> AsyncGenerator[str, None]:
+        async def complete(done: bool) -> None:
+            if attempts is not None:
+                try:
+                    await attempts.finish_stream(completed=done)
+                except HTTPException:
+                    # Delivery has already ended. The durable dispatch remains in the headers state.
+                    pass
+
         return privacy_response.restore_stream(
             source,
+            on_complete=complete,
             restore=self.restore,
             tool_restore=self.tool_restore,
             phone_tail_requested=self.phone_tail_requested,
@@ -596,7 +631,7 @@ class _AdmissionSnapshot:
     details: RouterModel | None
 
 
-async def _admission_snapshot(
+async def admission_snapshot(
     db: GatewayDB, org: str, key: str, context_id: str | None, name: str
 ) -> _AdmissionSnapshot:
     access: Final = await _access(db, org, key, context_id)
@@ -619,7 +654,7 @@ _ADMISSION_LOCK_MS: Final = 3500
 
 
 @asynccontextmanager
-async def _admission_transaction(store: PrismaAskPepioStore, org: str, call_id: str) -> AsyncGenerator[GatewayDB]:
+async def admission_transaction(store: PrismaAskPepioStore, org: str, call_id: str) -> AsyncGenerator[GatewayDB]:
     from prisma.errors import PrismaError
 
     start: Final = time.monotonic()
@@ -674,7 +709,7 @@ async def admit(
 ) -> Managed:
     call_id: Final = str(uuid4())
     start: Final = time.monotonic()
-    snapshot: Final = await _admission_snapshot(store.gateway_reader(), org, key, context_id, chat.model)
+    snapshot: Final = await admission_snapshot(store.gateway_reader(), org, key, context_id, chat.model)
     access: Final = snapshot.access
     owner, context, policy, saved = access.owner, access.context, access.policy, access.saved
     catalog, model, details = snapshot.catalog, snapshot.model, snapshot.details
@@ -709,7 +744,7 @@ async def admit(
             raise HTTPException(422, "input_limit")
         cap: Final = bound or (rate.output_limit if rate else None)
         cost: Final = rate.price(before, cap or 0) if rate and (cap or not rate.output_price) else None
-        async with _admission_transaction(store, org, call_id) as db:
+        async with admission_transaction(store, org, call_id) as db:
             rejected: Final = await denial(
                 db,
                 org,
@@ -746,8 +781,8 @@ async def admit(
     )
 
     # A policy or price change during detection invalidates the prepared request and reservation estimate.
-    async with _admission_transaction(store, org, call_id) as db:
-        if snapshot != await _admission_snapshot(db, org, key, context_id, chat.model):
+    async with admission_transaction(store, org, call_id) as db:
+        if snapshot != await admission_snapshot(db, org, key, context_id, chat.model):
             raise HTTPException(409, "managed_policy_changed")
         reason: Final = (
             "model_disabled"
@@ -831,6 +866,17 @@ async def admit(
         pref_key,
         tools,
         privacy_notice=protected.privacy_notice,
+        policy_version=policy.version,
+        fallback_model=(
+            model.fallback_model
+            if model
+            and not has_pages
+            and not tools
+            and all(isinstance(m.content, str) and m.role != "tool" and not m.tool_calls for m in messages)
+            else None
+        ),
+        context_id=context_id,
+        output_limit=bound,
         hidden_checks=protected.hidden_checks,
         reply_fields=protected.reply_fields,
         allow_message_logging=protected.allow_message_logging and permits_logging,

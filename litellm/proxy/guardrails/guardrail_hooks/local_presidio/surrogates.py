@@ -1300,7 +1300,7 @@ class ConversationAnonymizer:
     def replacement_key(self, value: str) -> str:
         if value in self.entity_map:
             return value
-        if "\n" in value and "@" in value:
+        if "@" in value:
             email: Final = canonical_email(value)
             if self.entity_types.get(email) == "EMAIL_ADDRESS":
                 return email

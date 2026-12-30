@@ -25,12 +25,26 @@ _FIELD: Final = re.compile(
     rf"(?P<label>(?P<kind>{_PHONE}|{_MAIL})[^:：=，,、；;。|\n]{{0,48}}?(?:[:：=]|为|是)[ \t]*)[^，,、；;。|\n]*"
 )
 _BUSINESS_LABEL: Final = re.compile(r"(?:数量|库存|批次|工单号?|金额|销售额)[ \t]*(?:[:：=]|为|是)[ \t]*$")
-SUM_LABEL: Final = rf"(?:(?:{_SUM.pattern}|{_PHONE}|校验和)[：:][ \t]*)?"
-CHAR_LABEL: Final = rf"(?:(?:{_CHARACTER.pattern}|{_MAIL}|末字母|末字符|字符)[：:][ \t]*)?"
+
+
+def _label(name: str, pattern: str, separator: str = r"(?:[ \t]*[：:=][ \t]*|[ \t]+)") -> str:
+    # Markdown can put the colon inside or outside the label's emphasis.
+    end: Final = rf"(?P={name})"
+    return rf"(?:(?P<{name}>\*\*|__|)(?:{pattern})(?:{end}{separator}|[：:=]{end}[ \t]*))?"
+
+
+def _value(name: str, pattern: str) -> str:
+    return rf"(?P<{name}_bold>\*\*|__|)(?P<{name}>{pattern})(?P={name}_bold)"
+
+
+COUNT_LABEL: Final = _label("count_style", "数量", r"[：:= \t]*")
+SUM_LABEL: Final = _label("sum_style", rf"{_SUM.pattern}|{_PHONE}|校验和")
+CHAR_LABEL: Final = _label("char_style", rf"{_CHARACTER.pattern}|{_MAIL}|末字母|末字符|字符")
+SUM_FIELD: Final = SUM_LABEL + _value("sum", r"\d(?:[\d \t+=＋＝]*\d)?|不可见|无|未知")
+CHAR_FIELD: Final = CHAR_LABEL + _value("char", r"[a-zA-Z0-9]|不可见|无|未知")
 _COMPACT: Final = re.compile(
-    r"\s*(?:数量[：: ]*)?(?P<count>\d+(?:\.\d+)?)[ \t]*(?P<unit>[台套件个箱份])?"
-    rf"[，,、;；][ \t]*{SUM_LABEL}(?P<sum>\d(?:[\d \t+=＋＝]*\d)?|不可见|无|未知)"
-    rf"[，,、;；][ \t]*{CHAR_LABEL}(?P<char>[a-zA-Z0-9]|不可见|无|未知)[。.]?\s*"
+    rf"\s*{COUNT_LABEL}(?P<count>\d+(?:\.\d+)?)[ \t]*(?:(?P<unit>[台套件个箱份])[ \t]*)?"
+    rf"[，,、;；|][ \t]*{SUM_FIELD}[ \t]*[，,、;；|][ \t]*{CHAR_FIELD}[。.]?\s*"
 )
 
 
@@ -50,13 +64,19 @@ def compact_checks(line: str, checks: frozenset[str], quantity: str = "", unit: 
     match: Final = _COMPACT.fullmatch(line)
     if not match or (quantity and match["count"] != quantity):
         return None
+    return mask_check_values(match, checks, unit if quantity else "")
+
+
+def mask_check_values(match: re.Match[str], checks: frozenset[str], unit: str = "") -> str:
+    line: Final = match.string
     total: Final = UNAVAILABLE if "PHONE" in checks else match["sum"]
     char: Final = UNAVAILABLE if "EMAIL" in checks else match["char"]
-    suffix: Final = f" {unit}" if quantity and unit and not match["unit"] else ""
+    suffix: Final = f" {unit}" if unit and not match["unit"] else ""
     split: Final = match.end("count")
     start, end = match.span("sum")
     left, right = match.span("char")
-    return line[:split] + suffix + line[split:start] + total + line[end:left] + char + line[right:]
+    prefix: Final = line[match.start() : split] + suffix + line[split:start]
+    return prefix + total + line[end:left] + char + line[right : match.end()]
 
 
 _PIPE: Final = re.compile(r"(?<!\\)\|")

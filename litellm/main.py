@@ -4874,6 +4874,21 @@ def _completion_route(model: str, custom_llm_provider: str | None, text_completi
     )
 
 
+def supports_chat_attempt_audit(model: str, provider: str, *, text_completion: bool = False) -> bool:
+    """Whether managed async chat uses an adapter with a pre-send chat_post hook."""
+    if provider == "chatgpt":
+        # Codex bridges chat to the audited Responses transport before dispatch.
+        return True
+    route: Final = _completion_route(model, provider, text_completion)
+    if route is _complete_custom_openai:
+        return True
+    if route is not _complete_with_provider_config:
+        return False
+    # A custom stream wrapper may send directly instead of using the common async call.
+    config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(provider))
+    return config is not None and not config.has_custom_stream_wrapper
+
+
 def _bridges_bedrock_to_responses(
     custom_llm_provider: str,
     model: str,

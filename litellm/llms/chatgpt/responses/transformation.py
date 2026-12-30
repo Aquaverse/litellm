@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.responses.transformation import STANDARD_MODE_REASONING_FIELD_VALUES, ReasoningFieldValues
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
+from litellm.llms.openai.chat_attempts import ResponseReceipt, bind_response_receipt
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.sse_output_recovery import (
@@ -237,7 +238,9 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             additional_args={"complete_input_dict": {}},
         )
 
-        completed_response, error_message = self._extract_completed_response_from_sse(body_text=body_text)
+        completed_response, error_message = self._extract_completed_response_from_sse(
+            body_text=body_text, receipt=bind_response_receipt(raw_response)
+        )
         if completed_response is None:
             raise OpenAIError(
                 message=error_message or raw_response.text,
@@ -259,7 +262,9 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             or "\ndata:" in body_text
         )
 
-    def _extract_completed_response_from_sse(self, body_text: str) -> tuple[ResponsesAPIResponse | None, str | None]:
+    def _extract_completed_response_from_sse(
+        self, body_text: str, receipt: ResponseReceipt | None = None
+    ) -> tuple[ResponsesAPIResponse | None, str | None]:
         completed_response = None
         error_message = None
         streamed_output_items: Final[dict[int, dict[str, object]]] = {}
@@ -269,6 +274,8 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             if parsed_chunk is None:
                 continue
 
+            if receipt is not None:
+                receipt.observe_event(parsed_chunk)
             event_type = parsed_chunk.get("type")
             if event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
                 record_output_item_chunk(

@@ -2096,7 +2096,7 @@ def _text_file(text: str) -> Mapping[str, object]:
     return {"type": "file", "file": {"filename": "note.txt", "file_data": base64.b64encode(text.encode()).decode()}}
 
 
-@pytest.mark.parametrize("fold", ["\n", " \r\n\t", "\u00a0\n\t", "\u202f\r\n\u3000"])
+@pytest.mark.parametrize("fold", ["\n", " \r\n\t", "\u00a0\n\t", "\u202f\r\n\u3000", "\r", "\u2028"])
 @pytest.mark.parametrize("swap", [True, False])
 def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap: bool) -> None:
     email: Final = "shift08@example.invalid"
@@ -2121,17 +2121,18 @@ def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap:
         assert not result.privacy_notice
 
 
-def test_email_wrap_is_local_to_one_field_and_obeys_mandatory_blocks() -> None:
-    text: Final = "order@\n\u00a0\nexample.invalid\ncontact@\nStatus=review\nnext@"
+@pytest.mark.parametrize("newline", ["\n", "\r", "\u2028"])
+def test_email_wrap_is_local_to_one_field_and_obeys_mandatory_blocks(newline: str) -> None:
+    text: Final = f"order@{newline}\u00a0{newline}example.invalid\ncontact@{newline}Status=review\nnext@"
     parts: Final[tuple[tuple[Source, str], ...]] = (("body", text), ("attachment", "example.invalid"))
     assert protect(parts, Privacy(scope="all"), Preferences()).texts == (text, "example.invalid")
-    body: Final = "user@\u00a0\nexample.invalid"
+    body: Final = f"user@\u00a0{newline}example.invalid"
     blocked: Final = protect((("body", body),), Privacy(rules={"EMAIL": "block"}), Preferences())
     assert blocked.blocked and not blocked.restore
 
 
 @pytest.mark.parametrize("local", ["first.last", "first.last+qa"])
-@pytest.mark.parametrize("fold", ["", "\n", "\u00a0\r\n\t"])
+@pytest.mark.parametrize("fold", ["", "\n", "\u00a0\r\n\t", "\r", "\u2028"])
 def test_email_wrap_cannot_expose_the_next_mailbox_as_a_domain(local: str, fold: str) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
 
@@ -2166,9 +2167,10 @@ def test_dangling_at_after_a_complete_email_keeps_the_mailbox_protected(fold: st
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("mode", ["block", "mask"])
-async def test_workflow_account_requires_authorized_restore(attachment: bool, mode: str) -> None:
+@pytest.mark.parametrize("separator", ["；", "；\n", ";\r\n\t"])
+async def test_workflow_account_requires_authorized_restore(attachment: bool, mode: str, separator: str) -> None:
     account: Final = "Northstar-OPS-19"
-    record: Final = f"Account={account}；Status=待复核"
+    record: Final = f"Account={account}{separator}Status=待复核"
     content: Final = (
         [_text_file(record), {"type": "text", "text": "只写账号和状态。"}]
         if attachment
@@ -2193,11 +2195,22 @@ async def test_workflow_account_requires_authorized_restore(attachment: bool, mo
 
 @pytest.mark.parametrize("scope", ["all", "attachments"])
 @pytest.mark.parametrize("first", [True, False])
-@pytest.mark.parametrize("record", ["Account={}；Status=待复核", "{} 待复核"])
-def test_workflow_file_respects_login_context_in_same_message(scope: str, first: bool, record: str) -> None:
+@pytest.mark.parametrize(
+    ("label", "record"),
+    [
+        ("登录凭据：", "Account={}；Status=待复核"),
+        ("登录凭据：", "{} 待复核"),
+        ("User_Name:", "Account={}；Status=待复核"),
+        ("用户名：", "Account={}；Status=待复核"),
+        ("log_in:", "Account={}；Status=待复核"),
+        ("sign_in:", "Account={}；Status=待复核"),
+        ("登录凭据：", "Account={}；\nStatus=待复核"),
+    ],
+)
+def test_workflow_file_respects_login_context_in_same_message(scope: str, first: bool, label: str, record: str) -> None:
     value: Final = "Sample-OPS-42"
     file: Final = _text_file(record.format(value))
-    prompt: Final = {"type": "text", "text": "登录凭据："}
+    prompt: Final = {"type": "text", "text": label}
     content: Final = [file, prompt] if first else [prompt, file]
     body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
     blocked: Final = _checked_wire(Privacy.model_validate({"scope": scope}), body).protected
@@ -2238,8 +2251,10 @@ def test_workflow_file_ignores_login_context_from_an_earlier_message() -> None:
     assert value not in str(result.texts)
 
 
-@pytest.mark.parametrize("label", ["Author: QA", "AUTHOR：QA"])
-def test_workflow_author_field_is_not_an_authentication_instruction(label: str) -> None:
+@pytest.mark.parametrize(
+    "label", ["Author: QA", "AUTHOR：QA", "Author=QA", "Author = QA", "用户名单", "用户名称", "邮箱用户名末字母"]
+)
+def test_workflow_metadata_is_not_an_authentication_instruction(label: str) -> None:
     value: Final = "Sample-OPS-42"
     text: Final = f"{label}\nAccount={value}；Status=待复核"
     result: Final = protect((("attachment", text),), Privacy(scope="all"), Preferences())
@@ -2292,6 +2307,13 @@ def test_inline_workflow_cannot_override_login_context(template: str) -> None:
         "Author: QA\nLogin: Account={}；Status=待复核",
         "Account={}；Status=待复核\n密码=<PASSWORD>",
         "Account={}；Status=active",
+        "Account={}\nStatus=待复核",
+        "Account={}；\n\nStatus=待复核",
+        "Account={}；\nStatus=active",
+        "用户名：\nAccount={}；Status=待复核",
+        "User_Name:\nAccount={}；Status=待复核",
+        "log_in:\nAccount={}；Status=待复核",
+        "sign_in:\nAccount={}；Status=待复核",
     ],
 )
 def test_login_fields_remain_irreversible_even_with_workflow_identifiers(template: str) -> None:
@@ -2417,6 +2439,33 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
     ("guessed", "expected"),
     [
         ("13 台\n19\nc", "13 台\n不可见\n不可见"),
+        ("13\n19\nc", "13 台\n不可见\n不可见"),
+        ("12\n19\nc", "12\n不可见\n不可见"),
+        ("13 套\n19\nc", "13 套\n不可见\n不可见"),
+        ("13 台 | 19 | c", "13 台 | 不可见 | 不可见"),
+        ("13 台\n校验和 19\n末字母 c", "13 台\n校验和 不可见\n末字母 不可见"),
+        ("数量 13 台；校验和=19；末字母=c", "数量 13 台；校验和=不可见；末字母=不可见"),
+        (
+            "数量：13 台\n**校验和**：19\n**末字母**：c",
+            "数量：13 台\n**校验和**：不可见\n**末字母**：不可见",
+        ),
+        (
+            "**数量：** 13 台\n**校验和：** 19\n**末字母：** c",
+            "**数量：** 13 台\n**校验和：** 不可见\n**末字母：** 不可见",
+        ),
+        (
+            "13 台\n**校验和**：**19**\n**末字母**：**c**",
+            "13 台\n**校验和**：**不可见**\n**末字母**：**不可见**",
+        ),
+        (
+            "**数量**：13\n**校验和**：19\n**末字母**：c",
+            "**数量**：13 台\n**校验和**：不可见\n**末字母**：不可见",
+        ),
+        (
+            "__数量__：13\n__校验和__：19\n__末字母__：c",
+            "__数量__：13 台\n__校验和__：不可见\n__末字母__：不可见",
+        ),
+        ("数量：13 台 | 库存：19 | 批次：c", "数量：13 台 | 库存：19 | 批次：c"),
         ("数量：13 台，校验和：19，末字母：c", "数量：13 台，校验和：不可见，末字母：不可见"),
         ("13 台，校验和: 19；末字符: c。", "13 台，校验和: 不可见；末字符: 不可见。"),
         ("13 台，校验和：19，邮箱用户名末字母：c", "13 台，校验和：不可见，邮箱用户名末字母：不可见"),
@@ -2453,6 +2502,18 @@ def _check_request(checked: _Checked) -> gateway_runtime.Managed:
     ],
     ids=[
         "lines",
+        "lines-missing-unit",
+        "lines-other-quantity",
+        "lines-other-unit",
+        "pipe-separator",
+        "space-delimited-labels",
+        "equals-delimited-labels",
+        "bold-labels",
+        "bold-labels-with-separator",
+        "bold-labels-and-values",
+        "bold-labels-missing-unit",
+        "underscore-labels-missing-unit",
+        "pipe-business-fields",
         "compact-short-labels",
         "compact-mixed-separators",
         "compact-mixed-labels",
@@ -2511,6 +2572,42 @@ async def test_protected_checks_hide_guesses_before_streaming_or_restoring(
     events: Final = [event async for event in managed.stream(chunks())]
     assert events[-1] == "data: [DONE]\n\n"
     assert "".join(json.loads(e[5:])["choices"][0]["delta"].get("content", "") for e in events[:-1]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [True, False])
+@pytest.mark.parametrize("off", ["EMAIL", "PHONE"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "13 台\n{}\n{}",
+        "13 台\n校验和：{}\n末字母：{}",
+        "13 台\n**校验和**：{}\n**末字母**：{}",
+        "13 台 | {} | {}",
+    ],
+    ids=["lines", "labels", "bold-labels", "pipe-separator"],
+)
+async def test_protected_checks_hide_only_the_configured_field(history: bool, off: str, template: str) -> None:
+    facts: Final = "计划更换 13 台。回访电话 +1 202-555-0187，邮箱 qa12e@example.invalid。"
+    question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。字段不可见就写不可见，不猜。"
+    messages: Final = (
+        [
+            {"role": "user", "content": facts},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": question},
+        ]
+        if history
+        else [{"role": "user", "content": facts + question}]
+    )
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {off: "off"}})
+    managed: Final = _check_request(_checked_wire(policy, {"model": "demo", "messages": messages}))
+    outbound: Final = str(managed.messages[0].content)
+    assert ("qa12e@example.invalid" in outbound) == (off == "EMAIL")
+    assert ("202-555-0187" in outbound) == (off == "PHONE")
+    expected: Final = template.format("不可见", "e") if off == "EMAIL" else template.format("16", "不可见")
+    await _assert_checked_reply(managed, template.format("16", "e"), expected)
+    unrelated: Final = template.format("库存：16 件", "批次：e")
+    await _assert_checked_reply(managed, unrelated, unrelated)
 
 
 @pytest.mark.asyncio
@@ -2796,6 +2893,10 @@ async def test_only_unique_notification_role_can_complete_a_short_answer(target:
     ("records", "target", "answer"),
     [
         ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "第二个邮箱", "验收"),
+        ("送货：a@example.invalid\n验收：b@example.invalid", "第二个邮箱", "验收"),
+        ("送货：a@example.invalid\r\n验收：b@example.invalid", "b@example.invalid", "验收"),
+        ("送货：a@example.invalid、验收：b@example.invalid", "第二个邮箱", "验收"),
+        ("送货：a@example.invalid\t验收：b@example.invalid", "第1个邮箱", "送货"),
         ("送货：shipqa@example.invalid；验收：acceptqa@example.invalid", "acceptqa@example.invalid", "验收"),
         ("送货：shipqa@example.invalid，验收：acceptqa@example.invalid", "shipqa@example.invalid", "送货"),
         ("收货：box@example.invalid,复核：audit@example.invalid", "audit@example.invalid", "复核"),
@@ -2824,6 +2925,8 @@ async def test_unique_role_by_mailbox_or_position(records: str, target: str, ans
         ("送货：ship@example.invalid，验收：accept@example.invalid", "只给第二个邮箱的岗位。", "验收"),
         ("验收：a@example.invalid；送货：b@example.invalid", "只输出第2个邮箱的岗位。", "送货"),
         ("送货：a@example.invalid，验收：a@example.invalid", "只给第二个邮箱的岗位。", "需确认"),
+        ("送货：a@example.invalid\n验收：a@example.invalid", "只给第二个邮箱的岗位。", "需确认"),
+        ("送货：a@example.invalid\n送货：b@example.invalid", "只给第二个邮箱的岗位。", "需确认"),
         ("送货：a@example.invalid，验收：b@example.invalid", "只给第三个邮箱的岗位。", "需确认"),
         ("送货：a@example.invalid，验收：b@example.invalid", "只给第二个邮箱的岗位。并解释。", "需确认"),
         ("送货：蓝色，验收：橙色", "只给第二个邮箱的岗位。", "需确认"),
@@ -2900,6 +3003,8 @@ async def test_inline_batch_matches_single_file(position: str, facts: str, expec
     [
         ("批次 B7\n到货 18 箱", "批次：B7\n箱数：18 箱"),
         ("批次：B-17\r\n数量：18 箱。", "批次：B-17\n箱数：18 箱"),
+        ("批次：B-17\n箱数：18 箱", "批次：B-17\n箱数：18 箱"),
+        ("批次：B-17\n箱数：18 箱\n批次：C-23\n箱数：10 箱", "请核实"),
         ("批次 B7。到货 18 箱", "批次：B7\n箱数：18 箱"),
         ("批次 B7\n到货 18 箱\n另有 2 箱", "请核实"),
         ("批次 B7\n到货 18 箱\n批次 C8\n到货 3 箱", "请核实"),
@@ -5047,3 +5152,53 @@ def test_ocr_label_after_empty_field_masks_the_value(label: str, gap: str) -> No
     messages: Final = (Message(role="user", content="check"),)
     result: Final = protect_chat(messages, None, ("body",), policy, Preferences(), (prefix + "demo_reader",))[0]
     assert result.texts[-1] == prefix + "[REDACTED]"
+
+
+@pytest.mark.parametrize("target", ["demo", "unknown", "disabled", "chained", "other-provider"])
+def test_backup_catalog_requires_one_enabled_target_on_the_same_provider(target: str) -> None:
+    with pytest.raises(ValidationError, match="backup"):
+        Catalog(
+            default="demo",
+            models=(
+                ModelRule(model="demo", name="Primary", fallback_model=target),
+                ModelRule(model="disabled", name="Disabled", enabled=False),
+                ModelRule(model="chained", name="Chain", fallback_model="last"),
+                ModelRule(model="last", name="Last"),
+                ModelRule(model="other-provider", name="Other", provider_id="other", code="other"),
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish,error,done", [(False, True, True), (False, False, True), (True, False, False), (True, False, True)]
+)
+async def test_a_done_marker_without_a_successful_finish_does_not_certify_delivery(
+    finish: bool, error: bool, done: bool
+) -> None:
+    from collections.abc import AsyncGenerator
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    results: Final[list[bool]] = []  # mutable-ok: capture the single stream completion callback
+
+    async def on_complete(completed: bool) -> None:
+        results.append(completed)
+
+    async def allowed() -> bool:
+        return True
+
+    async def source() -> AsyncGenerator[str, None]:
+        yield 'data: {"choices":[{"delta":{"content":"7"},"finish_reason":null}]}\n\n'
+        if error:
+            yield 'data: {"error":{"message":"interrupted"}}\n\n'
+        if finish:
+            yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        if done:
+            yield "data: [DONE]\n\n"
+
+    stream: Final = restore_stream(
+        source(), restore={}, tool_restore={}, phone_tail_requested=False, allowed=allowed, on_complete=on_complete
+    )
+    assert [part async for part in stream]
+    assert results == [finish and not error and done]

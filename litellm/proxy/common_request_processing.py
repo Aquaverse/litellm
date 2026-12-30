@@ -436,6 +436,7 @@ StreamChunkSerializer = Callable[[object], str]
 StreamErrorSerializer = Callable[[ProxyException], str]
 
 if TYPE_CHECKING:
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Managed
     from litellm.proxy.proxy_server import ProxyConfig as _ProxyConfig
 
     ProxyConfig = _ProxyConfig
@@ -3667,6 +3668,34 @@ async def _fallback_grant(
     return list(access_groups)
 
 
+async def _authorize_managed_attempt(
+    managed: "Managed",
+    auth: UserAPIKeyAuth,
+    router: Router | None,
+    config: ProxyConfig | None,
+    logging: ProxyLogging,
+    model: str,
+) -> None:
+    from litellm.proxy.auth.fallback_model_access import is_model_authorized_for_token
+    from litellm.proxy.management_endpoints.askpepio.gateway_failover import authorize
+
+    org: Final = auth.org_id or ""
+    if model == managed.model:
+        await authorize(managed, org, model)
+        return
+    if model != managed.fallback_model or router is None:
+        raise HTTPException(403, "managed_backup_forbidden")
+    if not await is_model_authorized_for_token(
+        model=model, valid_token=auth, llm_router=router
+    ) or not await _team_member_within_fallback_model_budget(auth, model, router, config, logging):
+        raise HTTPException(403, "managed_backup_forbidden")
+    grant: Final = await _fallback_grant(model, auth, router, logging, managed.model)
+    if grant is None:
+        raise HTTPException(403, "managed_backup_forbidden")
+    await authorize(managed, org, model)
+    auth.matched_model_access_groups = grant  # rebind-ok: settle the authorized backup's access groups
+
+
 async def _team_member_within_fallback_model_budget(
     user_api_key_dict: UserAPIKeyAuth,
     model: str,
@@ -4959,7 +4988,8 @@ class ProxyBaseLLMRequestProcessing:
         path_model_for_response: Final = (
             model if route_type == "acompletion" and body_model is body_model_missing else None
         )
-        from litellm.llms.openai.chat_attempts import ChatAttempts, observe_chat_attempts
+        from litellm.llms.openai.chat_attempts import observe_chat_attempts
+        from litellm.proxy.management_endpoints.askpepio.gateway_routing import route_managed
         from litellm.proxy.management_endpoints.askpepio.gateway_runtime import current, enabled
 
         if not enabled(user_api_key_dict):
@@ -5050,7 +5080,7 @@ class ProxyBaseLLMRequestProcessing:
         if contents:
             self.data["contents"] = contents
 
-        attempts: Final = ChatAttempts(managed.call_id) if managed else None
+        attempts: Final = managed.observe(user_api_key_dict.org_id or "") if managed else None
         try:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
@@ -5060,12 +5090,31 @@ class ProxyBaseLLMRequestProcessing:
                 messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None),
                 observe_chat_attempts(attempts),
             ):
-                llm_call: Final = await route_request(
-                    data=self.data,
-                    route_type=route_type,
-                    llm_router=llm_router,
-                    user_model=user_model,
-                    user_api_key_dict=user_api_key_dict,
+                llm_call: Final = (
+                    route_managed(
+                        data=routed,
+                        llm_router=llm_router,
+                        user_model=user_model,
+                        user_api_key_dict=user_api_key_dict,
+                        attempts=attempts,
+                        fallback_model=managed.fallback_model,
+                        authorize=partial(
+                            _authorize_managed_attempt,
+                            managed,
+                            user_api_key_dict,
+                            llm_router,
+                            proxy_config,
+                            proxy_logging_obj,
+                        ),
+                    )
+                    if managed and attempts
+                    else await route_request(
+                        data=self.data,
+                        route_type=route_type,
+                        llm_router=llm_router,
+                        user_model=user_model,
+                        user_api_key_dict=user_api_key_dict,
+                    )
                 )
                 llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
             try:
@@ -5312,7 +5361,9 @@ class ProxyBaseLLMRequestProcessing:
                     )
                 if selected_data_generator is not None:
                     return await create_response(
-                        generator=managed.stream(selected_data_generator) if managed else selected_data_generator,
+                        generator=managed.stream(selected_data_generator, attempts)
+                        if managed
+                        else selected_data_generator,
                         media_type="text/event-stream",
                         headers=custom_headers,
                         request=request,
