@@ -1469,13 +1469,17 @@ def _reply_fields(
         record: Final = next(iter(files), index)
         if files and (parts[record][0] != "attachment" or record in scan.visual):
             return None
-        header, _, facts = (output[record] if files else question).partition("\n")
-        task: Final = question if files else header
         organizations: Final = tuple(
             change[2]
             for match, change in zip(matches[record], edits[record], strict=True)
             if match.category == "ORGANIZATION" and match.action == "replace" and change[2] != "[REDACTED]"
         )
+        if files:
+            return batch_fields(question, output[record].partition("\n")[2], organizations)
+        if question.startswith("批次"):
+            record_text, _, instruction = question.removesuffix("。").rpartition("。")
+            return batch_fields(instruction, record_text, organizations)
+        task, _, facts = question.partition("\n")
         return batch_fields(task, facts, organizations)
     aliases: Final = tuple(
         edit[2]

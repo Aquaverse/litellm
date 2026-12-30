@@ -2129,6 +2129,26 @@ async def test_desktop_tool_definitions_allow_only_the_current_user_fields(expli
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attachment", [True, False])
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    [
+        ("批次：B-17。到货 18 箱。", "批次：B-17\n箱数：18 箱"),
+        ("标记：B-17。到货 18 箱。", "18 箱"),
+        ("批次：B-17。到货 18 箱。批次：C-19。到货 21 箱。", "18 箱"),
+        ("批次：B-17。到货 18 箱。另有 3 箱。", "18 箱"),
+    ],
+)
+async def test_batch_before_request_matches_single_file(attachment: bool, facts: str, expected: str) -> None:
+    task: Final = "只写批次和箱数。"
+    content: Final = [_text_file(facts), {"type": "text", "text": task}] if attachment else facts + task
+    checked: Final = _checked_wire(
+        Privacy(scope="all"), {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    )
+    await _assert_checked_reply(_check_request(checked), "18 箱", expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attachment", [True, False])
 @pytest.mark.parametrize("label", ["批次", "标记"])
 async def test_only_labeled_batch_can_complete_the_box_count(label: str, attachment: bool) -> None:
     task: Final = "只写批次和箱数，不写联系方式。"
