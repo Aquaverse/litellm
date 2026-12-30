@@ -15,19 +15,25 @@
 | `ui` | 模型分组、定价、Codex 账号、日志正文与 Playground 的 Vitest 组件与交互测试 | [ui.txt](ui.txt) |
 | `all` | 依次执行 `unit`、`integration`、`ui`。冒烟用例已包含在单测中 | [run.py](run.py) |
 
-## 前后对比
+## 固定基线和合并前后对比
 
-在同一工作树中操作。先保存合并前的报告，记下打印的目录。即使已有用例失败，报告仍会写入。
+[企业基线](baseline.json) 来自 [7c7ef95edc3](https://github.com/Aquaverse/litellm/commit/7c7ef95edc38ac0d15112a761957b97e2bf83141) 的全绿报告，共 2,352 项，含单测 2,123 项、集成测试 63 项、前端测试 166 项。`all` 和各单组命令默认核对对应基线，`smoke` 只跑快速检查。参数化用例和前端标题以摘要区分，保留文件与测试函数或分组名。清空本地缓存不影响固定基线。
+
+合并前后都核对固定基线。合并后再用 `--compare` 对比本次合并前的实际结果，覆盖基线建立后新增的用例。新增用例通过时允许总数增长，旧用例缺失时即使总数未变也会报错。日常合并和全绿复跑都不会改写基线。
+
+先保存本次合并前的完整报告。即使已有用例失败，报告仍会写入。
 
 ```bash
-baseline=".pytest_cache/nexus/before-$(git rev-parse --short HEAD)-$(date +%Y%m%d-%H%M%S)"
-.venv/bin/python tests/nexus/run.py all --out "$baseline"
+mkdir -p .pytest_cache/nexus
+reports=$(mktemp -d "$PWD/.pytest_cache/nexus/merge-XXXXXXXX")
+.venv/bin/python tests/nexus/run.py all --out "$reports/before"
 ```
 
-完成上游合并并解决冲突后，按下方环境说明同步变更的依赖，在同一终端运行以下命令。换了终端时将 `"$baseline"` 换成之前打印的目录。
+合并并解决冲突后，同步依赖并在最终版本执行以下检查。如果本地钩子已经在相同版本和依赖上生成完整的 `after` 报告，核对其结果即可。重跑时选用新的输出目录。
 
 ```bash
-.venv/bin/python tests/nexus/run.py all --compare "$baseline"
+.venv/bin/python tests/nexus/run.py smoke --out "$reports/smoke"
+.venv/bin/python tests/nexus/run.py all --compare "$reports/before" --out "$reports/after"
 make check-light BASE_REF=origin/feat/nexus
 ```
 
@@ -40,7 +46,18 @@ make check-light BASE_REF=origin/feat/nexus
 | `failure -> passed` | 当前复跑通过。若涉及并发或超时，单独复跑确认 |
 | `missing`、`skipped` | 检查测试改名、删除、环境或依赖变化，确认原有行为仍有覆盖 |
 
-任一组进程失败、用例失败、报错、跳过或相比基线缺失都会返回非零退出码。已有失败仍会显示。单组对比使用同名报告，例如 `integration --compare "$baseline"`。建议把需长期保存的基线放在 pytest 缓存之外，勿提交含测试输入和诊断信息的报告。
+任一组进程失败、用例失败、报错、跳过或相对任一参照缺失都会返回非零退出码。单组对比使用同名报告，例如 `integration --compare "$reports/before"`。勿提交含测试输入和诊断信息的原始报告。
+
+## 本地 Git 自动检查
+
+[合并钩子](after-merge.sh) 检查 `feat/nexus` 是否新包含了本机已抓取的 `BerriAI/litellm` 的 `main` 分支顶端提交。普通合并和快进由 `post-merge` 触发，解决冲突后的合并提交由 `post-commit` 触发。先抓取上游分支，确保远程跟踪引用已更新。默认执行 `all`。合并或提交时设置 `NEXUS_MERGE_REPORTS="$reports"`，还会读取 `before` 并写入 `after`。钩子在合并完成后报告结果，失败不会回滚 Git 提交。
+
+Git 钩子仅在安装它的本地仓库生效。新克隆使用默认钩子目录且没有同名钩子时，可在仓库根目录安装。已有自定义钩子的仓库需保留原有流程。代理执行合并时始终遵循 [AGENTS.md](../../AGENTS.md) 中的完整流程。
+
+```bash
+cp -n tests/nexus/after-merge.sh "$(git rev-parse --git-path hooks/post-merge)"
+cp -n tests/nexus/after-merge.sh "$(git rev-parse --git-path hooks/post-commit)"
+```
 
 ## 企业验收重点
 

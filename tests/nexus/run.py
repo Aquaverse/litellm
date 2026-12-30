@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import os
 import secrets
@@ -20,7 +22,8 @@ from xml.etree import ElementTree
 HERE: Final = Path(__file__).resolve().parent
 ROOT: Final = HERE.parents[1]
 DASHBOARD: Final = ROOT / "litellm/ui/litellm-dashboard"
-SUITES: Final = ("unit", "integration", "ui")
+BASELINE_COUNTS: Final = {"unit": 2123, "integration": 63, "ui": 166}
+SUITES: Final = tuple(BASELINE_COUNTS)
 INHERIT: Final = ("HOME", "USER", "LANG", "TMPDIR", "TIKTOKEN_CACHE_DIR", "XDG_CACHE_HOME")
 ENV: Final = {
     **{key: os.environ[key] for key in INHERIT if key in os.environ},
@@ -166,18 +169,58 @@ def outcomes(path: Path) -> Mapping[str, str]:
     return statuses
 
 
+def case_id(name: str) -> str:
+    module, _, title = name.partition("::")
+    function, bracket, _ = title.partition("[")
+    if function.isidentifier() and not bracket:
+        return name
+    group, separator, _ = title.partition(" > ")
+    label: Final = function if function.isidentifier() else group if separator else "case"
+    digest: Final = hashlib.sha256(title.encode()).hexdigest()[:24]
+    return f"{module}::{label}[{digest}]"
+
+
+def fixed_baseline(suite: str) -> frozenset[str]:
+    path: Final = HERE / "baseline.json"
+    if not path.is_file():
+        raise SystemExit(f"Missing enterprise baseline at {path}")
+    manifest: Final = json.loads(path.read_text(encoding="utf-8"))
+    cases: Final = manifest["passed"][suite]
+    expected: Final = frozenset(cases)
+    if len(expected) != BASELINE_COUNTS[suite] or len(expected) != len(cases):
+        raise SystemExit(f"Invalid {suite} case count or duplicate IDs in {path}")
+    logging.info(f"Enterprise baseline {manifest['revision']} ({suite})")
+    return expected
+
+
+def check_baseline(suite: str, current: Mapping[str, str]) -> bool:
+    expected: Final = fixed_baseline(suite)
+    actual: Final = {case_id(name): status for name, status in current.items()}
+    if len(actual) != len(current):
+        raise SystemExit(f"Duplicate baseline IDs in {suite}")
+    missing: Final = expected - actual.keys()
+    added: Final = actual.keys() - expected
+    passed: Final = sum(actual.get(key) == "passed" for key in expected)
+    logging.info(f"  {passed}/{len(expected)} passed, {len(missing)} missing, {len(added)} added")
+    for key in sorted(missing):
+        logging.info(f"  passed -> missing  {key}")
+    return passed == len(expected)
+
+
 def summarize(report: Path, baseline: Path | None) -> bool:
     current: Final = outcomes(report)
+    fixed_ok: Final = report.stem == "smoke" or check_baseline(report.stem, current)
     prior: Final = outcomes(baseline / report.name) if baseline else {}
     missing: Final = prior.keys() - current.keys()
     passed: Final = sum(value == "passed" for value in current.values())
-    logging.info(f"{report.stem} passed {passed}/{len(current)}, missing {len(missing)}")
+    comparison: Final = f", missing {len(missing)} vs {baseline}" if baseline else ""
+    logging.info(f"{report.stem} passed {passed}/{len(current)}{comparison}")
     for name in sorted(current.keys() | prior.keys()):
         previous: Final = prior.get(name, "new")
         result: Final = current.get(name, "missing")
         if result != "passed" or previous not in ("passed", "new"):
             logging.info(f"  {previous} -> {result}  {name}" if baseline else f"  {result}  {name}")
-    return not missing and passed == len(current)
+    return fixed_ok and not missing and passed == len(current)
 
 
 def main() -> int:
@@ -185,7 +228,7 @@ def main() -> int:
     parser: Final = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=("smoke", *SUITES, "all"), default="unit", nargs="?")
     parser.add_argument("--out", type=Path, help="New directory for JUnit reports")
-    parser.add_argument("--compare", type=Path, help="Previous report directory for the same suite")
+    parser.add_argument("--compare", type=Path, help="Also compare against a previous report directory")
     args: Final = parser.parse_args()
     suites: Final = SUITES if args.suite == "all" else (args.suite,)
     if args.compare and not all((args.compare / f"{suite}.xml").is_file() for suite in suites):

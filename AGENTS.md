@@ -137,7 +137,9 @@ Follow conventional commits for commit names and PR titles. A PR that breaks a s
 
 For every merge of `BerriAI/litellm` `main` into `Aquaverse/litellm` `feat/nexus`, automatically run the following steps without waiting for a separate test request. This includes merges prepared on a temporary branch or worktree, regardless of the upstream remote name. Use the [Nexus regression runner](tests/nexus/README.md) with isolated local services. Keep reports in the persistent checkout and out of Git.
 
-1. After syncing the target branch, record its SHA and the fetched upstream SHA. Before applying upstream changes, create a fresh report directory in the persistent checkout. Run the baseline on the exact pre-merge target. Keep the absolute value of `reports` across shells and worktrees.
+The [fixed enterprise baseline](tests/nexus/baseline.json) records all 2,352 passing cases from `7c7ef95edc38ac0d15112a761957b97e2bf83141` (2,123 unit, 63 integration, and 166 UI). The runner checks these cases automatically on both sides of the merge. Keep this baseline unchanged across merges unless the user explicitly requests a replacement. Always compare against the fresh pre-merge reports as well, to catch regressions in cases added since the fixed baseline.
+
+1. After syncing the target branch, record its SHA and the fetched upstream SHA. Before applying upstream changes, create a fresh report directory in the persistent checkout. Run the full suite on the exact pre-merge target. Keep the absolute value of `reports` across shells and worktrees.
 
    ```bash
    mkdir -p .pytest_cache/nexus
@@ -145,8 +147,8 @@ For every merge of `BerriAI/litellm` `main` into `Aquaverse/litellm` `feat/nexus
    .venv/bin/python tests/nexus/run.py all --out "$reports/before"
    ```
 
-2. Check the exit status and inspect `revision.txt`, `unit.xml`, `integration.xml` and `ui.xml`. A complete run with existing test failures can serve as the baseline. Resolve setup, collection or incomplete-report problems and rerun before merging. If the target changes, take a new baseline.
-3. Merge the recorded upstream SHA, resolve conflicts and sync the merged dependencies, native runtime and Prisma client as needed. Before updating the shared branch, run each command independently on the final candidate. Run the full comparison even if smoke tests fail.
+2. Check the exit status and inspect `revision.txt`, `unit.xml`, `integration.xml` and `ui.xml`. A complete run with existing failures can serve as the before report. Resolve setup, collection or incomplete-report problems and rerun before merging. If the target changes, repeat the before run.
+3. Merge the recorded upstream SHA, resolve conflicts and sync the merged dependencies, native runtime and Prisma client as needed. Set `NEXUS_MERGE_REPORTS="$reports"` on the merge command and on any conflict-resolution commit so installed local hooks can run the full comparison. Before updating the shared branch, run each command independently on the final candidate. Run the full comparison even if smoke tests fail. If the hook already completed the same comparison on the exact final candidate with synced dependencies, verify its exit status and reports instead of duplicating that run. Use a fresh output directory for any rerun.
 
    ```bash
    .venv/bin/python tests/nexus/run.py smoke --out "$reports/smoke"
@@ -154,8 +156,8 @@ For every merge of `BerriAI/litellm` `main` into `Aquaverse/litellm` `feat/nexus
    make check-light BASE_REF=origin/feat/nexus
    ```
 
-4. Compare individual cases including parameter values. Inspect both XML traces for repeated failures. Investigate new or changed failures, errors, skips and missing cases before pushing. Fix merge regressions and repeat step 3 in fresh output directories against the same baseline. Preserve failing cases and report unresolved regressions or incomplete verification before publishing the merge.
-5. Report the target, upstream and candidate SHAs, before/after counts per suite, new and existing failures, recovered, skipped and missing cases, smoke and check-light results, and local report paths. Explicitly disclose any remaining failures even when the comparison shows no new regressions.
+4. Compare individual cases including parameter values. Inspect both XML traces for repeated failures. Investigate failures, errors, skips and missing cases against both references. Fix merge regressions and repeat step 3 in fresh output directories against the same references. Preserve failing cases and report unresolved regressions or incomplete verification before publishing the merge.
+5. Report the target, upstream and candidate SHAs, fixed baseline coverage, before/after counts per suite, added, failed, recovered, skipped and missing cases, smoke and check-light results, and local report paths. Explicitly disclose any remaining failures even when the comparison shows no new regressions.
 
 ## Think Before Coding
 
