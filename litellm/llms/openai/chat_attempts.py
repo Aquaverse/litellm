@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -32,7 +32,7 @@ _EXTENSION: Final = "litellm_chat_attempt_id"
 
 
 @contextmanager
-def observe_chat_attempts(attempts: ChatAttempts | None) -> Iterator[None]:
+def observe_chat_attempts(attempts: ChatAttempts | None) -> Generator[None, None, None]:
     token: Final = _ROUTED.set(attempts)
     try:
         yield
@@ -41,7 +41,7 @@ def observe_chat_attempts(attempts: ChatAttempts | None) -> Iterator[None]:
 
 
 @contextmanager
-def chat_post(call_id: str | None) -> Iterator[None]:
+def chat_post(call_id: str | None) -> Generator[None, None, None]:
     routed: Final = _ROUTED.get()
     token: Final = _POST.set(routed if routed and routed.call_id == call_id else None)
     try:
@@ -55,7 +55,7 @@ async def _dispatch(request: httpx.Request) -> None:
     attempts: Final = _POST.get()
     if attempts and request.method == "POST":
         event: Final = ChatAttempt(str(uuid4()), datetime.now(timezone.utc).isoformat())
-        request.extensions[_EXTENSION] = event.attempt_id
+        request.extensions[_EXTENSION] = event.attempt_id  # rebind-ok: HTTPX pairs hooks via local extensions
         attempts.events[event.attempt_id] = event
 
 
