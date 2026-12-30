@@ -1933,3 +1933,75 @@ async def test_gateway_wildcard_catalog_refreshes_device_models_without_replacin
             user=user,
         )
         assert legacy.models == ("demo",) and legacy.rpm_limit == 17
+
+
+@pytest.mark.parametrize("case", ("allowed", "budget", "revoked", "privacy"))
+async def test_managed_switch_transfers_one_hold_only_after_live_reauthorization(
+    db: Prisma, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.askpepio.gateway_failover import authorize
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import entries, publish
+    from litellm.proxy.management_endpoints.askpepio.gateway_policy import Budget, Budgets, Catalog, ModelRule, Revision
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = await _managed_chat_store(db, Privacy(scope="all"))
+    await store.upsert_user(UserUpsertInput(user_id="alice", organization_id="org", models=("demo", "private")))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/" + name, "api_key": "local"},
+                "model_info": {"id": name, "input_cost_per_token": 0.000001, "output_cost_per_token": price},
+            }
+            for name, price in (("demo", 0.000002), ("private", 0.0001))
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    catalog: Final = Catalog(
+        default="demo",
+        models=(
+            ModelRule(model="demo", name="Primary", fallback_model="private"),
+            ModelRule(model="private", name="Secondary"),
+        ),
+    )
+    reader: Final = store.gateway_reader()
+    await publish(reader, "org", "models", "admin", Revision(expected_version=1, operation_id="opt-in"), catalog)
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "messages": [{"role": "user", "content": "Count units"}], "max_tokens": 100}
+    )
+    managed: Final = await admit(store, "org", "bound", chat, None)
+    assert managed.fallback_model == "private"
+    (original,) = await entries(reader, "org")
+    assert original.reserved > 0
+    if case == "revoked":
+        await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"models": ["demo"]})
+    elif case == "privacy":
+        await publish(
+            reader,
+            "org",
+            "privacy",
+            "admin",
+            Revision(expected_version=1, operation_id="tighten"),
+            Privacy(scope="all", rules={"EMAIL": "block"}),
+        )
+    elif case == "budget":
+        rule: Final = Budget(scope="model", target="private", period="daily", amount_micros=10000, mode="block")
+        await publish(
+            reader, "org", "budgets", "admin", Revision(expected_version=0, operation_id="cap"), Budgets(rules=(rule,))
+        )
+
+    if case == "allowed":
+        await authorize(managed, "org", "private")
+        (moved,) = await entries(reader, "org")
+        assert moved.call_id == original.call_id and moved.status == "pending"
+        assert moved.model == "private" and moved.snapshot.model_name == "Secondary"
+        assert moved.reserved > original.reserved and moved.audit["requested_model"] == "demo"
+    else:
+        with pytest.raises(HTTPException) as denied:
+            await authorize(managed, "org", "private")
+        assert denied.value.status_code == (429 if case == "budget" else 403)
+        assert await entries(reader, "org") == (original,)

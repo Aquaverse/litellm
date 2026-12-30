@@ -60,6 +60,7 @@ from litellm.llms.custom_httpx.aws_signature_rejection import (
 from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
+from litellm.llms.openai.chat_attempts import chat_attempt_hooks, managed_chat_post
 from litellm.types.llms.custom_http import *
 
 if TYPE_CHECKING:
@@ -1063,7 +1064,7 @@ class AsyncHTTPHandler:
         ssl_verify: VerifyTypes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
-        hooks: Final = adropping_signature_rejected_connections(event_hooks)
+        hooks: Final = adropping_signature_rejected_connections(chat_attempt_hooks(event_hooks))
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
@@ -1302,7 +1303,7 @@ class AsyncHTTPHandler:
             response.raise_for_status()
             return response
         except httpx.ConnectError:
-            if self._keeps_callers_client:
+            if self._keeps_callers_client or managed_chat_post():
                 raise
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)

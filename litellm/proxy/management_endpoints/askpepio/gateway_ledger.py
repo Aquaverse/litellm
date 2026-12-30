@@ -480,6 +480,10 @@ async def record(db: GatewayDB, entry: Entry) -> None:
         raise HTTPException(409, "request_already_admitted")
 
 
+def _dispatch_record(values: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in values.items() if value is not None or key == "http_status"}
+
+
 async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tuple[ChatAttempt, ...]) -> None:
     # SpendLogs aggregate logical calls. Keep HTTP dispatches independent of usage and reconciliation.
     updated: Final = await db.query_raw(
@@ -487,7 +491,7 @@ async def record_dispatches(db: GatewayDB, org: str, call_id: str, attempts: tup
         WHERE org_id=$1 AND call_id=$2 AND status NOT IN ('blocked','denied') RETURNING call_id""",
         org,
         call_id,
-        json.dumps(tuple(asdict(attempt) for attempt in attempts)),
+        json.dumps(tuple(_dispatch_record(asdict(attempt)) for attempt in attempts)),
     )
     if not updated:
         raise RuntimeError("managed_dispatch_audit_missing")

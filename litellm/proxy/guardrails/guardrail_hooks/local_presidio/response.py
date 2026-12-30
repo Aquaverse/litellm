@@ -230,6 +230,7 @@ async def restore_stream(
     privacy_notice: Mapping[str, object] | None = None,
     hidden_checks: frozenset[str] = frozenset(),
     reply_fields: ReplyFields | None = None,
+    on_complete: Callable[[bool], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[str, None]:
     kernel: Final = stream_restorer(restore, managed=True, bare_tail=phone_tail_requested)
     last: Mapping[str, object] = {}  # rebind-ok: retain SSE identifiers for a missing finish event
@@ -256,11 +257,15 @@ async def restore_stream(
             tool_names=tool_names,
         )
 
+    finished = False  # rebind-ok: a terminal choice and a DONE marker can arrive separately
+    failed = False  # rebind-ok: an error frame invalidates any subsequent synthetic end marker
+    done = False  # rebind-ok: cancellation may end iteration before the first frame
     try:
         async for chunk in source:
             line, event = _provider_event(chunk)
             choices = object_items(event.get("choices")) if event else ()
             choice = as_str_mapping(choices[0]) if len(choices) == 1 else None
+            failed = failed or (event is not None and event.get("error") is not None)
             if event is None or choice is None:
                 done = line.startswith("data:") and line[5:].strip() == "[DONE]"
                 usage = event is not None and event.get("usage") is not None
@@ -284,6 +289,7 @@ async def restore_stream(
                 else:
                     set_container_field(delta, "content", candidate)
             if choice.get("finish_reason") is not None:
+                finished = True
                 if delta:
                     yield _event({k: v for k, v in event.items() if k != "usage"}, {**choice, "finish_reason": None})
                 if tail := await flush(complete=choice["finish_reason"] == "stop"):
@@ -304,3 +310,5 @@ async def restore_stream(
             yield remaining
     finally:
         await source.aclose()
+        if on_complete is not None:
+            await on_complete(done and finished and not failed)
