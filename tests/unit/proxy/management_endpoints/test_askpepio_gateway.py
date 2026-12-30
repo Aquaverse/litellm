@@ -1975,7 +1975,7 @@ def test_contact_instructions_survive_repeated_emails_and_multiple_domains() -> 
     ("phone", "mailbox", "quantity"),
     [("+1 202-555-0147", "packets9m", 58), ("13874260000", "orders7x", 43), ("13800008246", "delivery", 37)],
 )
-async def test_contact_puzzle_withholds_inputs_and_discards_surrogate_arithmetic(
+async def test_contact_puzzle_protects_model_input_without_rewriting_instructions(
     scope: str, phone: str, mailbox: str, quantity: int
 ) -> None:
     email: Final = f"{mailbox}@example.invalid"
