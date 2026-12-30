@@ -120,3 +120,106 @@ def test_independent_receipts_use_the_client_denominator_and_explicit_zero() -> 
     repeated: Final = first_receipt.model_copy(update={"receipt_sha256": "2" * 64})
     with pytest.raises(ValueError, match="Reused"):
         compare((case,), (audit,), (actual.model_copy(update={"receipts": (repeated, last_receipt)}),))
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "stream", "expected"),
+    [
+        (200, None, False, 0),
+        (403, "http_403", False, 0),
+        (429, "http_503", False, 0),
+        (502, "http_502", True, 0),
+        (503, "http_503", False, 1),
+        (504, "http_504", False, 1),
+    ],
+)
+@pytest.mark.parametrize("kind", ["retry", "fallback"])
+def test_outbound_receipts_cannot_validate_an_impossible_transition(
+    status: int, reason: str | None, stream: bool, expected: int, kind: str
+) -> None:
+    from tests.nexus.reconcile_outbound import Attempt, Audit, Case, Receipt, Receiver, compare
+
+    case: Final = Case(
+        request_id="case", primary="main", backup="other", policy_version=3, origin_sha256="c" * 64, blocked=False
+    )
+    address: Final = {"origin_sha256": case.origin_sha256, "model_group": case.primary, "http_status": status}
+    next_route: Final = {**address, "model_group": "other" if kind == "fallback" else "main", "http_status": 200}
+    first: Final = Attempt.model_validate(
+        {
+            **address,
+            "attempt_id": "one",
+            "stream": False,
+            "state": "headers",
+            "kind": "primary",
+            "policy_version": 3,
+            "provider_request_id_sha256": "a" * 64,
+        }
+    )
+    second: Final = Attempt.model_validate(
+        {
+            **next_route,
+            "attempt_id": "two",
+            "stream": stream,
+            "state": "headers",
+            "kind": kind,
+            "reason": reason,
+            "policy_version": 3,
+            "provider_request_id_sha256": "b" * 64,
+            "stream_completed": True if stream else None,
+        }
+    )
+    audit: Final = Audit(request_id="case", status="settled", outbound_attempts=(first, second))
+    metadata: Final = {"source": "provider", "restricted_marker_seen": False}
+    receipts: Final = (
+        Receipt.model_validate({**metadata, **address, "receipt_sha256": "a" * 64}),
+        Receipt.model_validate(
+            {**metadata, **next_route, "receipt_sha256": "b" * 64, "stream_completed": True if stream else None}
+        ),
+    )
+    assert compare((case,), (audit,), (Receiver(request_id="case", complete=True, receipts=receipts),)) == (expected, 1)
+
+
+def test_outbound_details_distinguish_gateway_receipts_from_provider_proof() -> None:
+    from tests.nexus.reconcile_outbound import Attempt, Audit, Case, Receipt, Receiver, Result, reconcile
+
+    case: Final = Case(request_id="r", primary="main", policy_version=1, origin_sha256="a" * 64, blocked=False)
+    attempt: Final = Attempt(
+        attempt_id="one",
+        state="headers",
+        kind="primary",
+        model_group="main",
+        policy_version=1,
+        stream=True,
+        http_status=200,
+        origin_sha256=case.origin_sha256,
+        upstream_gateway_call_id_sha256="d" * 64,
+        provider_request_id_sha256="e" * 64,
+        stream_completed=False,
+    )
+    audit: Final = Audit(request_id="r", status="failed", outbound_attempts=(attempt,))
+    receipt: Final = Receipt(
+        source="gateway",
+        receipt_sha256="d" * 64,
+        model_group="main",
+        http_status=200,
+        stream_completed=False,
+        origin_sha256=case.origin_sha256,
+        restricted_marker_seen=False,
+    )
+    gateway: Final = Receiver(request_id="r", complete=True, receipts=(receipt,))
+    missing: Final = case.model_copy(update={"request_id": "no-export"})
+    assert reconcile((missing, case), (audit,), (gateway,)) == (Result(1, "missing_audit"), Result(2, "verified"))
+    assert reconcile((case,), (audit,), (gateway,), require_provider=True) == (
+        Result(1, "provider_receipt_required", 1),
+    )
+    provider: Final = receipt.model_copy(update={"source": "provider", "receipt_sha256": "e" * 64})
+    received: Final = Receiver(request_id="r", complete=True, receipts=(provider,))
+    assert reconcile((case,), (audit,), (received,), require_provider=True) == (Result(1, "verified"),)
+    assert reconcile((case,), (audit,), ()) == (Result(1, "missing_receiver"),)
+    for change, reason in (
+        ({"restricted_marker_seen": True}, "restricted_marker"),
+        ({"stream_completed": None}, "receipt_mismatch"),
+        ({"stream_completed": True}, "receipt_mismatch"),
+    ):
+        changed = Receiver(request_id="r", complete=True, receipts=(provider.model_copy(update=change),))
+        assert reconcile((case,), (audit,), (changed,)) == (Result(1, reason, 1),)

@@ -101,3 +101,11 @@ cp -n tests/nexus/after-merge.sh "$(git rev-parse --git-path hooks/post-commit)"
 ```
 
 返回 0 表示清单内全部编号对上。返回 1 表示有缺证或不一致，返回 2 表示输入无效或编号重复。已收到响应头、缺少实收编号或流未完成等状态需分别判断。中断可以被核实，但不代表请求成功。分母为客户端请求数，不能用出站次数或消费行数替代。对账工具只读文件，不发送请求。
+
+加上 `--details` 可按客户端清单顺序列出每笔的核对结果与首个缺口。清单行号 `case_index` 和尝试序号 `attempt_index` 从 1 开始。报告不输出请求标识、消息、目的地址或回执摘要。只有前一次 HTTP 状态属于可重试范围，后续重试和备用记录才可能通过。各次请求的流式设置必须一致，已记录的重试原因须与上次响应相符。
+
+若验收要求供应商回执，使用 `--require-provider`。只要一笔请求的任意一次尝试仅有下一跳回执，该请求就不计入此模式的通过数。整笔阻断仍须以完整的空接收记录和明确的空尝试列表核对。记录来源由独立导出方确认。模拟接收器返回的编号不能作为真实供应商的证明。
+
+```sh
+.venv/bin/python tests/nexus/reconcile_outbound.py cases.json audits.json receivers.json --details --require-provider
+```
