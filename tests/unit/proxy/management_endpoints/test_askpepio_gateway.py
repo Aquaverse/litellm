@@ -2336,6 +2336,103 @@ async def test_replacement_detail_stays_out_of_ordinary_answer_and_history(allow
     assert not replay.protected.privacy_notice
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_managed_answer_discards_replayed_privacy_details(allowed: bool, language: str) -> None:
+    import json
+    from collections.abc import AsyncGenerator
+    from dataclasses import replace
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.notices import build_replacement_notice
+    from litellm.types.utils import ModelResponse
+
+    original: Final = "previous@example.invalid"
+    alias: Final = "alias@example.invalid"
+    stale: Final = {"privacy_notice": {"replacements": [{"original": original, "surrogate": alias}]}}
+    footer: Final = build_replacement_notice({original: alias}, language)
+    text: Final = "12 台" + (footer if language == "zh" else footer.replace("\n", "\r\n"))
+    body: Final = {
+        "model": "demo",
+        "metadata": {"pii_replace": True, "pii_show_replacements": True},
+        "messages": [{"role": "user", "content": "只报库存。回访邮箱 inventory@example.invalid。"}],
+    }
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    notice: Final = checked.protected.privacy_notice
+    assert notice is not None
+    managed: Final = replace(_check_request(checked), key="active" if allowed else "disabled", privacy_notice=notice)
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": text, **stale}, "finish_reason": "stop", **stale}],
+        privacy_notice=stale["privacy_notice"],
+    )
+    result: Final = (await managed.restored(response)).model_dump()
+    assert result.get("privacy_notice") == (notice if allowed else None)
+    assert result["choices"][0]["message"]["content"] == "12 台"
+    assert original not in str(result) and alias not in str(result)
+    assert response.model_dump()["choices"][0]["message"]["content"] == text
+    assert await managed.display(text) == "12 台"
+
+    async def chunks() -> AsyncGenerator[str, None]:
+        for char in text:
+            choice = {"delta": {"content": char, **stale}, "index": 0, **stale}
+            yield "data: " + json.dumps({"choices": [choice], **stale}) + "\n\n"
+        end: Final = {"index": 0, "finish_reason": "stop", "delta": {}}
+        yield "data: " + json.dumps({"choices": [end], **stale}) + "\n\n"
+        yield "data: " + json.dumps({"choices": [], "usage": {"total_tokens": 50}, **stale}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    events: Final = [json.loads(line[5:]) async for line in managed.stream(chunks()) if "[DONE]" not in line]
+    assert [event["privacy_notice"] for event in events if "privacy_notice" in event] == ([notice] if allowed else [])
+    assert "".join(event["choices"][0]["delta"].get("content", "") for event in events if event["choices"]) == "12 台"
+    assert original not in str(events) and alias not in str(events)
+    assert events[-1]["usage"]["total_tokens"] == 50
+    history: Final = [*body["messages"], {"role": "assistant", "content": text}, {"role": "user", "content": "继续"}]
+    replay: Final = _checked_wire(Privacy(scope="all"), {**body, "messages": history})
+    assert replay.messages[1].content == "12 台"
+
+
+@pytest.mark.asyncio
+async def test_managed_legacy_footer_across_blocks_without_current_replacements() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_response
+
+    async def denied() -> bool:
+        return False
+
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "只报库存。"}]}
+    managed: Final = _check_request(_checked_wire(Privacy(scope="all"), body))
+    assert not managed.restore
+    footer: Final = (
+        "\n---\n🔒 **Presidio 脱敏记录**\n- \x60old@example.invalid\x60 → \x60other@example.invalid\x60\n- … +1"
+    )
+    parts: Final = [
+        {"type": "text", "text": "12 台" + footer[:5]},
+        {"type": "text", "text": footer[5:], "privacy_notice": {"replacements": []}},
+    ]
+    response: Final = {"choices": [{"message": {"role": "assistant", "content": parts}}]}
+    await restore_response(response, restore={}, tool_restore={}, phone_tail_requested=False, allowed=denied)
+    assert parts == [
+        {"type": "text", "text": "12 台"},
+        {"type": "text", "text": ""},
+    ]
+    await _assert_checked_reply(managed, "12 台" + footer, "12 台")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "12 台\n\n---\n🔒 **隐私保护记录**\n- 仅管理员可读",
+        "12 台\n\n---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60\n保留这一段",
+        "12 台\n\n---\n**库存**\n- 北区 8 台\n- 南区 4 台\n",
+        "12 台\r\n---\r\n🔒 **Privacy protection log**\r\n- \x60stock\x60",
+        "12 台---\n🔒 **隐私保护记录**\n- \x60A\x60 → \x60B\x60",
+    ],
+)
+async def test_managed_answer_keeps_ordinary_markdown(text: str) -> None:
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": "reader@example.invalid"}]}
+    await _assert_checked_reply(_check_request(_checked_wire(Privacy(scope="all"), body)), text, text)
+
+
 def test_contact_checks_respect_latest_turn_and_protection_scope() -> None:
     question: Final = "只写数量、电话末四位数字之和及邮箱用户名末字母。"
     facts: Final = "计划更换 13 台，电话 13800008246，邮箱 sample@example.invalid。"
