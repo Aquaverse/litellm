@@ -355,18 +355,23 @@ class _Access:
     saved: Settings
 
     def effective_policy(self, chat: Chat) -> tuple[Privacy, Preferences]:
-        return (
-            Privacy.model_validate(self.policy.payload).for_member(self.owner.member_id),
-            chat.preferences(Preferences.model_validate(self.saved.payload)),
-        )
+        try:
+            policy: Final = Privacy.model_validate(self.policy.payload)
+            saved: Final = Preferences.model_validate(self.saved.payload)
+        except ValidationError:
+            raise HTTPException(403, "invalid_privacy_settings") from None
+        return policy.for_member(self.owner.member_id), chat.preferences(saved)
 
 
 async def _access(db: GatewayDB, org: str, key: str, context_id: str | None) -> _Access:
     owner, context = await resolve(db, org, key, context_id)
-    policy: Final = await revision(db, org, "privacy")
-    if not policy.version:
-        raise HTTPException(403, "gateway_not_configured")
-    saved: Final = await revision(db, org, context.preference_key()) if context else Settings()
+    try:
+        policy: Final = await revision(db, org, "privacy")
+        if not policy.version:
+            raise HTTPException(403, "gateway_not_configured")
+        saved: Final = await revision(db, org, context.preference_key()) if context else Settings()
+    except ValidationError:
+        raise HTTPException(403, "invalid_privacy_settings") from None
     return _Access(owner, context, policy, saved)
 
 
