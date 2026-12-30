@@ -1091,6 +1091,11 @@ def _ocr_layout_match(text: str, match: Match, local: Match | None) -> bool:
     return local.category == "ADDRESS" and is_ocr_footer(text, local.end, match.end)
 
 
+_WORD_COLUMN: Final = re.compile(
+    rf"[\t\n](?:(?:业务|部署|服务|运行|任务|发布)?状态|(?:维护|停机|服务|预计|计划)?时长)(?={HSPACE}+\S)"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _WordView:
     source: int
@@ -1107,8 +1112,16 @@ class _WordView:
             if "@\t" in text
             else {}
         )
+        # A joined mask may append the next column label to an already protected value. Keep any other extension.
+        columns: Final = {
+            (m.start, column.end())
+            for m in visible
+            if m.category == "SECRET" and m.action == "mask" and (column := _WORD_COLUMN.match(text, m.end))
+        }
         for match in matches:
             start, end = self.positions[match.start], self.positions[match.end - 1] + 1
+            if match.category == "SECRET" and match.action == "mask" and (start, end) in columns:
+                continue
             if match.category == "EMAIL" and match.action != "block":
                 at = text.find("@", start, end)
                 if at in mailboxes:
@@ -1122,17 +1135,28 @@ class _WordView:
             yield replace(match, start=start, end=end)
 
 
+def _field_sample(text: str, credentials: tuple[DetectedEntity, ...], labels: Mapping[int, DetectedEntity]) -> str:
+    # Hide the label too. A blanked value can otherwise make the analyzer read the next field as a credential.
+    fields: Final = tuple(replace(item, start=start) for start, item in labels.items())
+    return _sample(text, (*credentials, *fields))
+
+
 def _word_samples(
     views: tuple[_WordView, ...],
     parts: tuple[tuple[Source, str], ...],
     secrets: Mapping[str, tuple[DetectedEntity, ...]],
 ) -> Iterator[tuple[int, str]]:
+    def sample(content: str) -> str:
+        items: Final = secrets.get(content, ())
+        labels: Final = ocr_credential_labels(content, items) if items else {}
+        return _field_sample(content, items, labels)
+
     # A credential visible in either layout must be hidden in both before any remote analysis.
     for view in views:
         text = parts[view.source][1]
         joined = parts[view.compact][1]
-        visible = list(_sample(text, secrets.get(text, ())))
-        compact = _sample(joined, secrets.get(joined, ()))
+        visible = list(sample(text))
+        compact = sample(joined)
         for pos, char in zip(view.positions, compact, strict=True):
             if char != visible[pos]:
                 visible[pos] = " "
@@ -1274,9 +1298,7 @@ def _scan_fields(
         windows: Final = model_ranges.get(index, ((0, len(text)),))
         if not windows:
             return ()
-        # Hide the label too. A blanked password can otherwise make the analyzer read the next row as its value.
-        fields_to_hide: Final = tuple(replace(item, start=s) for s, item in labels.get(index, {}).items())
-        sample: Final = _sample(text, (*secrets[text], *fields_to_hide))
+        sample: Final = _field_sample(text, secrets[text], labels.get(index, {}))
         return tuple((start, sample[start:end]) for start, end in windows if sample[start:end].strip())
 
     fields: Final = tuple(segments(i, text, enabled) for i, (text, enabled, _) in enumerate(keys))

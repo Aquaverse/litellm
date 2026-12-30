@@ -47,8 +47,10 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import session_choices
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
+    Hit,
     Preferences,
     Privacy,
+    PrivacyBlocked,
     Protection,
     Source,
     gateway_detector,
@@ -791,9 +793,19 @@ async def admit(
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
     pool: Final = _PRIVACY_POOL if effective or privacy.requires_attachment_scan(prefs) else None
     ctx: Final = copy_context()
-    checked: Final = await asyncio.get_running_loop().run_in_executor(
-        pool, lambda: ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
-    )
+
+    def check_for_admission() -> _Checked:
+        try:
+            return ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
+        except PrivacyBlocked as exc:
+            # Vision stops before classification and reports distinct reasons, not individual text spans.
+            hits: Final = tuple(
+                Hit(source=source, category=kind, rule_id=kind, action="block", placeholder="", count=1)
+                for source, kind in exc.reasons
+            )
+            return _Checked(Protection((), hits, {}, True, block_reasons=exc.reasons), (), None)
+
+    checked: Final = await asyncio.get_running_loop().run_in_executor(pool, check_for_admission)
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
     outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"

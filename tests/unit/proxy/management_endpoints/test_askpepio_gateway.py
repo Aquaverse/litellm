@@ -406,6 +406,60 @@ def test_docx_masked_terms_and_passwords_cannot_resurface_across_breaks(boundary
     assert not checked.protected.restore
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("boundary", "separator"), [("<w:tab/>", "\t"), ("<w:br/>", "\n"), ("<w:cr/>", "\n")])
+@pytest.mark.parametrize(
+    ("label", "secret", "field", "prompt"),
+    [
+        ("API  Key：\u2009", "TestOnlySignal", "业务状态 待部署", "只写业务状态。"),
+        ("access token:\u3000", "PhantomMarker", "维护时长 45 分钟", "只写维护时长，保留单位。"),
+        ("API Key: ", "TestOnlySignal", "部署状态 待部署", "只写部署状态。"),
+        ("access token: ", "PhantomMarker", "时长 45 分钟", "只写时长，保留单位。"),
+    ],
+    ids=["api-spaced", "token-wide", "api", "token"],
+)
+async def test_docx_credential_mask_preserves_the_following_labeled_business_field(
+    boundary: str, separator: str, label: str, secret: str, field: str, prompt: str
+) -> None:
+    file: Final = _docx_file(boundary, (label + secret, field))
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    result: Final = await _policy_preview(policy, body=prompt, file=file)
+    parts: Final = [{"type": "text", "text": prompt}, {"type": "file", "file": file.model_dump()}]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    checked: Final = _checked_wire(policy, body)
+    assert result["texts"] == checked.protected.texts
+    question, document = checked.protected.texts
+    assert question == prompt and secret not in document
+    assert document.startswith("orders.docx\n") and document.endswith("[REDACTED]" + separator + field)
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    outbound: Final = _workflow_after_l4(checked)
+    assert secret not in str(outbound) and outbound[1].endswith(separator + field)
+    blocked: Final = _checked_wire(Privacy(scope="all"), body)
+    assert blocked.protected.blocked and not blocked.messages
+
+
+@pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>"])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ("API  Key：\u2009TestOnly", "Signal"),
+        ("access token:\u3000Phantom", "Marker"),
+        ("API  Key：\u2009TestOnlySignal", "password=PhantomMarker"),
+        ("API", "Key: TestOnlySignal"),
+    ],
+)
+def test_docx_credential_mask_never_exposes_continuations_or_adjacent_credentials(
+    boundary: str, parts: tuple[str, ...]
+) -> None:
+    file: Final = _docx_file(boundary, parts, ("批次 B7",))
+    policy: Final = Privacy(scope="all", rules={"SECRET": "mask"})
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": [_docx_turn(file)]})
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    for stage in (checked.protected.texts, _workflow_after_l4(checked)):
+        assert "批次 B7" in stage[0]
+        assert all(fragment not in stage[0] for fragment in ("TestOnly", "Signal", "Phantom", "Marker"))
+
+
 @pytest.mark.parametrize("boundary", ["<w:tab/>", "<w:br/>", "<w:cr/>"])
 def test_docx_visible_field_boundary_cannot_hide_a_credential_after_an_order_code(boundary: str) -> None:
     file: Final = _docx_file(boundary, ("B7", "password=demo-only"))
@@ -1955,6 +2009,7 @@ def _admission_store(
     optional_privacy: bool = False,
     fault: str | None = None,
     stored: Mapping[str, object] | None = None,
+    blocks: MutableSequence[Mapping[str, object]] | None = None,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -2031,6 +2086,8 @@ def _admission_store(
 
             audit: Final = json.loads(str(args[11]))
             assert args[9] == 0 and audit["reason"] == "privacy_blocked" and audit["outbound_attempts"] == []
+            if blocks is not None:
+                blocks.append(audit)
             events.append(f"blocked:{args[0]}")
             return ({"call_id": args[0]},)
         if args[8] == "denied":
@@ -2066,6 +2123,81 @@ def _admission_store(
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["png", "pdf"])
+@pytest.mark.parametrize("mixed", [True, False])
+async def test_vision_credential_admission_commits_a_block_before_returning_an_id(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mixed: bool
+) -> None:
+    import base64
+    import io
+    import json
+
+    import respx
+    from PIL import Image
+
+    import litellm
+    from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
+        LocalPresidioDependencies,
+        LocalPresidioGuardrail,
+    )
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
+    from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
+
+    config: Final = LocalPresidioConfig.from_env(
+        {
+            "pii_replace_enable": True,
+            "non_text_policy": "redact",
+            "attachment_vision": {
+                "enabled": True,
+                "base_url": "http://127.0.0.1:8093/v1",
+                "api_key": "<API_KEY>",
+                "endpoint_scope": "internal",
+            },
+        }
+    )
+    deps: Final = LocalPresidioDependencies(analyzer=RegexFallbackAnalyzer())
+    monkeypatch.setattr(litellm, "callbacks", [LocalPresidioGuardrail(config=config, dependencies=deps)])
+    secret: Final = "-".join(("synthetic", "invalid", "marker"))
+    scan: Final = vision_pixels.Scan(f"密 码：{secret}", ())
+    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
+    events: Final[list[str]] = []  # mutable-ok: capture admission transaction boundaries
+    blocks: Final[list[Mapping[str, object]]] = []  # mutable-ok: collect rejected ledger inserts
+    policy: Final = {"scope": "all", "rules": {"EMAIL": "block", "SECRET": "mask"}}
+    store: Final = _admission_store(None, events, monkeypatch, stored={"privacy": policy}, blocks=blocks)
+    picture: Final = _picture_url()
+    if kind == "pdf":
+        pytest.importorskip("pypdfium2")
+        buf = io.BytesIO()
+        with Image.open(io.BytesIO(base64.b64decode(picture.partition(",")[2]))) as image:
+            image.convert("RGB").save(buf, format="PDF")
+        part = {
+            "type": "file",
+            "file": {"filename": "orders.pdf", "file_data": base64.b64encode(buf.getvalue()).decode()},
+        }
+    else:
+        part = {"type": "image_url", "image_url": {"url": picture}}
+    email: Final = "demo@example.org"
+    parts: Final = [{"type": "text", "text": email if mixed else "核验附件"}, part]
+    body: Final = {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": parts}]}
+    fields, layout = expand(json.dumps(body).encode())
+    with respx.mock as receiver, pytest.raises(HTTPException, match="privacy_blocked") as denied:
+        await gateway_runtime.admit(store, "org", "bound", Chat.model_validate(fields), "context", layout=layout)
+    assert denied.value.status_code == 403 and not receiver.calls
+    failure: Final = proxy_exception_from_http_exception(denied.value, {})
+    assert failure.headers and events[-2:] == [f"blocked:{failure.headers['X-Request-ID']}", "commit"]
+    reasons: Final = [
+        *([{"source": "body", "category": "EMAIL"}] if mixed else []),
+        {"source": "attachment", "category": "SECRET"},
+    ]
+    assert failure.provider_specific_fields == {"privacy_block": {"reasons": reasons}}
+    assert len(blocks) == 1 and blocks[0]["outcome"] == "blocked" and blocks[0]["count"] == len(reasons)
+    assert email not in str(blocks) and secret not in str(blocks) and picture not in str(blocks)
 
 
 @pytest.mark.asyncio
