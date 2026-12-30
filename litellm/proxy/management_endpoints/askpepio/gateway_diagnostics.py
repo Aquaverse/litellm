@@ -13,6 +13,7 @@ EARLY_FAILURES: Final = (
     "gateway_not_configured",
     "managed_text_chat_required",
     "managed_payload_too_large",
+    "managed_admission_busy",
     "legacy_provider_mismatch",
     "invalid_usd_cny_rate",
     "provider_disabled",

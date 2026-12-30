@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import estimate_image_tokens, token_counter
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as privacy_response
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import check_target, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
@@ -281,11 +283,15 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
         return await _prepare_managed(request, auth)
     except HTTPException as exc:
         if exc.detail in EARLY_FAILURES and auth.org_id:
-            trace: Final = str(uuid4())
+            trace: Final = (exc.headers or {}).get("X-Request-ID") or str(uuid4())
             verbose_proxy_logger.warning("event=managed_chat_denied request_id=%s reason=%s", trace, exc.detail)
             exc.headers = {**(exc.headers or {}), "X-Request-ID": trace}
             try:
-                await _record_denial(auth.org_id, auth.api_key or auth.token or "", trace, exc.detail)
+                audit: Final = _record_denial(auth.org_id, auth.api_key or auth.token or "", trace, exc.detail)
+                if exc.detail == "managed_admission_busy":
+                    await asyncio.wait_for(audit, timeout=1)
+                else:
+                    await audit
             except Exception:  # noqa: BLE001  # Audit storage failures must preserve the original rejection.
                 verbose_proxy_logger.warning("event=managed_denial_audit_failed request_id=%s", trace)
         raise
@@ -573,6 +579,51 @@ async def _admission_snapshot(
     return _AdmissionSnapshot(access, catalog, model_config.version, model, directory.version, fx, details)
 
 
+# Leave 1.5 s of Prisma's 5 s transaction for policy revalidation, reservation, and commit.
+_ADMISSION_LOCK_MS: Final = 3500
+
+
+@asynccontextmanager
+async def _admission_transaction(store: PrismaAskPepioStore, org: str, call_id: str) -> AsyncGenerator[GatewayDB]:
+    from prisma.errors import PrismaError
+
+    start: Final = time.monotonic()
+    headers: Final = {"X-Request-ID": call_id}
+    try:
+        async with AsyncExitStack() as stack:
+            for attempt in (1, 2):
+                try:
+                    db = await stack.enter_async_context(
+                        store.gateway_transaction(org, lock_timeout_ms=_ADMISSION_LOCK_MS)
+                    )
+                except PrismaError as exc:
+                    if not PrismaDBExceptionHandler.is_lock_timeout_error(exc):
+                        raise
+                    verbose_proxy_logger.warning(
+                        "event=managed_org_lock_timeout request_id=%s attempt=%d elapsed_ms=%d",
+                        call_id,
+                        attempt,
+                        round((time.monotonic() - start) * 1000),
+                    )
+                    if attempt == 2:
+                        raise HTTPException(503, "managed_admission_busy", headers=headers) from None
+                    continue
+                yield db
+                return
+    except PrismaError as exc:
+        if not (
+            PrismaDBExceptionHandler.is_transaction_expired_error(exc)
+            or PrismaDBExceptionHandler.is_lock_timeout_error(exc)
+        ):
+            raise
+        verbose_proxy_logger.warning(
+            "event=managed_admission_timeout request_id=%s elapsed_ms=%d",
+            call_id,
+            round((time.monotonic() - start) * 1000),
+        )
+        raise HTTPException(503, "managed_admission_timeout", headers=headers) from None
+
+
 _PRIVACY_POOL: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="managed-privacy")
 
 
@@ -623,7 +674,7 @@ async def admit(
             raise HTTPException(422, "input_limit")
         cap: Final = bound or (rate.output_limit if rate else None)
         cost: Final = rate.price(before, cap or 0) if rate and (cap or not rate.output_price) else None
-        async with store.gateway_transaction(org) as db:
+        async with _admission_transaction(store, org, call_id) as db:
             rejected: Final = await denial(
                 db,
                 org,
@@ -660,7 +711,7 @@ async def admit(
     )
 
     # A policy or price change during detection invalidates the prepared request and reservation estimate.
-    async with store.gateway_transaction(org) as db:
+    async with _admission_transaction(store, org, call_id) as db:
         if snapshot != await _admission_snapshot(db, org, key, context_id, chat.model):
             raise HTTPException(409, "managed_policy_changed")
         reason: Final = (

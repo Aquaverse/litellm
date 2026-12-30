@@ -1416,6 +1416,7 @@ def _admission_store(
     monkeypatch: pytest.MonkeyPatch,
     *,
     optional_privacy: bool = False,
+    fault: str | None = None,
 ) -> PrismaAskPepioStore:
     from collections.abc import AsyncIterator
     from contextlib import asynccontextmanager
@@ -1453,9 +1454,22 @@ def _admission_store(
         },
     }
 
+    from prisma.errors import RawQueryError, TransactionExpiredError
+
+    def lock_error() -> RawQueryError:
+        return RawQueryError({"user_facing_error": {"meta": {"code": "55P03", "message": "busy"}}})
+
+    async def execute(sql: str) -> int:
+        assert sql.startswith("SET LOCAL lock_timeout")
+        return 0
+
     async def query(sql: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if "FOR UPDATE" in sql:
             events.append("lock")
+            if fault == "busy" or (fault == "transient" and events.count("lock") == 1):
+                raise lock_error()
+            if fault == "other":
+                raise RawQueryError({"user_facing_error": {"meta": {"code": "42P01", "message": "other"}}})
             return ()
         if "LiteLLM_SpendLogs" in sql:
             events.append("reconcile")
@@ -1477,10 +1491,15 @@ def _admission_store(
             import json
 
             assert args[0] == args[6] and args[9] == 0
-            assert json.loads(str(args[11])) == {"reason": "privacy_detector_unavailable"}
+            reason: Final = "managed_admission_busy" if fault == "busy" else "privacy_detector_unavailable"
+            assert json.loads(str(args[11])) == {"reason": reason}
             events.append(f"denied:{args[6]}")
             return ({"call_id": args[0]},)
         events.append("record")
+        if fault == "audit_lock":
+            raise lock_error()
+        if fault == "expired":
+            raise TransactionExpiredError("expired")
         expected: Final = "mail@example.org" if optional_privacy else "[REDACTED]"
         assert args[8:10] == ("pending", 8 + 12 + token_counter(model="demo", text=expected) + 2 * 10)
         return ({"call_id": args[0]},)
@@ -1490,10 +1509,72 @@ def _admission_store(
         events.append("begin")
         if changed == "pricing":
             monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "2")
-        yield SimpleNamespace(query_raw=query)
+        try:
+            yield SimpleNamespace(query_raw=query, execute_raw=execute)
+        except (RawQueryError, TransactionExpiredError):
+            events.append("rollback")
+            raise
         events.append("commit")
 
     return PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query, tx=transaction)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [None, "privacy", "identity"])
+async def test_lock_recovery_revalidates_before_reserving_once(
+    monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    events: Final[list[str]] = []  # mutable-ok: transaction event log for one request
+    store: Final = _admission_store(changed, events, monkeypatch, fault="transient")
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.org"}]}
+    )
+    locked: Final = ["begin", "lock", "rollback", "begin", "lock"]
+    if changed:
+        with pytest.raises(HTTPException) as exc:
+            await gateway_runtime.admit(store, "org", "bound", chat, "context")
+        assert exc.value.status_code == (403 if changed == "identity" else 409)
+        assert events == locked
+        return
+    result: Final = await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    assert result.messages[0].content == "[REDACTED]"
+    assert events == [*locked, "reconcile", "budget", "record", "commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["busy", "audit_lock", "expired", "other"])
+async def test_admission_timeouts_fail_closed_without_replaying_writes(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from fastapi import Request
+    from prisma.errors import RawQueryError
+
+    events: Final[list[str]] = []  # mutable-ok: transaction event log for one request
+    store: Final = _admission_store(None, events, monkeypatch, fault=fault)
+    monkeypatch.setattr(gateway_runtime, "runtime_store", lambda: store)
+    monkeypatch.setenv("ASKPEPIO_GATEWAY_V2_ENABLED", "1")
+    auth: Final = UserAPIKeyAuth(org_id="org", api_key="bound", metadata={"askpepio_instance_id": "pc"})
+    raw: Final = b'{"model":"demo","max_tokens":10,"messages":[{"role":"user","content":"mail@example.org"}]}'
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw}
+
+    request: Final = Request({"type": "http", "headers": []}, receive)
+    if fault == "other":
+        with pytest.raises(RawQueryError, match="other"):
+            await gateway_runtime.prepare(request, auth)
+        assert events == ["begin", "lock", "rollback"]
+        return
+    with pytest.raises(HTTPException) as error:
+        await gateway_runtime.prepare(request, auth)
+    assert error.value.status_code == 503 and error.value.headers and error.value.headers["X-Request-ID"]
+    assert gateway_runtime.current(request) is None
+    if fault == "busy":
+        assert error.value.detail == "managed_admission_busy"
+        assert events == ["begin", "lock", "rollback"] * 2 + [f"denied:{error.value.headers['X-Request-ID']}"]
+        return
+    assert error.value.detail == "managed_admission_timeout"
+    assert events == ["begin", "lock", "reconcile", "budget", "record", "rollback"]
 
 
 @pytest.mark.asyncio
