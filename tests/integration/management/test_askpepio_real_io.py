@@ -1205,17 +1205,28 @@ async def _managed_chat_store(db: Prisma, privacy: Privacy) -> PrismaAskPepioSto
     return store
 
 
+async def _set_device_lifetime(db: Prisma, state: str) -> None:
+    now: Final = datetime.now(timezone.utc)
+    expiry: Final = {"expired": now - timedelta(hours=1), "future": now + timedelta(hours=1)}.get(state)
+    await db.litellm_verificationtoken.update(
+        where={"token": "bound"}, data={"blocked": state == "blocked", "expires": expiry}
+    )
+
+
 @pytest.mark.parametrize("include_metadata", (False, True))
+@pytest.mark.parametrize("state", ["blocked", "expired", "future", "unbounded"])
 async def test_device_catalog_filters_key_aliases_and_rechecks_a_cached_identity_after_revocation(
-    db: Prisma, monkeypatch: pytest.MonkeyPatch, include_metadata: bool
+    db: Prisma, monkeypatch: pytest.MonkeyPatch, include_metadata: bool, state: str
 ) -> None:
     from fastapi import HTTPException
 
     from litellm import Router
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import admission_snapshot
 
-    await _managed_chat_store(db, Privacy())
+    store: Final = await _managed_chat_store(db, Privacy())
+    monkeypatch.setenv("ASKPEPIO_USD_CNY_RATE", "6.95")
     names: Final = ("demo", "private")
     router: Final = Router(
         model_list=[
@@ -1232,10 +1243,70 @@ async def test_device_catalog_filters_key_aliases_and_rechecks_a_cached_identity
     managed: Final = await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
     assert [row["id"] for row in managed["data"]] == ["demo"]
 
-    await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
+    await _set_device_lifetime(db, state)
+    if state in ("unbounded", "future"):
+        again: Final = await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
+        assert [row["id"] for row in again["data"]] == ["demo"]
+        await admission_snapshot(store.gateway_reader(), "org", "bound", None, "demo")
+        return
     with pytest.raises(HTTPException, match="invalid_instance_or_context") as denied:
         await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
     assert denied.value.status_code == 403
+    with pytest.raises(HTTPException, match="invalid_instance_or_context") as rejected:
+        await admission_snapshot(store.gateway_reader(), "org", "bound", None, "demo")
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.parametrize("state", ["blocked", "expired", "future", "unbounded"])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_managed_dispatch_rechecks_device_lifetime_before_reserving(db: Prisma, state: str, retry: bool) -> None:
+    from fastapi import HTTPException
+
+    from litellm.llms.openai.chat_attempts import ChatAttempt
+    from litellm.proxy.management_endpoints.askpepio.gateway_ledger import entries
+    from litellm.proxy.management_endpoints.askpepio.gateway_runtime import Chat, admit
+
+    store: Final = await _managed_chat_store(db, Privacy(scope="all"))
+    reader: Final = store.gateway_reader()
+    text: Final = "contact@example.org"
+    chat: Final = Chat.model_validate({"model": "demo", "messages": [{"role": "user", "content": text}]})
+    managed: Final = await admit(store, "org", "bound", chat, None)
+    alias: Final = managed.messages[0].content
+    assert isinstance(alias, str) and alias != text and await managed.display(alias) == text
+    persist: Final = managed.observe("org").persist
+    assert persist is not None
+    sent: Final = ChatAttempt("first", _START.isoformat(), state="reserved", kind="primary", model_group="demo")
+    if retry:
+        await persist((sent,))
+    await _set_device_lifetime(db, state)
+    if retry:
+        # A completed response still needs its audit entry after revocation.
+        headers = ChatAttempt(
+            "first", _START.isoformat(), state="headers", http_status=504, kind="primary", model_group="demo"
+        )
+        await persist((headers,))
+        (logged,) = await entries(reader, "org")
+        attempts = logged.audit["outbound_attempts"]
+        assert isinstance(attempts, list) and len(attempts) == 1 and attempts[0]["state"] == "headers"
+        pending = (
+            headers,
+            ChatAttempt("second", _START.isoformat(), state="reserved", kind="retry", model_group="demo"),
+        )
+    else:
+        pending = (sent,)
+    if state in ("unbounded", "future"):
+        assert await managed.display(alias) == text
+        await persist(pending)
+        (accepted,) = await entries(reader, "org")
+        events = accepted.audit["outbound_attempts"]
+        assert isinstance(events, list) and len(events) == len(pending) and events[-1]["state"] == "reserved"
+        return
+    assert await managed.display(alias) == alias
+    before: Final = await entries(reader, "org")
+    with pytest.raises(HTTPException, match="managed_policy_changed") as denied:
+        await persist(pending)
+    assert denied.value.status_code == 403 and denied.value.headers == {"X-Request-ID": managed.call_id}
+    assert await entries(reader, "org") == before
 
 
 @pytest.mark.parametrize("resource", ("privacy", "models"))

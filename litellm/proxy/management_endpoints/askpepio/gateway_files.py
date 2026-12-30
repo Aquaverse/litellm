@@ -22,6 +22,7 @@ from pydantic import Field, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import OcrManager, redact_image_bytes
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import InputRanges
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import (
     OcrBackendProtocol,
     OcrLine,
@@ -195,8 +196,9 @@ def _pdf_page_text(png: bytes, layer: str) -> str:
     return text
 
 
-def _pdf(raw: bytes) -> str:
-    return "\n\n".join(_pdf_page_text(png, layer) for png, layer in render_pdf(raw, 12))
+def _pdf(raw: bytes) -> Extracted:
+    pages: Final = tuple(_pdf_page_text(png, layer) for png, layer in render_pdf(raw, 12))
+    return _ocr_text(pages, "\n\n")
 
 
 def _xml(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:
@@ -214,6 +216,19 @@ def _cell_text(node: ElementTree.Element) -> str:
 class Extracted:
     text: str = field(repr=False)
     word_breaks: frozenset[int] = frozenset()
+    ocr_ranges: InputRanges = ()
+
+
+def _ocr_text(pages: tuple[str, ...], separator: str, prefix: Extracted | None = None) -> Extracted:
+    def ranges() -> Iterator[tuple[int, int]]:
+        offset = len(prefix.text) + len(separator) if prefix else 0  # rebind-ok: advance past each OCR page
+        for page in pages:
+            if page:
+                yield offset, offset + len(page)
+            offset += len(page) + len(separator)
+
+    text: Final = separator.join((prefix.text, *pages) if prefix else pages)
+    return Extracted(text, prefix.word_breaks if prefix else frozenset(), tuple(ranges()))
 
 
 def _word_paragraphs(z: zipfile.ZipFile) -> Iterator[ElementTree.Element]:
@@ -276,8 +291,7 @@ def _office(raw: bytes, suffix: str) -> Extracted:
         images: Final = tuple(name for name in z.namelist() if "/media/" in name)
         if len(images) > 8:
             raise HTTPException(422, "too_many_images")
-        text: Final = "\n".join((content.text, *(local_ocr().read(z.read(name)) for name in images)))
-        return Extracted(text, content.word_breaks)
+        return _ocr_text(tuple(local_ocr().read(z.read(name)) for name in images), "\n", content)
 
 
 def extract_file(file: File) -> Extracted:
@@ -293,11 +307,13 @@ def extract_file(file: File) -> Extracted:
         if not 0 < len(raw) <= _MAX_BYTES:
             raise HTTPException(422, "invalid_attachment_size")
         content: Final = (
-            Extracted(_pdf(raw))
+            _pdf(raw)
             if suffix == ".pdf"
             else _office(raw, suffix)
             if suffix in (".docx", ".xlsx")
-            else Extracted(local_ocr().read(raw) if mime.startswith("image/") else raw.decode("utf-8-sig"))
+            else _ocr_text((local_ocr().read(raw),), "\n")
+            if mime.startswith("image/")
+            else Extracted(raw.decode("utf-8-sig"))
         )
     except HTTPException:
         raise
@@ -318,7 +334,11 @@ def extract_file(file: File) -> Extracted:
     if not content.text.strip() or "\x00" in content.text or len(content.text) > 100000:
         raise HTTPException(422, "empty_or_oversize_attachment")
     prefix: Final = file.filename + "\n"
-    return Extracted(prefix + content.text, frozenset(len(prefix) + i for i in content.word_breaks))
+    return Extracted(
+        prefix + content.text,
+        frozenset(len(prefix) + i for i in content.word_breaks),
+        tuple((len(prefix) + start, len(prefix) + end) for start, end in content.ocr_ranges),
+    )
 
 
 def extract(file: File) -> str:
@@ -332,6 +352,7 @@ class Segment:
     attachment: bool
     image: ImagePart | None = None
     word_breaks: frozenset[int] = frozenset()
+    ocr_ranges: InputRanges = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +363,7 @@ class Layout:
     count: int
     images: Mapping[int, ImagePart] = field(repr=False)
     word_breaks: Mapping[int, frozenset[int]] = field(default_factory=dict[int, frozenset[int]])
+    ocr_ranges: Mapping[int, InputRanges] = field(default_factory=dict[int, InputRanges])
 
     def assemble(self, messages: tuple[Message, ...], pictures: Mapping[int, Picture]) -> Iterator[Message | Incoming]:
         for _, positions in groupby(range(len(messages)), self.indexes.__getitem__):
@@ -417,7 +439,7 @@ def _parts(index: int, message: Incoming) -> Iterator[Segment]:
                 yield Segment(index, item.file.filename, True, image)
         else:
             content = extract_file(item.file)
-            yield Segment(index, content.text, True, word_breaks=content.word_breaks)
+            yield Segment(index, content.text, True, word_breaks=content.word_breaks, ocr_ranges=content.ocr_ranges)
     if adjacent:
         yield Segment(index, "".join(adjacent), False)
 
@@ -443,6 +465,7 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
         len(messages),
         MappingProxyType({i: p.image for i, p in enumerate(parts) if p.image is not None}),
         MappingProxyType({i: p.word_breaks for i, p in enumerate(parts) if p.word_breaks}),
+        MappingProxyType({i: p.ocr_ranges for i, p in enumerate(parts) if p.ocr_ranges}),
     )
     expanded: Final = [
         {**messages[p.index].model_dump(exclude={"content"}, exclude_none=True), "content": p.text} for p in parts

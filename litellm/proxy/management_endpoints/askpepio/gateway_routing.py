@@ -276,6 +276,10 @@ async def route_managed(
             if attempts.origin_mismatch.is_set():
                 raise HTTPException(403, "managed_backup_recipient_mismatch", headers=headers) from None
             if attempts.blocked.is_set():
+                from .gateway_runtime import DispatchAudit
+
+                if isinstance(attempts.persist, DispatchAudit) and attempts.persist.denied.is_set():
+                    raise HTTPException(403, "managed_policy_changed", headers=headers) from None
                 raise HTTPException(503, "managed_audit_unavailable", headers=headers) from None
             next_reason: Final = _retry_reason(error, attempts, index, reason)
             if next_reason is None or index + 1 >= len(steps):

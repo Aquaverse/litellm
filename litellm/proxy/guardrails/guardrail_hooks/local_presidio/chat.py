@@ -299,6 +299,16 @@ def _user_inputs(
     return MappingProxyType(dict(expanded_ranges())), selected, frozenset(chain.from_iterable(login_groups))
 
 
+def _ocr_ranges_after_cleanup(original: str, cleaned: str, ranges: InputRanges) -> InputRanges:
+    if original == cleaned or not ranges:
+        return ranges
+    # Embedded images follow the document text. Accept a shifted prefix only if the complete OCR suffix is intact.
+    shift: Final = len(original) - len(cleaned)
+    if shift > ranges[0][0] or not cleaned.endswith(original[ranges[0][0] :]):
+        raise HTTPException(422, "ambiguous_attachment")
+    return tuple((start - shift, end - shift) for start, end in ranges)
+
+
 def protect_chat(
     messages: tuple[Message, ...],
     tools: tuple[Tool, ...] | None,
@@ -311,6 +321,7 @@ def protect_chat(
     metadata: Mapping[str, object] | None = None,
     message_indexes: tuple[int, ...] = (),
     word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
+    ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
     image_positions: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
     visual_names: frozenset[int] = frozenset(),
@@ -422,6 +433,9 @@ def protect_chat(
         context=context,
         metadata=metadata,
         word_breaks=layout_breaks,
+        ocr_ranges={
+            i: _ocr_ranges_after_cleanup(messages[i].content, bodies[i][1], ranges) for i, ranges in ocr_ranges.items()
+        },
     )
     if protected.blocked:
         return protected, (), None

@@ -620,6 +620,109 @@ def test_pdf_page_with_no_readable_content_cannot_drop_order_updates(
         assert gateway_files.extract(file) == f"orders.pdf\n{first}\n\n{last}"
 
 
+def _scanned_document(monkeypatch: pytest.MonkeyPatch, kind: str, lines: tuple[str, ...]) -> GatewayFile:
+    import base64
+    import io
+    import zipfile
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    order: Final = "批次 B7，24 套"
+    png: Final = base64.b64decode(_picture_url().partition(",")[2])
+    scans: Final = iter(lines * 2)
+    engine: Final = gateway_files.LocalOCR(lambda _: (OcrLine(next(scans), ()),))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: engine)
+    if kind == "pdf":
+        pages: Final = tuple((png, order if i == 0 else "") for i in range(len(lines)))
+        monkeypatch.setattr(gateway_files, "render_pdf", lambda raw, limit: pages)
+        return GatewayFile(filename="orders.pdf", file_data=base64.b64encode(b"pdf").decode())
+    buf: Final = io.BytesIO(base64.b64decode(_docx_file("", (order,)).file_data))
+    with zipfile.ZipFile(buf, "a") as doc:
+        for index in range(len(lines)):
+            doc.writestr(f"word/media/note{index}.png", png)
+    return GatewayFile(filename="orders.docx", file_data=base64.b64encode(buf.getvalue()).decode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+@pytest.mark.parametrize("label", ["密 码", "API K E Y"])
+@pytest.mark.parametrize("mode", ["mask", "block"])
+async def test_scanned_document_credentials_match_preview_and_history(
+    monkeypatch: pytest.MonkeyPatch, kind: str, label: str, mode: str
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints.askpepio.gateway_api import Example, preview
+
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    file: Final = _scanned_document(monkeypatch, kind, (f"{label}：{value}",))
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"SECRET": mode}})
+
+    async def require(scope: str) -> None:
+        assert scope == "gateway.privacy.test"
+
+    async def query(sql: str, org: str, key: str) -> tuple[Mapping[str, object], ...]:
+        assert "AskPepio_GatewayRevision" in sql and (org, key) == ("org", "privacy")
+        return ({"version": 7, "payload": policy.model_dump()},)
+
+    store: Final = PrismaAskPepioStore(SimpleNamespace(db=SimpleNamespace(query_raw=query)))
+    result: Final = await preview(SimpleNamespace(org="org", require=require, store=store), Example(file=file))
+    turns: Final = [_docx_turn(file), {"role": "assistant", "content": "收到"}, {"role": "user", "content": "核对数量"}]
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": turns})
+    assert result["blocked"] == checked.protected.blocked == (mode == "block")
+    assert value not in str(result["texts"]) and value not in str(checked.protected.texts)
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    if mode == "block":
+        assert not result["texts"] and not checked.messages
+        return
+    for stage in (str(result["texts"]), str(_workflow_after_l4(checked))):
+        assert "批次 B7，24 套" in stage and "[REDACTED]" in stage and value not in stage
+
+
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+@pytest.mark.parametrize("lines", [("密", "码：订单 B7"), ("密 码\n\n批次 B7",), ("账号数量：24",)])
+def test_scanned_document_credentials_do_not_join_separate_pages_or_headers(
+    monkeypatch: pytest.MonkeyPatch, kind: str, lines: tuple[str, ...]
+) -> None:
+    file: Final = _scanned_document(monkeypatch, kind, lines)
+    checked: Final = _checked_wire(Privacy(scope="all"), {"model": "demo", "messages": [_docx_turn(file)]})
+    assert not checked.protected.blocked and not checked.protected.restore
+    visible: Final = str(checked.messages[0].content)
+    assert "批次 B7，24 套" in visible and all(line in visible for line in lines)
+
+
+@pytest.mark.parametrize("image_first", [True, False])
+def test_scanned_document_credentials_survive_same_name_and_text_with_different_sources(
+    monkeypatch: pytest.MonkeyPatch, image_first: bool
+) -> None:
+    import base64
+    import io
+    import zipfile
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import OcrLine
+    from litellm.proxy.management_endpoints.askpepio import gateway_files
+
+    label: Final = "密 码：synthetic-invalid-marker"
+    png: Final = base64.b64decode(_picture_url().partition(",")[2])
+
+    def document(*rows: tuple[str, ...]) -> GatewayFile:
+        buf: Final = io.BytesIO(base64.b64decode(_docx_file("", ("title",), *rows).file_data))
+        with zipfile.ZipFile(buf, "a") as doc:
+            doc.writestr("word/media/note.png", png)
+        return GatewayFile(filename="orders.docx", file_data=base64.b64encode(buf.getvalue()).decode())
+
+    images: Final = (f"{label}\nfooter", "footer")
+    scans: Final = iter(images if image_first else images[::-1])
+    engine: Final = gateway_files.LocalOCR(lambda _: (OcrLine(next(scans), ()),))
+    monkeypatch.setattr(gateway_files, "local_ocr", lambda: engine)
+    files: Final = (document(), document((label,)))
+    parts: Final = [{"type": "file", "file": f.model_dump()} for f in (files if image_first else files[::-1])]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    checked: Final = _checked_wire(Privacy(scope="all"), body)
+    assert checked.protected.blocked and not checked.messages and not checked.protected.restore
+
+
 def test_pdf_page_with_text_layer_remains_readable_when_ocr_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     import base64
 
@@ -3584,6 +3687,58 @@ def _credential_messages(via: str, text: str) -> list[dict[str, object]]:
         {"role": "tool", "tool_call_id": "one", "content": text if via == "result" else "收到。"},
         question,
     ]
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["Bearer\u2009", "API\u2007Key：\u2009", "API  Key: ", "password：\u00a0", "access token:\u3000"],
+    ids=["thin", "figure", "repeated", "nbsp", "wide"],
+)
+@pytest.mark.parametrize("via", ["body", "history", "arguments", "result", "docx"])
+@pytest.mark.parametrize("mode", ["mask", "block"])
+def test_horizontal_credential_spacing_preserves_compulsory_protection(label: str, via: str, mode: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.protocol_adapter import redact_and_verify_l4_secrets
+
+    value: Final = "-".join(("synthetic", "invalid", "marker"))
+    text: Final = f"标记{label}{value}；状态待部署，45 分钟"
+    messages: Final = (
+        [_docx_turn(_docx_file("<w:tab/>", (text,)))] if via == "docx" else _credential_messages(via, text)
+    )
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {"SECRET": mode}})
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": messages})
+    protected: Final = checked.protected
+    assert not protected.restore and not protected.tool_restore
+    assert value not in str((protected.texts, protected.notice, protected.hits))
+    assert value not in str(mask_spend_texts((text, f"回显：{value}。"), policy, gateway_detector()))
+    if mode == "block":
+        assert protected.blocked and not checked.messages
+        return
+    assert not protected.blocked and "[REDACTED]" in str(protected.texts)
+    outbound: Final = [msg.model_dump(mode="json", exclude_none=True) for msg in checked.messages]
+    redact_and_verify_l4_secrets({"messages": outbound}, LocalPresidioConfig(), call_type="acompletion")
+    assert value not in str(outbound) and "待部署" in str(outbound) and "45 分钟" in str(outbound)
+
+
+@pytest.mark.parametrize("text", ["Bearer\n库存记录", "API\nKey: Batch-B7", "token 数量：2400", "账号数量：24"])
+def test_horizontal_credential_spacing_does_not_join_business_rows(text: str) -> None:
+    protected: Final = protect((("body", text),), Privacy(scope="all"), Preferences())
+    assert not protected.blocked and protected.texts == (text,) and not protected.restore
+
+
+@pytest.mark.parametrize("space", ["\u00a0", "\u3000"])
+def test_horizontal_credential_spacing_distinguishes_workflow_and_login(space: str) -> None:
+    value: Final = "Sample-OPS-42"
+    record: Final = f"Account={space}{value}；Status=待复核"
+    policy: Final = Privacy(scope="all")
+    checked: Final = _checked_wire(policy, {"model": "demo", "messages": _credential_messages("body", record)})
+    assert tuple(checked.protected.restore.values()) == (value,)
+    alias: Final = next(iter(checked.protected.restore))
+    assert _workflow_after_l4(checked) == (f"业务账号标识={space}{alias}；Status=待复核",)
+    login: Final = _credential_messages("body", f"登录账号：{space}{value}")
+    denied: Final = _checked_wire(policy, {"model": "demo", "messages": login})
+    assert denied.protected.blocked and not denied.messages and not denied.protected.restore
 
 
 @pytest.mark.asyncio

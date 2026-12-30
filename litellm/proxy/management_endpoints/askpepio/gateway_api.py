@@ -272,6 +272,7 @@ async def preview(admin: _Admin, body: Example) -> _Result:
         Privacy.model_validate(setting.payload).for_member(body.member_id),
         body.preferences,
         word_breaks={1: attachment.word_breaks} if attachment.word_breaks else {},
+        ocr_ranges={1: attachment.ocr_ranges} if attachment.ocr_ranges else {},
     )
     return {"version": setting.version, "blocked": result.blocked, "texts": result.texts, "hits": result.hits[:200]}
 

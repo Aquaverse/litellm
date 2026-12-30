@@ -161,8 +161,8 @@ PHONE_PATTERN: Final = PatternSpec(
     score=1.0,
 )
 # A copied address can wrap once after @. Never join blank lines or separate input fields.
-_HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-_EMAIL_FOLD: Final = rf"{_HSPACE}*{LINE_BREAK_RE.pattern}{_HSPACE}*"
+HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_EMAIL_FOLD: Final = rf"{HSPACE}*{LINE_BREAK_RE.pattern}{HSPACE}*"
 # A dotted mailbox on the next line would otherwise be retained as the previous address's domain.
 _NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}@(?:{_EMAIL_FOLD})?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
 EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
@@ -242,7 +242,7 @@ _TOKEN_FIELD: Final = (
 _ZH_OTP_FIELD: Final = r"(?:短信|手机|登录|支付|一次性)?(?:验证码|动态码|动态口令)"
 _OTP_FIELD: Final = r"otp|one[ _-]?time[ _-]?password|verification[ _-]?code"
 # Copied headers may contain nonbreaking or ideographic spaces. Never join neighboring lines.
-_KEY_SPACE: Final = r"[ \t\u00a0\u202f\u3000]"
+_KEY_JOIN: Final = rf"(?:{HSPACE}+|[_-])?"
 _CREDENTIAL_FIELDS: Final = (
     (
         "LOGIN_ACCOUNT",
@@ -258,7 +258,7 @@ _CREDENTIAL_FIELDS: Final = (
     ),
     (
         "API_KEY",
-        rf"密钥|{_ENV_PREFIX}(?:api(?:{_KEY_SPACE}|[_-])?key|access[ _-]?key|client[ _-]?secret)",
+        rf"密钥|{_ENV_PREFIX}(?:(?:api|access){_KEY_JOIN}key|client{_KEY_JOIN}secret)",
         ("密钥", "api", "access", "client"),
     ),
     ("SECRET", rf"(?<![?&#])(?:{_TOKEN_FIELD})", ("token", "secret", "令牌")),
@@ -272,10 +272,9 @@ CREDENTIAL_FIELD_RE: Final = re.compile(
 
 
 def _credential_value(kind: str) -> str:
-    gap: Final = _KEY_SPACE if kind == "API_KEY" else r"[ \t]"
     separator: Final = "[:：=＝]" if kind == "API_KEY" else "[:：=]"
     return (
-        rf"""["']?{gap}*(?:{separator}|(?:是(?!否|什么)|为)(?:{gap}*[:：])?){gap}*"""
+        rf"""["']?{HSPACE}*(?:{separator}|(?:是(?!否|什么)|为)(?:{HSPACE}*[:：])?){HSPACE}*"""
         r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|[^\s,，;；。'"“]+)"""
     )
 
@@ -345,7 +344,7 @@ _SECRET_RULES: Final[tuple[_SecretRule, ...]] = (
     # Han prose can touch the scheme directly. Both sides are word characters in Unicode.
     _SecretRule(
         "SECRET",
-        re.compile(rf"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer{_KEY_SPACE}+([A-Za-z0-9._~+/=-]{{8,}})"),
+        re.compile(rf"(?i)(?:\b|(?<=[\u3400-\u4dbf\u4e00-\u9fff]))Bearer{HSPACE}+([A-Za-z0-9._~+/=-]{{8,}})"),
         1,
         ("bearer",),
     ),

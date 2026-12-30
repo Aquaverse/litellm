@@ -52,6 +52,7 @@ class ScanContext:
     acknowledgements: frozenset[int] = frozenset()
     blocked_pages: tuple[Category, ...] = ()
     ocr_fields: range = range(0)
+    ocr_ranges: Mapping[int, InputRanges] = field(default_factory=dict[int, InputRanges])
     unreadable_image: bool = False
     login_fields: frozenset[int] = frozenset()
 

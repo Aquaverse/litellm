@@ -65,6 +65,7 @@ from .recognizers import (
     CN_ID_PATTERN,
     CN_MOBILE_RE,
     EMAIL_AT,
+    HSPACE,
     LINE_BREAK_RE,
     USERNAME_FIELD,
     PiiDetector,
@@ -540,16 +541,17 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
 # Only a structured workflow record qualifies for reversible protection. Keep the
 # original credential scan intact so the value is still isolated from remote NER.
 _WORKFLOW_ID: Final = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}-[A-Z]{2,12}-[0-9]{1,12}")
-_WORKFLOW_LABEL: Final = re.compile(r"(?i:Account)(?=[ \t]*=[ \t]*\Z)")
+_WORKFLOW_LABEL: Final = re.compile(rf"(?i:Account)(?={HSPACE}*={HSPACE}*\Z)")
 _WORKFLOW_ACCOUNT: Final = re.compile(
-    rf"(?:^|[：:；;。]|{LINE_BREAK_RE.pattern})[ \t]*(?i:Account)[ \t]*=[ \t]*"
+    rf"(?:^|[：:；;。]|{LINE_BREAK_RE.pattern}){HSPACE}*(?i:Account){HSPACE}*={HSPACE}*"
     rf"(?P<account>{_WORKFLOW_ID.pattern})"
-    rf"[ \t]*[;；][ \t]*(?:{LINE_BREAK_RE.pattern}[ \t]*)?(?i:Status)[ \t]*=[ \t]*{WORKFLOW_STATUS}",
+    rf"{HSPACE}*[;；]{HSPACE}*(?:{LINE_BREAK_RE.pattern}{HSPACE}*)?"
+    rf"(?i:Status){HSPACE}*={HSPACE}*{WORKFLOW_STATUS}",
 )
 _AUTH_CONTEXT: Final = re.compile(
     r"登录|登陆|认证|凭据|密码|口令|验证码|密钥|log[ _-]?in|sign[ _-]?in|password|credential|"
-    r"auth(?!or[ \t]*[:：=])|token|username|"
-    rf"(?:{USERNAME_FIELD})(?=[ \t]*(?:[:：=是为]|{LINE_BREAK_RE.pattern}|$))",
+    rf"auth(?!or{HSPACE}*[:：=])|token|username|"
+    rf"(?:{USERNAME_FIELD})(?={HSPACE}*(?:[:：=是为]|{LINE_BREAK_RE.pattern}|$))",
     re.I,
 )
 
@@ -1168,6 +1170,19 @@ def _credential_echoes(
     return {text: (*items, *echoes(text, items)) if text in enabled else items for text, items in candidates.items()}
 
 
+def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntity, ...]:
+    if not ranges:
+        return tuple(iter_execution_secret_candidates(text))
+
+    def detected() -> Iterator[DetectedEntity]:
+        yield from iter_execution_secret_candidates(text)
+        for start, end in ranges:
+            for item in ocr_credentials(text[start:end]):
+                yield replace(item, start=start + item.start, end=start + item.end)
+
+    return tuple(dict.fromkeys(detected()))
+
+
 def _scan_fields(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1188,8 +1203,12 @@ def _scan_fields(
     terms: Final = {enabled: _terms(policy, enabled) for enabled in frozenset(flag for _, flag, _ in keys)}
     always_scan: Final = blocking or any(policy.mode(kind) == "block" for kind in _MASK_ONLY)
     ocr_texts: Final = frozenset(parts[i][1] for i in context.ocr_fields)
+    document_ocr: Final[dict[str, InputRanges]] = {}  # mutable-ok: collect every layout before caching by text
+    for i, windows in context.ocr_ranges.items():
+        content = parts[i][1]
+        document_ocr[content] = tuple(dict.fromkeys((*document_ocr.get(content, ()), *windows)))
     candidates: Final = {
-        text: ocr_credentials(text) if text in ocr_texts else tuple(iter_execution_secret_candidates(text))
+        text: ocr_credentials(text) if text in ocr_texts else _document_credentials(text, document_ocr.get(text, ()))
         for text in dict.fromkeys(text for text, enabled, _ in keys if enabled or always_scan)
     }
     secrets: Final = (
@@ -1857,11 +1876,13 @@ def protect(
     context: ScanContext | None = None,
     metadata: Mapping[str, object] | None = None,
     word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
+    ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
     tier: Final = managed_tier(cfg, metadata)
-    scan: Final = context or ScanContext()
+    base: Final = context or ScanContext()
+    scan: Final = replace(base, ocr_ranges=ocr_ranges) if ocr_ranges else base
     with remote_analysis_budget(cfg):
         spans: Final = _scan_with_files(
             parts,
