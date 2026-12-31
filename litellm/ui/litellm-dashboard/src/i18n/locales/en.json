@@ -16187,6 +16187,19 @@
       "content": {
         "errorFallback": "An error occurred",
         "requestFailed": "Request Failed",
+        "requestBlocked": "Request blocked by a guardrail",
+        "credentialBlock": {
+          "title": "Blocked by PII protection",
+          "description": "The attachment contains sensitive credentials. Remove or mask them before retrying.",
+          "method": "Detection method",
+          "ocr": "Local OCR",
+          "attachmentCheck": "Local attachment check",
+          "category": "Credential type",
+          "generic": "Sensitive credentials",
+          "finalModel": "Final model",
+          "notCalled": "Not called",
+          "hiddenRequest": "The original request is hidden because it contains sensitive credentials."
+        },
         "requestDetails": "Request Details",
         "model": "Model",
         "provider": "Provider",
@@ -16398,6 +16411,46 @@
           "costEstimated": "Estimated guardrail cost (reported only; not counted against spend or budgets)",
           "cost": "Guardrail cost",
           "maskedEntities": "Masked Entities"
+        },
+        "comparison": {
+          "open": "Compare images (contains personal data)",
+          "openBlocked": "View blocked image (contains personal data)",
+          "blocked": "Blocked image before redaction",
+          "close": "Hide images",
+          "loading": "Loading images…",
+          "original": "Original",
+          "processed": "Processed",
+          "unavailable": "Images have expired or are unavailable.",
+          "denied": "Only proxy administrators can view these images."
+        },
+        "deletePreview": {
+          "text": "Delete original text",
+          "images": "Delete saved images",
+          "confirm": {
+            "text": "Permanently delete the original text? The log entry will remain.",
+            "images": "Permanently delete all saved images for this preview? The log entry will remain."
+          },
+          "cancel": "Cancel",
+          "remove": "Delete permanently",
+          "done": "Saved content deleted.",
+          "failed": "Could not delete the saved content. It may have already expired."
+        },
+        "originalText": {
+          "show": "View original text (sensitive)",
+          "hide": "Hide original text",
+          "loading": "Loading original text…",
+          "unavailable": "Original text has expired or is unavailable.",
+          "denied": "Only proxy administrators can view the original text."
+        },
+        "detector": {
+          "vision": "Vision model",
+          "calls": "Calls",
+          "failures": "Failed calls",
+          "cacheHits": "Cache hits",
+          "latency": "Cumulative latency (ms)",
+          "promptTokens": "Input tokens",
+          "completionTokens": "Output tokens",
+          "totalTokens": "Total tokens"
         },
         "classification": {
           "title": "Classification",
@@ -16711,7 +16764,7 @@
         "search": "Search",
         "statusOptions": {
           "success": "Success",
-          "failure": "Failure"
+          "failure": "Failure or blocked"
         },
         "cacheOptions": {
           "hit": "Cache Hit",
@@ -16770,6 +16823,7 @@
         "batchSucceeded": "{{successful}}/{{total}} succeeded",
         "batchFailed": "{{failed}} of {{total}} batch requests failed",
         "success": "Success",
+        "blocked": "Blocked",
         "failure": "Failure",
         "sessionId": "Session ID",
         "requestId": "Request ID",

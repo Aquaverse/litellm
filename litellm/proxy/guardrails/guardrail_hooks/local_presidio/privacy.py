@@ -74,8 +74,8 @@ from .recognizers import (
     detect_language,
     is_non_entity_label,
     iter_execution_secret_candidates,
-    qwen_route,
     remote_analysis_budget,
+    text_route,
 )
 from .reply_fields import WORKFLOW_STATUS, ReplyFields, batch_fields, contact_fields, requested_fields
 from .restorer import stream_restorer
@@ -360,18 +360,22 @@ class Protection:
 
 
 @lru_cache(maxsize=1)
-def _default_detector() -> PiiDetector:
-    return PiiDetector(LocalPresidioConfig.from_env())
+def _default_guardrail() -> LocalPresidioGuardrail:
+    return LocalPresidioGuardrail()
 
 
-def gateway_detector() -> PiiDetector:
+def gateway_guardrail() -> LocalPresidioGuardrail:
     callbacks: Final = litellm.logging_callback_manager.get_custom_loggers_for_type(LocalPresidioGuardrail)
     configured: Final = tuple(c for c in callbacks if isinstance(c, LocalPresidioGuardrail))
     # default_on controls hook scheduling. Explicit admission must still use the configured guardrail.
     active: Final = tuple(c for c in configured if c.default_on) or configured
     if len(active) > 1:
         raise HTTPException(503, "ambiguous_privacy_detector")
-    return active[0].managed_detector if active else _default_detector()
+    return active[0] if active else _default_guardrail()
+
+
+def gateway_detector() -> PiiDetector:
+    return gateway_guardrail().managed_detector
 
 
 def _card_spans(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
@@ -751,7 +755,7 @@ def _remote_history(
     detector: PiiDetector, session: ManagedSession | None, tier: EffectiveRequestPolicy
 ) -> AnalysisCache | None:
     config: Final = detector.config
-    if not config.remote_analyzer_url:
+    if not config.remote_analyzer_url and not config.text_llm:
         return None
     enforce_local_only_boundaries(
         {}, config, local_only=config.local_only or tier.local_only, has_external_model_provider=False
@@ -809,7 +813,7 @@ def _analyze_fields(
     pack: Final = detector.config.remote_analyzer_url and optional
     separate: Final = frozenset(texts(context.dialogue, exclude=True))
     dialogue: Final = (
-        {text: sample for text, sample in needed.items() if text not in separate and not qwen_route(sample)}
+        {text: sample for text, sample in needed.items() if text not in separate and not text_route(sample)}
         if pack and body_enabled and context.instructions
         else {}
     )
@@ -826,7 +830,7 @@ def _analyze_fields(
             for text, sample in needed.items()
             if history
             and text not in prepared
-            and not qwen_route(sample)
+            and not text_route(sample)
             and len(sample) <= detector.config.remote_analyzer_chunk_chars
         }
         hits: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
@@ -1681,7 +1685,7 @@ def mask_spend_texts(texts: tuple[str, ...], policy: Privacy, detector: PiiDetec
         identifiers=policy.identifiers,
     )
     checked: Final = protect(
-        tuple(("body", text) for text in texts), masking, Preferences(), detector=detector, allow_qwen=False
+        tuple(("body", text) for text in texts), masking, Preferences(), detector=detector, allow_text_llm=False
     )
     if checked.blocked or not checked.allow_message_logging:
         return ()
@@ -1926,7 +1930,7 @@ def protect(
     metadata: Mapping[str, object] | None = None,
     word_breaks: Mapping[int, frozenset[int]] = MappingProxyType({}),
     ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
-    allow_qwen: bool = True,
+    allow_text_llm: bool = True,
 ) -> Protection:
     analyzer: Final = detector or gateway_detector()
     cfg: Final = analyzer.config
@@ -1939,8 +1943,8 @@ def protect(
         local_only=policy_tier.local_only or limits.local_only,
         no_retention=policy_tier.no_retention or limits.no_retention,
     )
-    endpoint: Final = text_endpoint(cfg, limits, tier) if allow_qwen else None
-    with remote_analysis_budget(cfg, qwen=endpoint):
+    endpoint: Final = text_endpoint(cfg, limits, tier) if allow_text_llm else None
+    with remote_analysis_budget(cfg, endpoint=endpoint):
         spans: Final = _scan_with_files(
             parts,
             policy,

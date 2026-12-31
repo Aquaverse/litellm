@@ -16,7 +16,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from enum import Enum
 from functools import cache
@@ -41,9 +41,11 @@ from .config import (
     DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
     DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
     DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
-    AttachmentVision,
     LocalPresidioConfig,
+    TextEndpoint,
+    TextLLM,
 )
+from .detector_metrics import cache_hit, detector_call
 from .errors import DetectorExecutionError
 from .input_sources import InputRanges, without_ranges
 from .lexicons import (
@@ -1265,23 +1267,50 @@ _CHUNK_BREAK_CHARS: Final = " \t。！？.!?;；,，"
 class _RemoteBudget:
     deadline: float
     cancelled: threading.Event
-    qwen: AttachmentVision | None
+    endpoint: TextEndpoint | None
     threshold: int
 
 
 _REMOTE_BUDGET: Final[ContextVar[_RemoteBudget | None]] = ContextVar("presidio_remote_budget", default=None)
 
 
-def qwen_route(text: str) -> AttachmentVision | None:
+@dataclass(frozen=True, slots=True)
+class TextLLMAdapter:
+    endpoint: TextEndpoint
+    deadline: float
+    cancelled: threading.Event
+
+    def analyze(self, text: str, entities: Sequence[str], analysis: OnnxAnalysis | None) -> tuple[DetectedEntity, ...]:
+        if analysis is not None and analysis.cached is not None:
+            return analysis.cached
+        excluded: Final = analysis.excluded if analysis else ()
+        secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
+        intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
+        sample: Final = _masked_intervals(text, intervals)
+        rows: Final = analyze_text(
+            sample, self.endpoint, entities, analysis.chunks if analysis else None, self.deadline, self.cancelled
+        )
+        if analysis is not None:
+            analysis.record(rows)
+        return rows
+
+
+def text_route(text: str) -> TextLLMAdapter | None:
     budget: Final = _REMOTE_BUDGET.get()
-    return budget.qwen if budget and budget.qwen and needs_qwen(text, budget.threshold) else None
+    if not budget or not budget.endpoint:
+        return None
+    endpoint: Final = budget.endpoint
+    selected: Final = (
+        len(text) >= endpoint.min_chars if isinstance(endpoint, TextLLM) else needs_qwen(text, budget.threshold)
+    )
+    return TextLLMAdapter(endpoint, budget.deadline, budget.cancelled) if selected else None
 
 
 @contextmanager
 def remote_analysis_budget(
-    config: LocalPresidioConfig, *, qwen: AttachmentVision | None = None
+    config: LocalPresidioConfig, *, endpoint: TextEndpoint | None = None
 ) -> Generator[None, None, None]:
-    if not config.remote_analyzer_url:
+    if not config.remote_analyzer_url and not endpoint:
         yield
         return
     outer: Final = _REMOTE_BUDGET.get()
@@ -1289,7 +1318,7 @@ def remote_analysis_budget(
     budget: Final = _RemoteBudget(
         min(outer.deadline, limit) if outer else limit,
         outer.cancelled if outer else threading.Event(),
-        qwen,
+        endpoint,
         config.qwen_text_min_chars,
     )
     token: Final = _REMOTE_BUDGET.set(budget)
@@ -1677,19 +1706,22 @@ class RemotePresidioOnnxAnalyzer:
                 raise _RemoteAnalysisCancelled()
             is_last = (attempt + 1) >= total_attempts
             try:
-                resp = self._client.client.post(
-                    self._endpoint,
-                    json=payload,
-                    headers=headers,
-                    timeout=min(self._timeout, self._remaining(deadline)),
-                    follow_redirects=False,
-                )
-                self._remaining(deadline)
-                _RemoteAnalysisRejected.check(resp)
-                if resp.status_code in _REMOTE_TRANSIENT_STATUS_CODES and not is_last:
-                    continue
-                resp.raise_for_status()
-                return _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
+                timeout = min(self._timeout, self._remaining(deadline))
+                with detector_call("onnx") as call:
+                    resp = self._client.client.post(
+                        self._endpoint,
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout,
+                        follow_redirects=False,
+                    )
+                    self._remaining(deadline)
+                    _RemoteAnalysisRejected.check(resp)
+                    if resp.status_code in _REMOTE_TRANSIENT_STATUS_CODES and not is_last:
+                        call.failed = True
+                        continue
+                    resp.raise_for_status()
+                    return _REMOTE_ANALYZE_ADAPTER.validate_json(resp.content)
             except _RemoteAnalysisRejected:
                 raise
             except (httpx.TimeoutException, LiteLLMTimeout) as exc:
@@ -1774,7 +1806,7 @@ class RemotePresidioOnnxAnalyzer:
                     self._inflight_sem.release()
                     break
                 try:
-                    task = self._pool.submit(fetch, chunk)
+                    task = self._pool.submit(copy_context().run, fetch, chunk)
                 except BaseException:
                     self._inflight_sem.release()
                     raise
@@ -1828,6 +1860,7 @@ class RemotePresidioOnnxAnalyzer:
         def load(chunk: _PackedChunk, key: str) -> Sequence[_RemoteAnalyzeRow | DetectedEntity]:
             cached: Final = history.load_chunk(key) if history else None
             if cached is not None:
+                cache_hit("onnx")
                 return cached
             rows: Final = self._post_chunk(
                 chunk_text=chunk.text,
@@ -1899,6 +1932,7 @@ class RemotePresidioOnnxAnalyzer:
                     len(chunk.slices) == 1 or all(_within_slice(r, chunk.slices) for r in cached)
                 ):
                     validate(chunk, cached)
+                    cache_hit("onnx")
                     ready[identity(chunk)] = cached
                 else:
                     pending.setdefault(identity(chunk), chunk)
@@ -1975,18 +2009,6 @@ class RemotePresidioOnnxAnalyzer:
         self._remaining(deadline)
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
-        if not packed and outer and (endpoint := qwen_route(text)):
-            excluded: Final = analysis.excluded if analysis else ()
-            secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
-            intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
-            sample: Final = _masked_intervals(text, intervals)
-            rows: Final = analyze_text(
-                sample, endpoint, entities, analysis.chunks if analysis else None, outer.deadline, cancelled
-            )
-            self._remaining(deadline)
-            if analysis is not None:
-                analysis.record(rows)
-            return rows
         if self._allow_fallback and self._fallback is not None and self._clock() < self._fallback_until:
             return self._analyze_with_fallback(
                 text=text,
@@ -2118,7 +2140,7 @@ def _phone_candidates(text: str, *, is_remote: bool) -> Iterator[DetectedEntity]
 def _local_contact_candidates(
     text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool, signals: frozenset[_Signal]
 ) -> Iterator[DetectedEntity]:
-    if cfg.qwen_text_enabled and "DATE_OF_BIRTH" in cfg.entities:
+    if (cfg.qwen_text_enabled or cfg.text_llm) and "DATE_OF_BIRTH" in cfg.entities:
         yield from labeled_birthdates(text)
     if _Signal.IDENTIFIER in signals:
         yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
@@ -2142,7 +2164,7 @@ def _local_contact_candidates(
 
 
 def _analyze_pass(
-    engine: AnalyzerProtocol,
+    engine: AnalyzerProtocol | TextLLMAdapter,
     text: str,
     language: str,
     entities: list[str],  # mutable-ok: AnalyzerProtocol signature requires list[str]
@@ -2150,6 +2172,8 @@ def _analyze_pass(
     fallback: Sequence[int],
 ) -> Sequence[RecognizerResultProtocol]:
     try:
+        if isinstance(engine, TextLLMAdapter):
+            return engine.analyze(text, entities, analysis)
         if type(engine) is RegexFallbackAnalyzer:
             return engine.analyze_candidates(text, 0.35, entities, fallback)
         if isinstance(engine, RemotePresidioOnnxAnalyzer):
@@ -2463,7 +2487,7 @@ class PiiDetector:
     def detect_pii_spans(
         self, text: str, *, analysis: OnnxAnalysis | None = None, use_local_cache: bool = True
     ) -> tuple[str, tuple[SpanTuple, ...], bool]:
-        if analysis is not None or not use_local_cache:
+        if analysis is not None or not use_local_cache or text_route(text):
             language, detected = self._detect(text, analysis)
             return language, detected, analysis is not None and analysis.cached is not None
         cfg: Final = self._config
@@ -2508,7 +2532,7 @@ class PiiDetector:
         self, text: str, analysis: OnnxAnalysis | None, *, managed: bool = False
     ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
-        engine: Final = self._get_analyzer()
+        engine: Final = text_route(text) or self._get_analyzer()
         detected_lang, german_doc, addresses, credentials, signal_ids, fallback = _scanner().scan(
             text, address_index() if cfg.detect_address else None, type(engine) is RegexFallbackAnalyzer
         )
@@ -2519,13 +2543,11 @@ class PiiDetector:
         run_en_second: Final = (
             cfg.mixed_script_analysis and primary_lang == "zh" and bool(LATIN_NAMEISH_RE.search(text))
         )
+        is_remote_engine: Final = isinstance(engine, (RemotePresidioOnnxAnalyzer, TextLLMAdapter))
         analyzer_langs: Final = (
-            ("auto",)
-            if isinstance(engine, RemotePresidioOnnxAnalyzer)
-            else ((primary_lang, "en") if run_en_second else (primary_lang,))
+            ("auto",) if is_remote_engine else ((primary_lang, "en") if run_en_second else (primary_lang,))
         )
         collected: Final[list[RecognizerResultProtocol]] = []  # mutable-ok: accumulates analyzer passes
-        is_remote_engine: Final = isinstance(engine, RemotePresidioOnnxAnalyzer)
         onnx: Final = (analysis or OnnxAnalysis()) if is_remote_engine else None
         collected.extend(
             _local_contact_candidates(text, cfg, name_lines=managed, is_remote=is_remote_engine, signals=signals)

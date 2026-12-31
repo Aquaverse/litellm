@@ -1,10 +1,11 @@
 import { copyToClipboard } from "@/utils/dataUtils";
 import { useState } from "react";
-import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, Info } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, Info, ShieldAlert } from "lucide-react";
 import { useRequestLogTimeZone } from "../request/RequestLogTimeZone";
 import moment from "moment";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
+import { Alert, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,6 +17,8 @@ import { LogEntry } from "../types";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { PROMPT_CACHE_CREATION_TOOLTIP, PROMPT_CACHE_READ_TOOLTIP } from "@/utils/promptCacheUsage";
 import GuardrailViewer from "./sections/GuardrailViewer/GuardrailViewer";
+import ImageComparison from "./sections/GuardrailViewer/ImageComparison";
+import { OriginalTextForLog } from "./sections/GuardrailViewer/OriginalTextPreview";
 import EvalViewer from "./sections/EvalViewer/EvalViewer";
 import {
   getBatchIdFromRequestId,
@@ -37,6 +40,8 @@ import {
   formatData,
   checkHasMessages,
   checkHasResponse,
+  getRequestOutcome,
+  type CredentialBlock,
   normalizeGuardrailEntries,
   calculateTotalMaskedEntities,
   getGuardrailLabel,
@@ -72,12 +77,18 @@ export function LogDetailContent({
   const { t } = useTranslation();
   const metadata = logEntry.metadata || {};
   const podRouting = metadata.kubernetes_pod_routing;
-  const hasError = metadata.status === "failure";
+  const { status, credentialBlock } = getRequestOutcome(logEntry);
+  const hasError = status !== "success";
   const errorInfo = hasError ? metadata.error_information : null;
+  const blocked = status === "blocked";
+  const alertTone = blocked ? "text-warning" : "text-destructive";
+  const alertTitle = blocked ? "logs.detail.content.requestBlocked" : "logs.detail.content.requestFailed";
   const isClassifier =
     metadata.internal_call_origin === AUTOROUTER_CLASSIFIER_ORIGIN &&
     ["completion", "acompletion", "responses", "aresponses"].includes(logEntry.call_type);
-  const rawRequest = formatData(logEntry.proxy_server_request || logEntry.messages);
+  const rawRequest = credentialBlock
+    ? { message: t("logs.detail.content.credentialBlock.hiddenRequest") }
+    : formatData(logEntry.proxy_server_request || logEntry.messages);
   const hasClassifierAudit =
     isClassifier && (rawRequest?.classifier_input != null || rawRequest?.originating_request_masked != null);
 
@@ -87,8 +98,7 @@ export function LogDetailContent({
   const missingData = !hasMessages && !hasResponse && !hasError && !isLoadingDetails;
 
   // Guardrail data
-  const guardrailInfo = metadata?.guardrail_information;
-  const guardrailEntries = normalizeGuardrailEntries(guardrailInfo);
+  const guardrailEntries = normalizeGuardrailEntries(metadata.guardrail_information);
   const hasGuardrailData = guardrailEntries.length > 0;
   const totalMaskedEntities = calculateTotalMaskedEntities(guardrailEntries);
   const primaryGuardrailLabel = getGuardrailLabel(guardrailEntries, t);
@@ -121,18 +131,16 @@ export function LogDetailContent({
   return (
     <div className="px-6 pt-6">
       {/* Error Alert */}
-      {hasError && errorInfo && (
-        <div
-          role="alert"
-          className="mb-6 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm"
-        >
-          <CircleAlert className="size-4 shrink-0 text-destructive" />
-          <div>
-            <div className="font-medium text-destructive">{t("logs.detail.content.requestFailed")}</div>
-            <ErrorDescription errorInfo={errorInfo} />
-          </div>
-        </div>
+      {credentialBlock && <CredentialBlockAlert block={credentialBlock} />}
+      {!credentialBlock && errorInfo && (
+        <Alert className={`mb-6 border-current/30 bg-current/5 ${alertTone}`}>
+          <CircleAlert />
+          <AlertTitle>{t(alertTitle)}</AlertTitle>
+          <ErrorDescription errorInfo={errorInfo} />
+        </Alert>
       )}
+
+      <OriginalTextForLog entries={guardrailEntries} />
 
       {/* Tags */}
       {logEntry.request_tags && Object.keys(logEntry.request_tags).length > 0 && (
@@ -250,7 +258,8 @@ export function LogDetailContent({
       {hasGuardrailData && (
         <div id="guardrail-section">
           <GuardrailViewer
-            data={guardrailInfo}
+            data={metadata.guardrail_information}
+            previewedImageId={credentialBlock?.imageId}
             accessToken={accessToken ?? null}
             logEntry={{
               request_id: logEntry.request_id,
@@ -329,10 +338,42 @@ function CopyButton({
   );
 }
 
+function CredentialBlockAlert({ block }: { block: CredentialBlock }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="alert"
+      className="mb-6 flex items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/5 p-4 text-sm"
+    >
+      <ShieldAlert className="size-5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden />
+      <div className="min-w-0 space-y-2">
+        <div className="font-semibold text-amber-800 dark:text-amber-300">
+          {t("logs.detail.content.credentialBlock.title")}
+        </div>
+        <p>{t("logs.detail.content.credentialBlock.description")}</p>
+        <div className="flex flex-wrap gap-x-6 gap-y-1">
+          <DescriptionItem label={t("logs.detail.content.credentialBlock.method")}>
+            {block.localOcr
+              ? t("logs.detail.content.credentialBlock.ocr")
+              : t("logs.detail.content.credentialBlock.attachmentCheck")}
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.content.credentialBlock.category")}>
+            {block.categories.join(", ") || t("logs.detail.content.credentialBlock.generic")}
+          </DescriptionItem>
+          <DescriptionItem label={t("logs.detail.content.credentialBlock.finalModel")}>
+            {t("logs.detail.content.credentialBlock.notCalled")}
+          </DescriptionItem>
+        </div>
+        {block.imageId && <ImageComparison key={block.imageId} identifier={block.imageId} blocked />}
+      </div>
+    </div>
+  );
+}
+
 function ErrorDescription({ errorInfo }: { errorInfo: any }) {
   const { t } = useTranslation();
   return (
-    <div>
+    <div className="text-foreground">
       {errorInfo.error_code && (
         <div>
           <span className="font-semibold">{t("logs.detail.content.errorCode")}</span> {errorInfo.error_code}

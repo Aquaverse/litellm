@@ -15,12 +15,12 @@ from fastapi import HTTPException
 from openai import DefaultHttpxClient
 from pydantic import BaseModel, ConfigDict, Field
 
-from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 
-from .config import AttachmentVision, LocalPresidioConfig
+from .config import AttachmentVision, LocalPresidioConfig, TextEndpoint, TextLLM
+from .detector_metrics import capture_credential_block, capture_image, capture_rejection, detector_call
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
-from .qwen_text import QwenResult, qwen_slots
+from .qwen_text import DetectorResult, qwen_slots
 from .recipient_policy import RequestPrivacyConstraints
 from .recognizers import find_execution_secrets, iter_execution_secret_candidates
 from .tiered_policy import EffectiveRequestPolicy
@@ -138,10 +138,14 @@ def is_ocr_footer(text: str, address_end: int, candidate_end: int) -> bool:
     return footer is not None and address_end < candidate_end <= footer.end()
 
 
-def _check_credentials(text: str, record: RecordCredential | None) -> None:
-    for hit in sorted(ocr_credentials(text), key=lambda item: item.start):
-        if record is None:
+def _check_credentials(text: str, record: RecordCredential | None, *, method: str = "local_ocr") -> None:
+    hits: Final = sorted(ocr_credentials(text), key=lambda item: item.start)
+    if record is None:
+        if hits:
+            capture_credential_block(tuple(dict.fromkeys(hit.entity_type for hit in hits)), method)
             raise HTTPException(422, "attachment_credential")
+        return
+    for hit in hits:
         record(hit.entity_type)
 
 
@@ -169,12 +173,18 @@ def check_target(model: object) -> None:
         raise HTTPException(422, "target_does_not_support_images")
 
 
-def restrict_external(cfg: LocalPresidioConfig, limits: RequestPrivacyConstraints) -> bool:
+def restrict_external(
+    cfg: LocalPresidioConfig,
+    limits: RequestPrivacyConstraints,
+    *,
+    model: str = "qwen3.8-27b",
+    region: str = "cn-beijing",
+) -> bool:
     # Server allowlists and request restrictions are cumulative for the additional recipient.
     recipients: Final = (cfg.allowed_recipients, limits.allowed_recipients)
     regions: Final = (cfg.allowed_regions, limits.allowed_regions)
-    forbidden: Final = any(group and "qwen3.8-27b" not in group for group in recipients)
-    wrong_region: Final = any(group and "cn-beijing" not in group for group in regions)
+    forbidden: Final = any(group and model.lower() not in group for group in recipients)
+    wrong_region: Final = any(group and region.lower() not in group for group in regions)
     return any(
         (cfg.local_only, cfg.default_no_retention, limits.local_only, limits.no_retention, forbidden, wrong_region)
     )
@@ -182,20 +192,21 @@ def restrict_external(cfg: LocalPresidioConfig, limits: RequestPrivacyConstraint
 
 def text_endpoint(
     cfg: LocalPresidioConfig, limits: RequestPrivacyConstraints, policy: EffectiveRequestPolicy
-) -> AttachmentVision | None:
-    endpoint: Final = cfg.attachment_vision
-    if not cfg.qwen_text_enabled or not cfg.remote_analyzer_url or not endpoint:
+) -> TextEndpoint | None:
+    legacy: Final = cfg.attachment_vision if cfg.qwen_text_enabled and cfg.remote_analyzer_url else None
+    endpoint: Final = cfg.text_llm or legacy
+    if not endpoint or policy.local_only or policy.no_retention:
         return None
-    if policy.local_only or policy.no_retention or restrict_external(cfg, limits):
+    model: Final = endpoint.model.lower()
+    region: Final = endpoint.region if isinstance(endpoint, TextLLM) else "cn-beijing"
+    if restrict_external(cfg, limits, model=model, region=region):
         return None
     if limits.require_authorization or limits.disallowed_entity_types or cfg.disallowed_entity_types:
         return None
     for spec in (policy.tenant, policy.app, policy.request):
         if spec and (
-            endpoint.model in spec.forbidden_recipients
-            or any(
-                rule.allowed_recipients and endpoint.model not in rule.allowed_recipients for rule in spec.scoped_rules
-            )
+            model in spec.forbidden_recipients
+            or any(rule.allowed_recipients and model not in rule.allowed_recipients for rule in spec.scoped_rules)
         ):
             return None
     return endpoint
@@ -222,7 +233,10 @@ def _extract(
     try:
         start: Final = time.monotonic()
         stop: Final = min(deadline, start + cfg.page_timeout_seconds)
-        with DefaultHttpxClient(follow_redirects=False, trust_env=False, timeout=remaining(stop)) as client:
+        with (
+            DefaultHttpxClient(follow_redirects=False, trust_env=False, timeout=remaining(stop)) as client,
+            detector_call("vision", cfg.model) as attempt,
+        ):
             response: Final = client.post(
                 cfg.base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + cfg.api_key.get_secret_value()},
@@ -237,23 +251,17 @@ def _extract(
                 },
             )
             response.raise_for_status()
-            result: Final = QwenResult.model_validate_json(response.content)
-        remaining(stop)
+            result: Final = DetectorResult.model_validate_json(response.content)
+            attempt.usage = result.usage
+            remaining(stop)
+            if result.model != cfg.model:
+                raise HTTPException(502, "unexpected_attachment_model")
+            entities: Final = _Content.model_validate_json(result.content).entities
+            if any(item.category not in categories or not compact(item.value) for item in entities):
+                raise HTTPException(502, "invalid_attachment_entities")
+            return entities
     finally:
         slots.release()
-    if result.model != cfg.model:
-        raise HTTPException(502, "unexpected_attachment_model")
-    entities: Final = _Content.model_validate_json(result.choices[0].message.content).entities
-    if any(item.category not in categories or not compact(item.value) for item in entities):
-        raise HTTPException(502, "invalid_attachment_entities")
-    tokens: Final = result.usage.get("total_tokens")
-    verbose_proxy_logger.info(
-        "[AttachmentVision] elapsed_ms=%d tokens=%d candidates=%d",
-        (time.monotonic() - start) * 1000,
-        tokens if isinstance(tokens, int) else 0,
-        len(entities),
-    )
-    return entities
 
 
 def align(text: str, entities: tuple[Candidate, ...], categories: Mapping[str, str]) -> tuple[SpanTuple, ...] | None:
@@ -279,14 +287,18 @@ class Page:
     scan: Scan
     spans: tuple[SpanTuple, ...]
     deadline: float
+    original: bytes | None = None
 
     def render(self, edits: tuple[ReplacementEdit, ...], font: str) -> bytes:
         try:
-            return redraw(self.png, self.scan, edits, font, self.deadline)
+            with capture_rejection(self.original or self.png):
+                result: Final = redraw(self.png, self.scan, edits, font, self.deadline)
         except HTTPException:
             raise
         except (ImportError, ValueError, OSError, RuntimeError, OverflowError, IndexError, KeyError, TypeError):
             raise HTTPException(503, "attachment_redraw_failed") from None
+        capture_image(self.original or self.png, result, redacted=bool(edits))
+        return result
 
 
 def _scan(png: bytes, check: LocalCheck, deadline: float, record: RecordCredential | None = None) -> Page:
@@ -300,7 +312,7 @@ def _scan(png: bytes, check: LocalCheck, deadline: float, record: RecordCredenti
     _check_credentials(corrected.text, record)
     if any(compact(scan.text[a:b]) not in compact(corrected.text) for a, b, _, _ in spans):
         raise HTTPException(422, "unsafe_attachment_rotation")
-    return Page(aligned, corrected, check(corrected.text), deadline)
+    return Page(aligned, corrected, check(corrected.text), deadline, png)
 
 
 def _classify(
@@ -314,22 +326,29 @@ def _classify(
 
     if not categories:
         return page
-    items: Final = _extract(page.png, cfg, categories, page.deadline)
-    current = page  # rebind-ok: one local high-resolution retry without another network call
-    hits = align(current.scan.text, items, categories)  # rebind-ok: retry only complete alignments
-    if hits is None:
-        with Image.open(io.BytesIO(page.png)) as im:
-            if im.width * im.height > 3_000_000:
+    with capture_rejection(page.original or page.png):
+        items: Final = _extract(page.png, cfg, categories, page.deadline)
+        current = page  # rebind-ok: one local high-resolution retry without another network call
+        hits = align(current.scan.text, items, categories)  # rebind-ok: retry only complete alignments
+        if hits is None:
+            with Image.open(io.BytesIO(page.png)) as im:
+                if im.width * im.height > 3_000_000:
+                    raise HTTPException(422, "attachment_alignment_failed")
+                current = _scan(  # rebind-ok: use larger scan
+                    encode(im.resize((im.width * 2, im.height * 2))), check, page.deadline, record
+                )
+            hits = align(current.scan.text, items, categories)  # rebind-ok: use larger scan
+            if hits is None or any(
+                compact(page.scan.text[a:b]) not in compact(current.scan.text) for a, b, _, _ in page.spans
+            ):
                 raise HTTPException(422, "attachment_alignment_failed")
-            current = _scan(  # rebind-ok: use larger scan
-                encode(im.resize((im.width * 2, im.height * 2))), check, page.deadline, record
-            )
-        hits = align(current.scan.text, items, categories)  # rebind-ok: use larger scan
-        if hits is None or any(
-            compact(page.scan.text[a:b]) not in compact(current.scan.text) for a, b, _, _ in page.spans
-        ):
-            raise HTTPException(422, "attachment_alignment_failed")
-    return Page(current.png, current.scan, tuple(dict.fromkeys((*current.spans, *hits))), current.deadline)
+        return Page(
+            current.png,
+            current.scan,
+            tuple(dict.fromkeys((*current.spans, *hits))),
+            current.deadline,
+            page.original or page.png,
+        )
 
 
 _Input = TypeVar("_Input")
@@ -383,17 +402,20 @@ def prepare_pages(
             if before_classify:
                 before_classify(tuple(credentials))
             if credentials:
+                capture_credential_block(tuple(credentials), "local_attachment")
                 raise HTTPException(422, "attachment_credential")
 
         for _, layer in inputs:
             if len(layer) > 100000 or (not before_classify and find_execution_secrets(layer)):
                 raise HTTPException(422, "unsafe_attachment_layer")
             if layer:
-                _check_credentials(layer, record)
+                _check_credentials(layer, record, method="attachment_text")
                 check(layer)
 
         def read(raw: bytes) -> Page:
-            return _scan(normalize(raw), check, deadline, record)
+            png: Final = normalize(raw)
+            with capture_rejection(png):
+                return _scan(png, check, deadline, record)
 
         scans: Final = (
             scan_readable((raw for raw, _ in inputs), read)

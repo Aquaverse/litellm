@@ -63,6 +63,9 @@ class LocalPresidioOptionalParams(LiteLLMBaseModel):
     attachment_vision: Mapping[str, object] | None = Field(
         default=None, repr=False, description="Opt-in Qwen page recognition with verified local RapidOCR redaction."
     )
+    text_llm: Mapping[str, object] | None = Field(
+        default=None, repr=False, description="Opt-in external Chat Completions detector for unmasked text."
+    )
     image_font: str | None = Field(default=None, description="TrueType font for image pseudonyms.")
     image_max_bytes: int | None = Field(default=None, gt=0, description="Maximum decoded image bytes.")
     ocr_engine: Literal["auto", "rapidocr", "tesseract"] | None = Field(

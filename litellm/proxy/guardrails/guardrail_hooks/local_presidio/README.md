@@ -23,6 +23,57 @@ guardrails:
       qwen_text_min_chars: 1200
 ```
 
+## Optional text LLM adapter
+
+By default, detection uses the existing ONNX or local analyzer. To route eligible text to an approved
+Chat Completions endpoint instead, add the following keys under `litellm_params` and reload the proxy.
+This route does not require `attachment_vision` or a remote ONNX service.
+
+```yaml
+qwen_text_enabled: false
+text_llm:
+  enabled: true
+  allow_external_text: true
+  base_url: os.environ/PII_TEXT_BASE_URL
+  api_key: os.environ/PII_TEXT_API_KEY
+  model: os.environ/PII_TEXT_MODEL
+  min_chars: 1
+  concurrency: 2
+```
+
+**The detector receives text before PII replacement.** This can include text extracted from attachments.
+Credentials and excluded spans are masked, but names, addresses and other personal data may be visible.
+Only authorize a trusted endpoint. Set `text_llm.region` to its deployment region when region restrictions apply.
+Local-only, no-retention and incompatible recipient policies disable this route; existing restrictions on other
+analyzers still apply. The adapter does not enable page uploads or change the business model.
+
+- Set `PII_TEXT_BASE_URL` to the HTTPS API root including any version prefix, not the full `/chat/completions` URL.
+  The adapter uses a bearer key, does not follow redirects and requests `response_format: {type: json_object}`.
+  The response must match the configured model ID, finish with `stop`, and return verbatim values in
+  `message.content`, for example `{"items":[["PERSON","Jane Doe"]]}` or `{"items":[]}`.
+- `min_chars` applies to each field before packing. `1` routes all eligible nonempty fields to the LLM.
+  Keep `remote_analyzer_url` and set `min_chars: 1200` for short fields to continue using ONNX. Without
+  a remote analyzer, fields not selected for the LLM use the existing local path.
+- The adapter shares `remote_analyzer_deadline_seconds`. A selected LLM timing out, returning truncated
+  or invalid results, or citing a value absent from the input blocks the request rather than retrying on ONNX.
+  To roll back, set `text_llm.enabled: false` and reload. Do not enable both text adapters at once.
+
+## Detector usage in Logs
+
+Open a request in **Logs → Guardrails & Policy Compliance** and expand the `local_presidio` evaluation.
+In `metadata.guardrail_information[]`, `detection_method` identifies the backend and configured LLM or vision
+model. `guardrail_usage` contains numeric counters prefixed with `llm_`, `onnx_` or `vision_`:
+
+- `calls` counts outbound attempts, including retries; `failures` counts failed attempts. `latency_ms` is the
+  sum of attempt durations, not wall time. Concurrent calls can sum to more than the guardrail duration.
+- `cache_hits` counts reused text analyses separately. A cache-only evaluation can omit `calls` entirely.
+- `prompt_tokens`, `completion_tokens` and `total_tokens` reflect reported usage. If both components are
+  present, the total can be derived. Missing counts are not estimates and are omitted.
+
+These counters contain no input text or model answers and do not add tokens or charges to the business model.
+Each outbound attempt also emits a `LocalPresidio` server log with its backend, timing, failure count and
+available token counts, including when admission fails before a regular request log is created.
+
 ## Optional Qwen text analysis
 
 Enable `qwen_text_enabled` only when the deployment may send unmasked text to the configured Qwen endpoint.
@@ -103,6 +154,98 @@ attachment_vision:
 For an internal OpenAI-compatible deployment, use `endpoint_scope: internal`, `allow_external_pages: false`, a private service URL and dedicated credentials. Supported host forms include private IP addresses, localhost and names ending in `.internal` or `.svc.cluster.local`. Enforce private DNS and outbound firewall rules in the deployment. No automatic cloud fallback is performed. External processing is blocked under local-only or no-retention constraints. If recipient or region allowlists are configured they must also permit `qwen3.8-27b` and `cn-beijing` respectively.
 
 Use an image-capable downstream deployment. The gateway accepts inline base64 images and PDFs, emits PNGs in page order with generic attachment labels and discards original filenames. Each Qwen call receives one normalized page and fixed classification instructions. The local preflight can miss secrets. Only enable this route when raw document processing is authorized. A page that cannot be read, aligned, rendered or verified blocks the request. The feature protects visible text. Faces, signatures, barcodes and generated binary responses require separate controls.
+
+## Original content in Logs
+
+Use this only on a trusted proxy for authorized diagnostics. Original text may contain passwords or other
+credentials. Set the following environment variables on all proxy workers and restart them:
+
+```dotenv
+LITELLM_PII_RETAIN_ORIGINALS=0
+LITELLM_PII_ORIGINALS_TTL_SECONDS=3600
+```
+
+- `0` (default) disables original text and automatic image capture. Request metadata cannot enable them.
+- `request` requires an explicit JSON boolean, for example `{"metadata":{"pii_retain_originals":true}}`.
+- `1` enables capture for all eligible requests. Set `metadata.pii_retain_originals` to `false` to opt a
+  request out of both text and image previews, including explicit image comparison.
+- Set the TTL to 1–86400 seconds for temporary previews or `-1` for permanent files. Zero or an invalid
+  value disables new automatic captures. Clients cannot set the TTL.
+
+The standard `local_presidio` pre-call hook captures the last user turn's text only when that text changes
+or the guardrail blocks the request. This includes supported `input` and `prompt` text. It skips history,
+system instructions, headers, Base64 data URLs, and text over 64 KiB. It does not capture text for bypassed,
+managed, or internal calls. It never relaxes a block or changes what goes to a model.
+
+Capture requires a master key, UI restoration permission, and permission to store
+prompts. No-retention, local-only, and message redaction or logging restrictions take precedence. Keep
+`retain_business_payload_in_logs: false`. Only a random reference goes into the guardrail log. Temporary
+previews use encrypted keys in a private `REDIS_URL`. If storage fails, previews are unavailable and
+protection still applies. No past requests are backfilled.
+
+In **Logs**, open a new request as a full proxy administrator and choose **View original text (sensitive)** to fetch
+the text on demand. Choose **Delete original text** or **Delete saved images** and confirm to delete
+the corresponding preview without revealing it. This deletes all pages in an image preview, including
+processed copies. The spend log and its reference remain. Route the `LiteLLM Proxy.pii_preview` logger
+at INFO to a restricted audit sink for successful reads and deletes. It records the actor, action, type,
+and reference, never the preview content.
+
+### Permanent files
+
+Set `LITELLM_PII_ORIGINALS_TTL_SECONDS=-1` with `LITELLM_PII_RETAIN_ORIGINALS=request` or `1`.
+Set `LITELLM_PII_ORIGINALS_DIR` to an absolute path outside the web root on persistent storage shared by
+all workers. Set `LITELLM_PII_ORIGINALS_KEY` to a dedicated 32-byte random key encoded as 64 hexadecimal
+characters. Generate it once, for example with `openssl rand -hex 32`, and keep it in a secret store
+separate from the archive. FIPS deployments also require the same `LITELLM_SALT_KEY` on every worker.
+Losing or replacing either required key makes existing files unreadable.
+
+The proxy stores original text and image pairs in the originals directory and blocked PNGs in the separate
+rejected-image directory described below. Files use authenticated encryption and mode 0600 in directories
+owned by the proxy with mode 0700. Permanent previews do not use Redis. An unavailable key or directory
+does not trigger a fallback to temporary storage. Turning capture off disables reads of permanent files
+but does not erase them. Switching to a positive TTL affects new captures only.
+
+Monitor disk use. Files have no automatic expiry, even if the corresponding spend log expires. Delete
+previews before removing logs to keep the UI references usable. Exclude both directories from backups
+unless you have a separate retention and deletion policy for backup copies.
+
+## Image comparison in Logs
+
+Set `attachment_vision.comparison_ttl_seconds` to a value between 1 and 86400 on a trusted proxy.
+The default of 0 disables image capture even in permanent mode. With originals enabled for the request,
+only redacted pages and eligible rejected pages are captured automatically. Temporary captures use the
+shorter of the two TTLs. Permanent mode overrides a positive image TTL.
+Set `metadata.pii_compare_images: false` to skip images while keeping eligible text. Explicit image comparison
+(`metadata.pii_compare_images: true`) also includes unchanged pages and remains available independently
+when automatic capture is off, unless the request opts out of originals.
+The same permission and privacy checks apply to image previews as to text.
+
+Open **Logs**, select a request, expand the local PII guardrail, and choose **Compare images**.
+Only a full proxy administrator can fetch the pair. The original is the normalized page before edits,
+and the processed PNG is the image prepared for the downstream model. For temporary captures, Redis
+holds the encrypted pairs until expiration. Limit access to Redis and its backups.
+Pairs larger than 8 MiB combined per request are skipped.
+
+Local credential checks run before remote classification. Once classification starts, the vision detector
+can already have seen a page even if a later check rejects it. A rejected request stops before downstream
+inference. There is no processed image for a rejected page.
+
+Logs show `422: attachment_credential` as a PII block rather than a model error. The pre-call guardrail
+records `guardrail_action: BLOCK` and distinct `violation_categories` (for example, `PASSWORD`), not
+credential values or OCR text. Older records without categories show a generic credential warning.
+Only records with a saved image reference can offer an administrator a preview.
+
+To inspect rejected pages in the proxy's **Logs**, also set `LITELLM_ARCHIVE_REJECTED_UPLOADS=1` and
+`LITELLM_PII_REJECTED_IMAGE_DIR` to a dedicated absolute path outside the web root. Use a private directory
+owned by the proxy (mode 0700) shared by workers serving the same logs. The capture and retention
+rules above still apply. Leave the directory unset to disable rejected-page storage.
+
+On a page-specific OCR, alignment, or redraw rejection, only the offending normalized PNG (up to 8 MiB)
+is saved as an encrypted binary file, mode 0600. Invalid uploads and unrelated pages are not saved.
+Logs hold a random ID. **View blocked image** fetches PNG bytes on demand. For temporary captures,
+Redis holds an encrypted, expiring key, not the rejected image. The proxy schedules temporary file
+deletion at expiry and checks for leftover temporary files on startup.
+Exclude this directory and the temporary Redis keys from backups. The general upload archive is separate.
 
 Run the synthetic regression suite with the attachment dependencies installed.
 

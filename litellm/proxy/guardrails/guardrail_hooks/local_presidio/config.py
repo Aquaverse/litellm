@@ -5,7 +5,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import Final, Literal, Self
+from typing import Final, Literal, Self, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, model_validator
@@ -149,6 +149,7 @@ class AttachmentVision(BaseModel):
     api_key: SecretStr = Field(repr=False)
     endpoint_scope: Literal["external", "internal"]
     allow_external_pages: bool = False
+    comparison_ttl_seconds: int = Field(default=0, ge=0, le=86400)
     pdf_output: Literal["page_images"] = "page_images"
     concurrency: int = Field(default=2, ge=1, le=16)
     page_timeout_seconds: float = Field(default=30, gt=0, le=120)
@@ -179,7 +180,30 @@ class AttachmentVision(BaseModel):
         return self
 
 
-def _vision(raw: object) -> AttachmentVision | None:
+class TextLLM(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True, strict=True)
+    allow_external_text: Literal[True]
+    model: str = Field(min_length=1, max_length=256, pattern=r"^[a-zA-Z0-9_./:@-]+$")
+    base_url: str
+    api_key: SecretStr = Field(repr=False)
+    region: str = ""
+    min_chars: int = Field(default=1, ge=1)
+    concurrency: int = Field(default=2, ge=1, le=16)
+
+    @model_validator(mode="after")
+    def validate_route(self) -> Self:
+        url: Final = urlsplit(self.base_url)
+        valid_host: Final = url.scheme == "https" and url.hostname and "@" not in url.netloc
+        invalid_char: Final = any(char.isspace() or char in "\\?#" for char in self.base_url)
+        if not valid_host or invalid_char or not self.api_key.get_secret_value().strip():
+            raise ValueError("invalid text_llm credentials or HTTPS URL")
+        return self
+
+
+TextEndpoint: TypeAlias = TextLLM | AttachmentVision
+
+
+def _endpoint_options(raw: object, name: str) -> Mapping[str, object] | None:
     if raw is None:
         return None
     options: Final = {
@@ -190,8 +214,8 @@ def _vision(raw: object) -> AttachmentVision | None:
     if enabled is False or enabled in ("false", "0", ""):
         return None
     if enabled is not True and enabled not in ("true", "1"):
-        raise ValueError("invalid attachment_vision.enabled")
-    return AttachmentVision.model_validate({**options, "enabled": True})
+        raise ValueError(f"invalid {name}.enabled")
+    return {key: value for key, value in options.items() if key != "enabled"}
 
 
 def _raw_to_str_tuple(raw_val: object, env_name: str) -> tuple[str, ...]:
@@ -227,6 +251,7 @@ class LocalPresidioConfig:
     image_max_bytes: int = 10 * 1024 * 1024
     image_font: str = ""
     attachment_vision: AttachmentVision | None = None
+    text_llm: TextLLM | None = None
     qwen_text_enabled: bool = False
     qwen_text_min_chars: int = 1200
     ocr_cache_size: int = 32
@@ -305,12 +330,18 @@ class LocalPresidioConfig:
     @classmethod
     def from_env(cls, overrides: Mapping[str, object] | None = None) -> LocalPresidioConfig:
         params: Final[Mapping[str, object]] = overrides or {}
+        vision: Final = _endpoint_options(params.get("attachment_vision"), "attachment_vision")
+        text_llm: Final = _endpoint_options(params.get("text_llm"), "text_llm")
 
         def pick_bool(key: str, env_name: str, default: bool) -> bool:
             raw_val: Final = params.get(key)
             if isinstance(raw_val, bool):
                 return raw_val
             return _env_bool(env_name, default)
+
+        qwen_enabled: Final = pick_bool("qwen_text_enabled", "PII_QWEN_TEXT_ENABLED", False)
+        if text_llm is not None and qwen_enabled:
+            raise ValueError("enable only one of text_llm and qwen_text_enabled")
 
         def pick_int(key: str, env_name: str, default: int, minimum: int | None = None) -> int:
             raw_val: Final = params.get(key)
@@ -427,8 +458,9 @@ class LocalPresidioConfig:
             ocr_engine=pick_str("ocr_engine", "PII_OCR_ENGINE", "auto").lower(),
             ocr_langs=pick_str("ocr_langs", "PII_OCR_LANGS", DEFAULT_OCR_LANGS),
             image_max_bytes=pick_int("image_max_bytes", "PII_IMAGE_MAX_BYTES", 10 * 1024 * 1024, 1),
-            attachment_vision=_vision(params.get("attachment_vision")),
-            qwen_text_enabled=pick_bool("qwen_text_enabled", "PII_QWEN_TEXT_ENABLED", False),
+            attachment_vision=AttachmentVision.model_validate(vision) if vision is not None else None,
+            text_llm=TextLLM.model_validate(text_llm) if text_llm is not None else None,
+            qwen_text_enabled=qwen_enabled,
             qwen_text_min_chars=pick_int("qwen_text_min_chars", "PII_QWEN_TEXT_MIN_CHARS", 1200, 1),
             image_font=pick_str("image_font", "PII_IMAGE_FONT", ""),
             ocr_cache_size=pick_int("ocr_cache_size", "PII_OCR_CACHE_SIZE", 32, 1),

@@ -1919,7 +1919,7 @@ class CustomGuardrail(CustomLogger):
     def add_standard_logging_guardrail_information_to_request_data(
         self,
         guardrail_json_response: object,
-        request_data: dict,
+        request_data: dict[str, object],
         guardrail_status: GuardrailStatus,
         start_time: float | None = None,
         end_time: float | None = None,

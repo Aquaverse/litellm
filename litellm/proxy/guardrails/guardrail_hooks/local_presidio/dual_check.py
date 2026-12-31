@@ -20,7 +20,7 @@ from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .chat_analysis import SHORT_DIALOGUE_CHARS, pack_short_dialogue
-from .config import AttachmentVision, LocalPresidioConfig
+from .config import LocalPresidioConfig, TextEndpoint
 from .errors import (
     DetectorExecutionError,
     DetectorTimeoutFailure,
@@ -40,9 +40,9 @@ from .recognizers import (
     PHONE_PATTERN,
     PiiDetector,
     find_execution_secrets,
-    qwen_route,
     remote_analysis_budget,
     resolve_overlaps,
+    text_route,
 )
 
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -681,7 +681,7 @@ class DualCheckEngine:
         if not unique_texts:
             return {}
         separate: Final = frozenset(seg.text for seg in segments if seg.analyze and not seg.dialogue)
-        onnx_texts: Final = tuple(txt for txt in unique_texts if not qwen_route(txt))
+        onnx_texts: Final = tuple(txt for txt in unique_texts if not text_route(txt))
         limit: Final = min(SHORT_DIALOGUE_CHARS, self._config.remote_analyzer_chunk_chars)
         dialogue: Final = frozenset(
             txt
@@ -712,7 +712,7 @@ class DualCheckEngine:
             return txt, res
 
         async def _run_one(txt: str) -> tuple[str, tuple[str, tuple[SpanTuple, ...], bool]]:
-            if qwen_route(txt):
+            if text_route(txt):
                 return await detect(txt, OnnxAnalysis(chunks=history))
             if txt in packed:
                 row: Final = packed[txt]
@@ -757,18 +757,18 @@ class DualCheckEngine:
         payload_version: str,
         is_internal_call: bool,
         history: AnalysisCache | None = None,
-        qwen: AttachmentVision | None = None,
+        endpoint: TextEndpoint | None = None,
     ) -> tuple[int, int, int, int]:
         cfg: Final = self._config
         rule_span_count = 0  # rebind-ok: counts raw rule spans
         semantic_span_count = 0  # rebind-ok: counts semantic spans
         cache_hits = 0  # rebind-ok: counts detector cache hits
         char_len = 0  # rebind-ok: sums inspected text chars
-        with remote_analysis_budget(cfg, qwen=qwen):
+        with remote_analysis_budget(cfg, endpoint=endpoint):
             try:
                 detected_by_text: Final = await asyncio.wait_for(
                     self._detect_unique_texts(segments, history),
-                    timeout=cfg.remote_analyzer_deadline_seconds if cfg.remote_analyzer_url else None,
+                    timeout=cfg.remote_analyzer_deadline_seconds if cfg.remote_analyzer_url or endpoint else None,
                 )
             except asyncio.TimeoutError:
                 raise_guardrail_blocked(

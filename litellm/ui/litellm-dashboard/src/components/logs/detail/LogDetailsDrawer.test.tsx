@@ -32,7 +32,7 @@ vi.mock("./LogDetailContent", () => ({
 }));
 
 vi.mock("./DrawerHeader", () => ({
-  DrawerHeader: () => null,
+  DrawerHeader: ({ statusLabel }: { statusLabel: string }) => <span>{statusLabel}</span>,
 }));
 
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
@@ -136,7 +136,7 @@ describe("LogDetailsDrawer session sidebar sorting", () => {
   });
 });
 
-describe("LogDetailsDrawer internal user email", () => {
+describe("LogDetailsDrawer single log", () => {
   const renderSingleLog = (user: string | undefined, metadata?: LogEntry["metadata"]) => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return render(
@@ -150,6 +150,28 @@ describe("LogDetailsDrawer internal user email", () => {
       </QueryClientProvider>,
     );
   };
+
+  it("identifies a local credential block in the header", () => {
+    renderSingleLog(undefined, {
+      status: "failure",
+      applied_guardrails: ["local-pii"],
+      error_information: {
+        error_code: "422",
+        error_message: "422: attachment_credential",
+        error_class: "HTTPException",
+      },
+    });
+    expect(screen.getByText("Blocked by PII protection")).toBeInTheDocument();
+  });
+
+  it("distinguishes a policy block from a request failure in the header", () => {
+    renderSingleLog(undefined, {
+      status: "failure",
+      guardrail_information: [{ guardrail_status: "guardrail_intervened", guardrail_action: "BLOCK" }],
+    });
+    expect(screen.getByText("Blocked")).toBeInTheDocument();
+    expect(screen.queryByText("Failure")).not.toBeInTheDocument();
+  });
 
   it("looks up the log's internal user and hands the resolved email to the detail content", () => {
     mockUseUserLookup.mockReturnValue({ data: { user_id: "u-1", user_email: "alice@example.com" } });

@@ -4145,7 +4145,13 @@ class ProxyBaseLLMRequestProcessing:
 
         original: Final[object] = getattr(self, "data", None)
         raw_request_fields: Final = _REQUEST_FIELDS.validate_python(original)
-        admission: Final = await prepare(request, user_api_key_dict)
+        try:
+            admission: Final = await prepare(request, user_api_key_dict)
+        except (Exception, asyncio.CancelledError):
+            from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import scrub_rejection
+
+            scrub_rejection(original)
+            raise
         if admission is not None:
             if not is_str_keyed_dict(original):
                 raise HTTPException(422, "invalid_chat_request")
@@ -4299,6 +4305,8 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        if admission is not None:
+            admission.publish_detector_metrics(self.data)
         raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured

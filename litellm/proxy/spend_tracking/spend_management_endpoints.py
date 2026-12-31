@@ -21,6 +21,7 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # custom-logger and cold-storage payloads are untyped JSON
 )
+from uuid import UUID
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -3457,6 +3458,104 @@ class _SlashRequestIdRoute(APIRoute):
         if (not request_id or request_id.endswith("/")) and "/" not in request_id[:-1]:
             return Match.NONE, {}
         return match, child_scope
+
+
+_PREVIEW_AUDIT: Final = verbose_proxy_logger.getChild("pii_preview")
+
+
+def _require_preview_admin(auth: UserAPIKeyAuth) -> None:
+    from litellm.proxy.proxy_server import master_key
+
+    if not master_key or auth.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Proxy administrator required")
+
+
+@router.delete(
+    "/spend/logs/pii-preview/{kind}/{identifier}",
+    tags=["Budget & Spend Tracking"],
+    include_in_schema=False,
+    status_code=204,
+)
+async def ui_delete_pii_preview(
+    kind: Literal["text", "images"],
+    identifier: UUID,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    from redis.exceptions import RedisError
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_comparison import delete_comparison
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.private_preview import delete_original_text
+
+    _require_preview_admin(user_api_key_dict)
+    delete: Final = delete_original_text if kind == "text" else delete_comparison
+    try:
+        removed: Final = await asyncio.to_thread(delete, identifier)
+    except (RedisError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        verbose_proxy_logger.warning("PII preview deletion failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="PII preview deletion failed") from None
+    if not removed:
+        raise HTTPException(status_code=404, detail="PII preview missing or expired")
+    _PREVIEW_AUDIT.info("action=delete kind=%s actor=%r reference=%s", kind, user_api_key_dict.user_id, identifier)
+    return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+
+
+@router.get(
+    "/spend/logs/original-text/{original_id}",
+    tags=["Budget & Spend Tracking"],
+    include_in_schema=False,
+)
+async def ui_view_original_text(
+    original_id: UUID,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    from redis.exceptions import RedisError
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.private_preview import read_original_text
+
+    _require_preview_admin(user_api_key_dict)
+    try:
+        parts: Final = await asyncio.to_thread(read_original_text, original_id)
+    except (RedisError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        verbose_proxy_logger.warning("PII original text unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Original text unavailable") from None
+    if not parts:
+        raise HTTPException(status_code=404, detail="Original text missing or expired")
+    _PREVIEW_AUDIT.info("action=read kind=text actor=%r reference=%s", user_api_key_dict.user_id, original_id)
+    return fastapi.responses.JSONResponse(
+        content={"parts": parts},
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.get(
+    "/spend/logs/image-comparison/{comparison_id}",
+    tags=["Budget & Spend Tracking"],
+    include_in_schema=False,
+)
+async def ui_view_image_comparison(
+    comparison_id: UUID,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    from redis.exceptions import RedisError
+
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_comparison import read_comparison
+
+    _require_preview_admin(user_api_key_dict)
+    try:
+        pages: Final = await asyncio.to_thread(read_comparison, comparison_id)
+    except (RedisError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        verbose_proxy_logger.warning("PII image comparison unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Image comparison unavailable") from None
+    if not pages:
+        raise HTTPException(status_code=404, detail="Image comparison missing or expired")
+    _PREVIEW_AUDIT.info("action=read kind=images actor=%r reference=%s", user_api_key_dict.user_id, comparison_id)
+    headers: Final = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    if isinstance(pages, bytes):
+        return Response(content=pages, media_type="image/png", headers=headers)
+    return fastapi.responses.JSONResponse(
+        content={"pages": [page.model_dump() for page in pages]},
+        headers=headers,
+    )
 
 
 @router.get(

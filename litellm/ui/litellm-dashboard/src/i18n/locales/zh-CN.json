@@ -15880,6 +15880,19 @@
       "content": {
         "errorFallback": "发生错误",
         "requestFailed": "请求失败",
+        "requestBlocked": "请求已被护栏拦截",
+        "credentialBlock": {
+          "title": "PII 安全拦截",
+          "description": "附件中检测到敏感凭证，请移除或遮盖后重试。",
+          "method": "检测方式",
+          "ocr": "本地 OCR",
+          "attachmentCheck": "本地附件检查",
+          "category": "凭证类型",
+          "generic": "敏感凭证",
+          "finalModel": "最终模型",
+          "notCalled": "未调用",
+          "hiddenRequest": "原始请求含敏感凭证，已隐藏。"
+        },
         "requestDetails": "请求详情",
         "model": "模型",
         "provider": "提供商",
@@ -16091,6 +16104,46 @@
           "costEstimated": "预计护栏成本（仅上报，不计入费用或预算）",
           "cost": "护栏成本",
           "maskedEntities": "已脱敏的实体"
+        },
+        "comparison": {
+          "open": "查看图片对比（含个人信息）",
+          "openBlocked": "查看拦截图片（含个人信息）",
+          "blocked": "被拦截的脱敏前原图",
+          "close": "隐藏图片",
+          "loading": "正在加载图片…",
+          "original": "原图",
+          "processed": "处理后",
+          "unavailable": "图片已过期或暂时不可用。",
+          "denied": "仅代理管理员可以查看这些图片。"
+        },
+        "deletePreview": {
+          "text": "删除原文",
+          "images": "删除留存图片",
+          "confirm": {
+            "text": "永久删除原文？日志记录将保留。",
+            "images": "永久删除本次预览的所有原图和处理后图片？日志记录将保留。"
+          },
+          "cancel": "取消",
+          "remove": "确认永久删除",
+          "done": "已删除留存内容。",
+          "failed": "无法删除留存内容，内容可能已过期。"
+        },
+        "originalText": {
+          "show": "查看原文（含敏感信息）",
+          "hide": "隐藏原文",
+          "loading": "正在加载原文…",
+          "unavailable": "原文已过期或暂时不可用。",
+          "denied": "仅代理管理员可以查看原文。"
+        },
+        "detector": {
+          "vision": "视觉模型",
+          "calls": "调用次数",
+          "failures": "失败次数",
+          "cacheHits": "缓存命中次数",
+          "latency": "累计耗时（毫秒）",
+          "promptTokens": "输入 Token 数",
+          "completionTokens": "输出 Token 数",
+          "totalTokens": "总 Token 数"
         },
         "classification": {
           "title": "分类",
@@ -16401,7 +16454,7 @@
         "search": "搜索",
         "statusOptions": {
           "success": "成功",
-          "failure": "失败"
+          "failure": "失败或已拦截"
         },
         "cacheOptions": {
           "hit": "缓存命中",
@@ -16460,6 +16513,7 @@
         "batchSucceeded": "成功 {{successful}}/{{total}}",
         "batchFailed": "共 {{total}} 个批处理请求，{{failed}} 个失败",
         "success": "成功",
+        "blocked": "已拦截",
         "failure": "失败",
         "sessionId": "会话 ID",
         "requestId": "请求 ID",

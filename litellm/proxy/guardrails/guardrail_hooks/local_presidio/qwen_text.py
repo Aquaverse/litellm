@@ -7,17 +7,17 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import date
 from functools import lru_cache
 from types import MappingProxyType
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final
 
 import httpx
 from openai import DefaultHttpxClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from litellm._logging import verbose_proxy_logger
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 
 from .analysis_cache import AnalysisCache
-from .config import AttachmentVision
+from .config import AttachmentVision, TextEndpoint
+from .detector_metrics import cache_hit, detector_call
 from .errors import DetectorExecutionError
 from .models import DetectedEntity
 
@@ -71,14 +71,20 @@ class _Message(BaseModel, frozen=True):
 
 
 class _Choice(BaseModel, frozen=True):
-    finish_reason: Literal["stop"]
+    finish_reason: str
     message: _Message
 
 
-class QwenResult(BaseModel, frozen=True):
+class DetectorResult(BaseModel, frozen=True):
     model: str
     choices: tuple[_Choice]
-    usage: Mapping[str, object] = Field(default_factory=dict)
+    usage: Mapping[str, object] | None = None
+
+    @property
+    def content(self) -> str:
+        if self.choices[0].finish_reason != "stop":
+            raise ValueError("Incomplete detector response")
+        return self.choices[0].message.content
 
 
 class _Content(BaseModel):
@@ -87,7 +93,7 @@ class _Content(BaseModel):
 
 
 @lru_cache(maxsize=16)
-def qwen_slots(limit: int) -> threading.BoundedSemaphore:
+def qwen_slots(limit: int, pool: str = "vision") -> threading.BoundedSemaphore:
     return threading.BoundedSemaphore(limit)
 
 
@@ -96,80 +102,81 @@ def _client(endpoint: str) -> DefaultHttpxClient:
     return DefaultHttpxClient(verify=get_ssl_configuration(True), follow_redirects=False, trust_env=False)
 
 
-def _align(text: str, result: QwenResult, tags: Mapping[str, str]) -> tuple[DetectedEntity, ...]:
-    content: Final = _Content.model_validate_json(result.choices[0].message.content)
+def _align(text: str, result: DetectorResult, tags: Mapping[str, str], detector: str) -> tuple[DetectedEntity, ...]:
+    content: Final = _Content.model_validate_json(result.content)
     rows: Final[list[DetectedEntity]] = []  # mutable-ok: bound repeated matches before allocating further spans
     for tag, value in dict.fromkeys(content.items):
         if tag not in tags or not value.strip() or value not in text:
-            raise DetectorExecutionError("Unaligned Qwen entity", detector="qwen_text")
+            raise DetectorExecutionError("Unaligned text entity", detector=detector)
         for match in re.finditer(re.escape(value), text):
             if len(rows) >= 2048:
-                raise DetectorExecutionError("Too many Qwen matches", detector="qwen_text")
+                raise DetectorExecutionError("Too many text matches", detector=detector)
             rows.append(DetectedEntity(match.start(), match.end(), tags[tag], 1.0, context_validated=True))
     return tuple(sorted(rows, key=lambda row: row.start))
 
 
 def analyze_text(
     text: str,
-    endpoint: AttachmentVision,
+    endpoint: TextEndpoint,
     entities: Sequence[str],
     history: AnalysisCache | None,
     deadline: float,
     cancelled: threading.Event,
 ) -> tuple[DetectedEntity, ...]:
+    legacy: Final = isinstance(endpoint, AttachmentVision)
+    detector: Final = "qwen_text" if legacy else "text_llm"
+
     def remaining() -> float:
         wait: Final = deadline - time.monotonic()
         if wait <= 0 or cancelled.is_set():
-            raise DetectorExecutionError("Qwen deadline exceeded", code="detector_timeout", detector="qwen_text")
+            raise DetectorExecutionError("Text analysis deadline exceeded", code="detector_timeout", detector=detector)
         return wait
 
     tags: Final = {_TAGS.get(kind, kind): kind for kind in entities if kind not in _LOCAL}
     if not tags or not text.strip():
         return ()
-    key: Final = history.qwen_key(text, endpoint.base_url, endpoint.model) if history else ""
+    remaining()
+    key: Final = history.llm_key(text, endpoint.base_url, endpoint.model, detector) if history else ""
     cached: Final = history.load_chunk(key) if history else None
     if cached is not None:
+        cache_hit("llm", endpoint.model)
         return cached
-    started: Final = time.monotonic()
-    slots: Final = qwen_slots(endpoint.concurrency)
+    slots: Final = qwen_slots(endpoint.concurrency) if legacy else qwen_slots(endpoint.concurrency, endpoint.base_url)
     if not slots.acquire(timeout=remaining()):
-        raise DetectorExecutionError("Qwen queue timeout", code="detector_timeout", detector="qwen_text")
+        raise DetectorExecutionError("Text queue timeout", code="detector_timeout", detector=detector)
     try:
-        response: Final = _client(endpoint.base_url).post(
-            endpoint.base_url.rstrip("/") + "/chat/completions",
-            headers={"Authorization": "Bearer " + endpoint.api_key.get_secret_value()},
-            timeout=remaining(),
-            json={
-                "model": endpoint.model,
-                "messages": (
-                    {"role": "system", "content": _PROMPT + ", ".join(tags)},
-                    {"role": "user", "content": text},
-                ),
-                "temperature": 0,
-                "enable_thinking": False,
-                "max_tokens": 2048,
-                "response_format": {"type": "json_object"},
-            },
-        )
-        response.raise_for_status()
-        result: Final = QwenResult.model_validate_json(response.content)
-        if result.model != endpoint.model:
-            raise DetectorExecutionError("Unexpected Qwen model", detector="qwen_text")
-        rows: Final = _align(text, result, tags)
-        remaining()
+        client: Final = _client(endpoint.base_url)
+        timeout: Final = remaining()
+        with detector_call("llm", endpoint.model) as attempt:
+            response: Final = client.post(
+                endpoint.base_url.rstrip("/") + "/chat/completions",
+                headers={"Authorization": "Bearer " + endpoint.api_key.get_secret_value()},
+                timeout=timeout,
+                json={
+                    "model": endpoint.model,
+                    "messages": (
+                        {"role": "system", "content": _PROMPT + ", ".join(tags)},
+                        {"role": "user", "content": text},
+                    ),
+                    "temperature": 0,
+                    **({"enable_thinking": False} if legacy else {}),
+                    "max_tokens": 2048,
+                    "response_format": {"type": "json_object"},
+                },
+            )
+            response.raise_for_status()
+            result: Final = DetectorResult.model_validate_json(response.content)
+            attempt.usage = result.usage
+            if result.model != endpoint.model:
+                raise DetectorExecutionError("Unexpected detector model", detector=detector)
+            rows: Final = _align(text, result, tags, detector)
+            remaining()
     except httpx.TimeoutException:
-        raise DetectorExecutionError("Qwen timeout", code="detector_timeout", detector="qwen_text") from None
+        raise DetectorExecutionError("Text analysis timeout", code="detector_timeout", detector=detector) from None
     except (httpx.HTTPError, ValidationError, ValueError, OSError):
-        raise DetectorExecutionError("Qwen text analysis failed", detector="qwen_text") from None
+        raise DetectorExecutionError("Text analysis failed", detector=detector) from None
     finally:
         slots.release()
     if history and len(rows) <= 128:
         history.save_chunk(key, rows)
-    tokens: Final = result.usage.get("total_tokens")
-    verbose_proxy_logger.info(
-        "[LocalPresidio] route=qwen_text chars=%d elapsed_ms=%d tokens=%d",
-        len(text),
-        (time.monotonic() - started) * 1000,
-        tokens if isinstance(tokens, int) else 0,
-    )
     return rows

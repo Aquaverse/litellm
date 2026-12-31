@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .config import LocalPresidioConfig
+from .detector_metrics import cache_hit
 from .models import DetectedEntity
 
 _PACKED_SUFFIX: Final = ":chat:v1"
@@ -100,9 +101,11 @@ class AnalysisCache:
         payload: Final = json.dumps(material, ensure_ascii=False).encode("utf-8", "surrogatepass")
         return "local_presidio:onnx:" + hmac.digest(self._key, payload, "sha256").hex()
 
-    def qwen_key(self, text: str, endpoint: str, model: str) -> str:
-        payload: Final = json.dumps((endpoint, model, text), ensure_ascii=False).encode("utf-8", "surrogatepass")
-        return "local_presidio:qwen:v1:" + hmac.digest(self._key, payload, "sha256").hex()
+    def llm_key(self, text: str, endpoint: str, model: str, adapter: str) -> str:
+        payload: Final = json.dumps((adapter, endpoint, model, text), ensure_ascii=False).encode(
+            "utf-8", "surrogatepass"
+        )
+        return "local_presidio:llm:v1:" + hmac.digest(self._key, payload, "sha256").hex()
 
     @cached_property
     def _field_chunks(self) -> AnalysisCache:
@@ -141,10 +144,12 @@ class AnalysisCache:
         if values is None or len(values) != len(keys):
             return {text: OnnxAnalysis() for text in texts}
         rows: Final = {key: self._read(key, value) for key, value in zip(keys, values, strict=True)}
-        return {
+        loaded: Final = {
             text: rows[key] if rows[key].cached is not None or text not in packed else rows[packed[text]]
             for text, key in standalone.items()
         }
+        cache_hit("onnx", count=sum(row.cached is not None for row in loaded.values()))
+        return loaded
 
     def _encode(self, key: str, entities: tuple[DetectedEntity, ...]) -> str:
         payload: Final = _RESULT.dump_json((time.time() + self._ttl, entities)).decode()
