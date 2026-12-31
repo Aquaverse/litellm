@@ -74,6 +74,19 @@ These counters contain no input text or model answers and do not add tokens or c
 Each outbound attempt also emits a `LocalPresidio` server log with its backend, timing, failure count and
 available token counts, including when admission fails before a regular request log is created.
 
+## Qwen PII usage
+
+Proxy admins and admin viewers can open **Observability > Qwen PII usage** at `/ui/qwen-usage`.
+The report defaults to seven Beijing calendar days. `GET /guardrails/usage/qwen` takes inclusive
+`start_date` and `end_date` parameters in YYYY-MM-DD format for up to 31 days. It reads retained
+`local_presidio` entries from spend logs and matches each channel's detector model independently.
+A business model named Qwen does not count as a detection. Calls without a spend log are outside the report.
+
+The chart separates text from images and PDF pages. Average latency divides total attempt time by attempts.
+Calls saved sums cache hits and coalesced lookups. To estimate cost, enter the input and output prices
+in CNY per million tokens. The page applies those prices to reported usage across both channels until
+you reload or leave the page. These estimates never change spend or budgets.
+
 ## Optional Qwen text analysis
 
 Enable `qwen_text_enabled` only when the deployment may send unmasked text to the configured Qwen endpoint.

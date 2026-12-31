@@ -149,6 +149,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["customers", "default"],
   ["guardrails", "default"],
   ["guardrails-monitor", "default"],
+  ["qwen-usage", "default"],
   ["home", "default"],
   ["logging-and-alerts", "default"],
   ["logs", "fill"],

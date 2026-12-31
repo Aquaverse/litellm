@@ -18,6 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, iter_items, require_get
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.guardrails.qwen_usage import router as qwen_usage_router
 from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action, latency_columns_are_missing
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     _DailyMetricsRow = prisma_models.LiteLLM_DailyGuardrailMetrics | prisma_models.LiteLLM_DailyPolicyMetrics
 
 router: Final = APIRouter()
+router.include_router(qwen_usage_router)
 
 _EMPTY_UNITS: Final[Mapping[str, int]] = MappingProxyType({})
 _ACTION_SEVERITY: Final[Mapping[str, int]] = MappingProxyType({"not_run": 0, "passed": 1, "flagged": 2, "blocked": 3})

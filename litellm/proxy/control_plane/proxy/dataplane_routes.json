@@ -339,6 +339,7 @@
 {"path": "/guardrails/usage/detail/{guardrail_id}", "methods": ["GET"], "category": "management"},
 {"path": "/guardrails/usage/logs", "methods": ["GET"], "category": "management"},
 {"path": "/guardrails/usage/overview", "methods": ["GET"], "category": "management"},
+{"path": "/guardrails/usage/qwen", "methods": ["GET"], "category": "management"},
 {"path": "/guardrails/validate_blocked_words_file", "methods": ["POST"], "category": "management"},
 {"path": "/guardrails/{guardrail_id}", "methods": ["DELETE"], "category": "management"},
 {"path": "/guardrails/{guardrail_id}", "methods": ["GET"], "category": "management"},

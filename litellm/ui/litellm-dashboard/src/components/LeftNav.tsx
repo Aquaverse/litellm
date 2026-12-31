@@ -1,3 +1,4 @@
+import { guardrailUsageNav } from "@/components/GuardrailsMonitor/UsageNav";
 import { codexAccountsNav } from "@/components/codex-accounts/CodexAccountsNav";
 import { SidebarBrand } from "@/components/shared/SidebarBrand";
 import { GatewayLensNavigation } from "@/components/lens/GatewayLensNavigation";
@@ -49,7 +50,6 @@ import {
   FileText,
   FlaskConical,
   Folder,
-  HeartPulse,
   House,
   KeyRound,
   LayoutGrid,
@@ -402,13 +402,7 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.costOptimization",
       },
       { key: "logs", page: "logs", label: "shell.nav.items.logs", icon: <Activity {...ICON} /> },
-      {
-        key: "guardrails-monitor",
-        page: "guardrails-monitor",
-        label: "shell.nav.items.guardrailsMonitor",
-        icon: <HeartPulse {...ICON} />,
-        roles: rolesWithCapability("viewGuardrailUsage"),
-      },
+      ...guardrailUsageNav,
     ],
   },
   {

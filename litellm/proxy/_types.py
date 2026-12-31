@@ -1226,6 +1226,7 @@ class LiteLLMRoutes(enum.Enum):
             "/guardrails/submissions",
             "/guardrails/submissions/{guardrail_id}",
             "/guardrails/usage/overview",
+            "/guardrails/usage/qwen",
             "/policies/attachments/list",
             # MCP semantic filter settings (read).
             "/get/mcp_semantic_filter_settings",
