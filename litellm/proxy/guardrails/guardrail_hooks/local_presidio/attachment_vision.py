@@ -6,8 +6,12 @@ import base64
 import io
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from contextvars import copy_context
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Final, TypeAlias, TypeVar
 
 import httpx
@@ -17,9 +21,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 
+from .analysis_cache import AnalysisCache
 from .config import AttachmentVision, LocalPresidioConfig, TextEndpoint, TextLLM
 from .detector_metrics import (
     DetectorTrace,
+    cache_hit,
     capture_credential_block,
     capture_image,
     capture_rejection,
@@ -329,17 +335,14 @@ def _scan(png: bytes, check: LocalCheck, deadline: float, record: RecordCredenti
 
 def _classify(
     page: Page,
-    cfg: AttachmentVision,
+    items: tuple[Candidate, ...],
     categories: Mapping[str, str],
     check: LocalCheck,
     record: RecordCredential | None,
-) -> Page:
+) -> tuple[Page, tuple[SpanTuple, ...]]:
     from PIL import Image
 
-    if not categories:
-        return page
     with capture_rejection(page.original or page.png):
-        items: Final = _extract(page.png, cfg, categories, page.deadline)
         current = page  # rebind-ok: one local high-resolution retry without another network call
         hits = align(current.scan.text, items, categories)  # rebind-ok: retry only complete alignments
         if hits is None:
@@ -354,13 +357,11 @@ def _classify(
                 compact(page.scan.text[a:b]) not in compact(current.scan.text) for a, b, _, _ in page.spans
             ):
                 raise HTTPException(422, "attachment_alignment_failed")
-        return Page(
-            current.png,
-            current.scan,
-            tuple(dict.fromkeys((*current.spans, *hits))),
-            current.deadline,
-            page.original or page.png,
-        )
+        return replace(current, original=page.original or page.png), hits
+
+
+def _with_hits(page: Page, hits: tuple[SpanTuple, ...]) -> Page:
+    return replace(page, spans=tuple(dict.fromkeys((*page.spans, *hits))))
 
 
 _Input = TypeVar("_Input")
@@ -387,6 +388,95 @@ def require_readable(scans: tuple[_Scanned | None, ...]) -> tuple[_Scanned, ...]
     return tuple(page for page in scans if page is not None)
 
 
+@contextmanager
+def _page_errors() -> Generator[None, None, None]:
+    try:
+        yield
+    except HTTPException:
+        raise
+    except httpx.TimeoutException:
+        raise HTTPException(504, "attachment_timeout") from None
+    except (
+        httpx.HTTPError,
+        ImportError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        OverflowError,
+        IndexError,
+        KeyError,
+        TypeError,
+    ):
+        # Native decoders, validation errors and provider bodies may include raw values.
+        raise HTTPException(503, "attachment_analysis_failed") from None
+
+
+@dataclass(frozen=True, repr=False)
+class PageBatch:
+    """The entire request has passed local checks. Only provider I/O runs concurrently."""
+
+    pages: tuple[Page, ...]
+    cfg: AttachmentVision
+    categories: Mapping[str, str]
+    check_retry: LocalCheck
+    record: RecordCredential | None
+    history: AnalysisCache | None
+    deadline: float
+
+    def _request(self, page: Page) -> tuple[Candidate, ...]:
+        with capture_rejection(page.original or page.png):
+            return _extract(page.png, self.cfg, self.categories, self.deadline)
+
+    def _requests(self, pages: tuple[Page, ...]) -> Generator[tuple[Candidate, ...], None, None]:
+        workers: Final = min(self.cfg.concurrency, len(pages))
+        if workers < 2:
+            yield from map(self._request, pages)
+            return
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="presidio-vision") as pool:
+            futures: Final = tuple(pool.submit(copy_context().run, self._request, page) for page in pages)
+            try:
+                for future in futures:
+                    yield future.result()
+            finally:
+                for future in futures:
+                    future.cancel()
+
+    @cached_property
+    def classified(self) -> tuple[Page, ...]:
+        with _page_errors():
+            remaining(self.deadline)
+            if not self.categories:
+                return self.pages
+            # Exact duplicate inputs share the same preflight Page. Keep the first occurrence order.
+            unique: Final = {id(page): page for page in self.pages}
+            history: Final = self.history
+            keys: Final = (
+                {i: history.vision_key(p.png, p.scan.text, self.cfg, self.categories) for i, p in unique.items()}
+                if history
+                else {}
+            )
+            cached: Final[Mapping[str, tuple[DetectedEntity, ...]]] = (
+                history.load_chunks(tuple(keys.values())) if history else {}
+            )
+            if cached:
+                cache_hit("vision", self.cfg.model, count=len(cached))
+            resolved: Final = {
+                i: _with_hits(unique[i], tuple((e.start, e.end, e.entity_type, e.score) for e in cached[key]))
+                for i, key in keys.items()
+                if key in cached
+            }
+            missing: Final = tuple(p for i, p in unique.items() if i not in resolved)
+            with closing(self._requests(missing)) as results:
+                for page, items in zip(missing, results, strict=True):
+                    aligned, hits = _classify(page, items, self.categories, self.check_retry, self.record)
+                    resolved[id(page)] = _with_hits(aligned, hits)
+                    # A high-resolution retry can change the transcript. Never replay its offsets.
+                    if history and aligned.scan is page.scan:
+                        history.save_chunk(keys[id(page)], tuple(DetectedEntity(*hit) for hit in hits))
+            remaining(self.deadline)
+            return tuple(resolved[id(p)] for p in self.pages)
+
+
 def prepare_pages(
     cfg: AttachmentVision,
     inputs: tuple[tuple[bytes, str], ...],
@@ -396,10 +486,11 @@ def prepare_pages(
     restricted: bool,
     deadline: float,
     before_classify: Callable[[tuple[str, ...]], None] | None = None,
-) -> tuple[Page, ...]:
+    history: AnalysisCache | None = None,
+) -> PageBatch:
     if restricted and cfg.endpoint_scope == "external" and categories:
         raise HTTPException(403, "external_attachment_forbidden")
-    try:
+    with _page_errors():
         if len(inputs) > 32 or sum(len(raw) for raw, _ in inputs) > 64 * 1024 * 1024:
             raise HTTPException(422, "attachment_limit")
         # Managed requests collect only distinct kinds across local scans. Other callers reject immediately.
@@ -424,10 +515,14 @@ def prepare_pages(
                 _check_credentials(layer, record, method="attachment_text")
                 check(layer)
 
+        seen: Final[dict[bytes, Page]] = {}  # mutable-ok: discard page bytes after this request
+
         def read(raw: bytes) -> Page:
             png: Final = normalize(raw)
-            with capture_rejection(png):
-                return _scan(png, check, deadline, record)
+            if png not in seen:
+                with capture_rejection(png):
+                    seen[png] = _scan(png, check, deadline, record)
+            return seen[png]
 
         scans: Final = (
             scan_readable((raw for raw, _ in inputs), read)
@@ -443,23 +538,5 @@ def prepare_pages(
             verify()
             return spans
 
-        classified: Final = tuple(_classify(page, cfg, categories, check_retry, record) for page in pages)
-    except HTTPException:
-        raise
-    except httpx.TimeoutException:
-        raise HTTPException(504, "attachment_timeout") from None
-    except (
-        httpx.HTTPError,
-        ImportError,
-        ValueError,
-        OSError,
-        RuntimeError,
-        OverflowError,
-        IndexError,
-        KeyError,
-        TypeError,
-    ):
-        # Native decoders, validation errors and provider bodies may include raw values.
-        raise HTTPException(503, "attachment_analysis_failed") from None
-    remaining(deadline)
-    return classified
+        remaining(deadline)
+        return PageBatch(pages, cfg, categories, check_retry, record, history, deadline)

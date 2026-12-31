@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
@@ -28,6 +28,7 @@ from .address_rules import remote_address_end, split_address_list
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .attachment_vision import (
     Page,
+    PageBatch,
     is_ocr_footer,
     ocr_credential_labels,
     ocr_credentials,
@@ -762,7 +763,13 @@ def _remote_history(
     enforce_local_only_boundaries(
         {}, config, local_only=config.local_only or tier.local_only, has_external_model_provider=False
     )
-    if not session or tier.no_retention or config.session_map_ttl_seconds <= 0:
+    return _session_history(config, session, tier)
+
+
+def _session_history(
+    config: LocalPresidioConfig, session: ManagedSession | None, tier: EffectiveRequestPolicy
+) -> AnalysisCache | None:
+    if not session or any((tier.no_retention, config.default_no_retention, config.session_map_ttl_seconds <= 0)):
         return None
     digest: Final = session.digest
     if not digest:
@@ -1268,6 +1275,34 @@ def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntit
     return tuple(dict.fromkeys(detected()))
 
 
+class PageTextChanged(Exception):
+    """Local high-resolution retry changed the field text, invalidating its earlier offsets."""
+
+
+def _inspect_fields(
+    context: ScanContext,
+    parts: tuple[tuple[Source, str], ...],
+    has_text: bool,
+    analyze: Callable[[], Mapping[str, tuple[Match, ...]]],
+) -> tuple[Mapping[int, tuple[SpanTuple, ...]], Mapping[str, tuple[Match, ...]]]:
+    pending: Final = context.pending_pages
+    if pending is None:
+        return {}, analyze()
+
+    def classify() -> Mapping[int, tuple[SpanTuple, ...]]:
+        pages: Final = dict(zip(context.ocr_fields, pending.classified, strict=True))
+        if any(parts[i][1] != page.scan.text for i, page in pages.items()):
+            raise PageTextChanged
+        return {i: page.spans for i, page in pages.items()}
+
+    if not has_text:
+        return classify(), {}
+    # Do not start either provider until all local body and page checks succeed.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="presidio-body") as pool:
+        future: Final = pool.submit(copy_context().run, analyze)
+        return classify(), future.result()
+
+
 def _scan_fields(
     parts: tuple[tuple[Source, str], ...],
     policy: Privacy,
@@ -1349,15 +1384,22 @@ def _scan_fields(
         for i, (text, enabled, windows) in enumerate(keys)
         if i in model_ranges and (blocking or (enabled and windows != model_ranges[i])) and text.strip()
     }
-    if not any(fields) and not local_samples:
+    pending: Final = context.pending_pages
+    if not any(fields) and not local_samples and not pending:
         return local
     local_hits: Final = {
         text: _detected(text, _sample(text, secrets.get(text, ())), detector, OnnxAnalysis(cached=()))
         for text in dict.fromkeys(local_samples.values())
     }
     optional: Final = policy.scope != "all" and not blocking
-    cache: Final = _analyze_fields(
-        fields, secrets, detector, context, tier, optional=optional, body_enabled=prefs.body_opt_in
+
+    visual, cache = _inspect_fields(
+        context,
+        parts,
+        any(fields),
+        lambda: _analyze_fields(
+            fields, secrets, detector, context, tier, optional=optional, body_enabled=prefs.body_opt_in
+        ),
     )
 
     def detected(index: int) -> Iterator[Match]:
@@ -1407,7 +1449,10 @@ def _scan_fields(
         resolved: Final = _field_matches(text, extra, policy, ranges.get(index))
         return tuple(dict.fromkeys(_address_matches(text, (*baseline, *resolved))))
 
-    return tuple(scan(i, src, matches) for i, ((src, _), matches) in enumerate(zip(parts, local, strict=True)))
+    return tuple(
+        scan(i, src, (*matches, *_visual_matches(text, policy, visual[i], keys[i][1])) if i in visual else matches)
+        for i, ((src, text), matches) in enumerate(zip(parts, local, strict=True))
+    )
 
 
 def _inline_files(text: str, direct: InputRanges) -> Iterator[re.Match[str]]:
@@ -1745,7 +1790,8 @@ def managed_pages(
     prefs: Preferences,
     metadata: Mapping[str, object] | None,
     deadline: float,
-) -> tuple[tuple[Page, ...], tuple[Category, ...]] | None:
+    session: ManagedSession,
+) -> tuple[tuple[Page, ...], PageBatch | None, tuple[Category, ...]] | None:
     cfg: Final = gateway_detector().config
     vision: Final = cfg.attachment_vision
     if not vision:
@@ -1775,7 +1821,7 @@ def managed_pages(
     constraints: Final = extract_privacy_constraints({"metadata": metadata or {}}, cfg)
     restricted: Final = tier.local_only or tier.no_retention or restrict_external(cfg, constraints)
     try:
-        pages: Final = prepare_pages(
+        batch: Final = prepare_pages(
             vision,
             inputs,
             categories,
@@ -1783,15 +1829,22 @@ def managed_pages(
             restricted=restricted,
             deadline=deadline,
             before_classify=reject_blocked_pages,
+            history=None if restricted else _session_history(cfg, session, tier),
         )
+        # A model-detected block must stop the body before it can leave the gateway.
+        blocking: Final = any(policy.mode(c) == "block" for c in _ENTITIES if c != "TERM")
+        eligible: Final = categories and vision.concurrency > 1 and policy.enabled("body", prefs)
+        if eligible and not blocking and text_endpoint(cfg, constraints, tier):
+            return batch.pages, batch, ()
+        final_pages: Final = batch.classified
     except PrivacyBlocked as exc:
-        return (), tuple(category for _, category in exc.reasons)
+        return (), None, tuple(category for _, category in exc.reasons)
     except HTTPException as exc:
         if exc.status_code == 422 and exc.detail == "no_image_text":
             # Complete the local body checks before reporting an unreadable attachment.
             return None
         raise
-    return pages, ()
+    return final_pages, None, ()
 
 
 def _blocked_protection(

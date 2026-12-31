@@ -603,6 +603,7 @@ def _check(
         check_target(chat.model)
         if "image" not in cfg.admitted_modalities:
             raise HTTPException(422, "unsupported_modality")
+    session: Final = _analysis_session(org, chat, access, cache, sources)
     vision_result: Final = (
         managed_pages(
             tuple((image.raw, image.layer) for image in images.values()),
@@ -610,13 +611,14 @@ def _check(
             prefs,
             chat.metadata,
             time.monotonic() + vision.request_deadline_seconds,
+            session,
         )
         if vision
-        else ((), ())
+        else ((), None, ())
     )
-    pages, blocked_pages = vision_result or ((), ())
+    initial, pending, blocked_pages = vision_result or ((), None, ())
     local: Final = scan_readable(images.values(), ImagePart.scan) if scan and not vision else ()
-    recognized: Final = tuple(page.scan.text for page in pages) or tuple(line.text if line else "" for line in local)
+    recognized: Final = tuple(page.scan.text for page in initial) or tuple(line.text if line else "" for line in local)
     protected, messages, tools = protect_chat(
         chat.messages,
         chat.tools,
@@ -625,11 +627,12 @@ def _check(
         prefs,
         recognized,
         image_positions=tuple(images) if recognized else (),
-        visual_spans=tuple(page.spans for page in pages),
+        visual_spans=tuple(page.spans for page in initial),
+        pending_pages=pending,
         blocked_pages=blocked_pages,
         unreadable_image=vision_result is None or None in local,
         visual_names=frozenset(images) if vision else frozenset(),
-        session=_analysis_session(org, chat, access, cache, sources),
+        session=session,
         metadata=chat.metadata,
         message_indexes=layout.indexes if layout else (),
         word_breaks=layout.word_breaks if layout else {},
@@ -637,6 +640,7 @@ def _check(
     )
     if not layout or not images or protected.blocked:
         return _Checked(protected, messages, tools)
+    pages: Final = pending.classified if pending else initial
     scans: Final = require_readable(local)
     pictures: Final = (
         {

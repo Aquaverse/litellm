@@ -14,7 +14,8 @@ from fastapi import HTTPException
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
-from .attachment_vision import Page, check_target, image_url, prepare_pages, restrict_external
+from .analysis_cache import AnalysisCache
+from .attachment_vision import Page, PageBatch, check_target, image_url, prepare_pages, restrict_external
 from .config import LocalPresidioConfig
 from .models import ReplacementEdit, SpanTuple, TextSegment
 from .page_renderer import render_pdf
@@ -188,21 +189,49 @@ def _select(
     return tuple(carriers)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedInputs:
+    carriers: tuple[Carrier, ...]
+    sizes: tuple[int, ...]
+    batch: PageBatch
+
+    def jobs(self) -> tuple[Job, ...]:
+        pages: Final = iter(self.batch.classified)
+        jobs: Final[list[Job]] = []  # mutable-ok: bind the verified page order to source locations
+        for carrier, size in zip(self.carriers, self.sizes, strict=True):
+            batch = tuple(next(pages) for _ in range(size))
+            segments = tuple(
+                TextSegment(
+                    "user",
+                    page.scan.text,
+                    None,
+                    True,
+                    detect_language(page.scan.text),
+                    page.spans,
+                    field_path=f"{carrier.path}.page[{idx}]",
+                )
+                for idx, page in enumerate(batch)
+            )
+            jobs.append(Job(carrier, batch, segments))
+        return tuple(jobs)
+
+
 def prepare(
     data: Mapping[str, object],
     cfg: LocalPresidioConfig,
     policy: EffectiveRequestPolicy,
     constraints: RequestPrivacyConstraints,
-) -> tuple[Job, ...]:
+    history: AnalysisCache | None,
+) -> PreparedInputs | None:
     from .privacy import vision_categories
 
     vision: Final = cfg.attachment_vision
     if not vision:
-        return ()
+        return None
     deadline: Final = time.monotonic() + vision.request_deadline_seconds
     carriers: Final = _select(data, cfg, policy)
     if not carriers:
-        return ()
+        return None
     check_target(data.get("model"))
     local: Final = PiiDetector(cfg, analyzer=RegexFallbackAnalyzer())
     kinds: Final = (
@@ -230,33 +259,17 @@ def prepare(
         raise
     except (ImportError, ValueError, OSError, RuntimeError, OverflowError, IndexError, KeyError, TypeError):
         raise HTTPException(422, "invalid_attachment") from None
-    pages: Final = iter(
-        prepare_pages(
-            vision,
-            tuple(chain.from_iterable(groups)),
-            categories,
-            check,
-            restricted=restrict_external(cfg, constraints),
-            deadline=deadline,
-        )
+    batch: Final = prepare_pages(
+        vision,
+        tuple(chain.from_iterable(groups)),
+        categories,
+        check,
+        restricted=restrict_external(cfg, constraints),
+        deadline=deadline,
+        history=history,
     )
-    jobs: Final[list[Job]] = []  # mutable-ok: bind the verified page order to source locations
-    for carrier, group in zip(carriers, groups, strict=True):
-        batch = tuple(next(pages) for _ in group)
-        segments = tuple(
-            TextSegment(
-                "user",
-                page.scan.text,
-                None,
-                True,
-                detect_language(page.scan.text),
-                page.spans,
-                field_path=f"{carrier.path}.page[{idx}]",
-            )
-            for idx, page in enumerate(batch)
-        )
-        jobs.append(Job(carrier, batch, segments))
+    for carrier in carriers:
         kind = carrier.part["type"]
         carrier.part.clear()
         carrier.part["type"] = kind
-    return tuple(jobs)
+    return PreparedInputs(carriers, tuple(map(len, groups)), batch)

@@ -40,7 +40,7 @@ from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLM
 from . import vision_inputs
 from .analysis_cache import AnalysisCache
 from .attachment_vision import text_endpoint
-from .config import LocalPresidioConfig
+from .config import LocalPresidioConfig, TextEndpoint
 from .contact_checks import hide_check_results, requested_checks
 from .detector_metrics import DetectorMetrics, collect_metrics, is_policy_block
 from .dual_check import (
@@ -1081,6 +1081,40 @@ class LocalPresidioGuardrail(CustomGuardrail):
         shared: Final = (cache or self._shared_analysis_cache) if scope and not constraints.local_only else None
         return AnalysisCache(shared or self._local_analysis_cache, cfg, scope, join_scope=join_scope if auth else "")
 
+    async def _inspect_inputs(
+        self,
+        pending: vision_inputs.PreparedInputs | None,
+        dialogue: tuple[TextSegment, ...],
+        payload_version: str,
+        is_internal_call: bool,
+        history: AnalysisCache | None,
+        endpoint: TextEndpoint | None,
+    ) -> tuple[tuple[vision_inputs.Job, ...], tuple[int, int, int, int]]:
+        async def inspect_dialogue() -> tuple[int, int, int, int]:
+            if not dialogue:
+                return (0, 0, 0, 0)
+            return await self._dual_check.inspect_segments(
+                segments=dialogue,
+                payload_version=payload_version,
+                is_internal_call=is_internal_call,
+                history=history,
+                endpoint=endpoint,
+            )
+
+        overlap: Final = bool(dialogue and endpoint)
+        if pending and pending.batch.cfg.concurrency > 1 and overlap:
+            # Join both before propagating failures. Neither branch publishes aliases.
+            jobs, counts = await asyncio.gather(
+                asyncio.to_thread(pending.jobs), inspect_dialogue(), return_exceptions=True
+            )
+            if isinstance(jobs, BaseException):
+                raise jobs
+            if isinstance(counts, BaseException):
+                raise counts
+            return jobs, counts
+        visual: Final = await asyncio.to_thread(pending.jobs) if pending else ()
+        return visual, await inspect_dialogue()
+
     async def _collect_image_segments(
         self,
         messages: Sequence[object],
@@ -1261,14 +1295,30 @@ class LocalPresidioGuardrail(CustomGuardrail):
         messages: Final[Sequence[object]] = as_object_list(data.get("messages")) or ()
         is_context_summary: Final = clean_request_history(messages) if messages else False
         scan_visual: Final = policy.enabled or choices is None or choices[1]
-        visual: Final = (
-            await asyncio.to_thread(vision_inputs.prepare, data, cfg, policy, constraints)
+        raw_session_key: Final = (
+            "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
+        )
+        page_history: Final = (
+            AnalysisCache(
+                cache or self._shared_analysis_cache or self._local_analysis_cache,
+                cfg,
+                f"vision:{raw_session_key}:{policy.policy_version}",
+            )
+            if cfg.attachment_vision
+            and scan_visual
+            and raw_session_key
+            and cfg.session_map_ttl_seconds > 0
+            and not (cfg.default_no_retention or constraints.local_only or cfg.local_only)
+            else None
+        )
+        pending: Final = (
+            await asyncio.to_thread(vision_inputs.prepare, data, cfg, policy, constraints, page_history)
             if cfg.attachment_vision and scan_visual
-            else ()
+            else None
         )
         pdf_jobs, pdf_segments = (
             ((), ())
-            if visual
+            if pending
             else await prepare_pdf_jobs(
                 data,
                 cfg,
@@ -1279,7 +1329,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         agg_changed, agg_actions, agg_paths = prepare_structured_records_if_aggregated(data, policy=policy)
         skip_pdf_ids: Final = frozenset(id(job.carrier_dict) for job in pdf_jobs) | frozenset(
-            id(item.carrier.part) for item in visual
+            id(carrier.part) for carrier in (pending.carriers if pending else ())
         )
         image_jobs, image_segments, ocr_only_segments = await self._collect_image_segments(
             messages, skip_pdf_ids, scan_images=choices is None or choices[1]
@@ -1297,9 +1347,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 keep_provider_text_for_logging(details)
             else:
                 _ensure_no_payload_logging_controls(data)
-        raw_session_key: Final = (
-            "" if constraints.no_retention else self._state_store.session_key(data, user_api_key_dict)
-        )
         if raw_session_key:
             self._canonicalize_session_history(view.segments, self._state_store.session_restore_map(raw_session_key))
         post_l4_texts: Final = snapshot_payload_texts(view.segments)
@@ -1328,12 +1375,9 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
 
         regular: Final = (*view.segments, *ocr_only_segments, *pdf_segments)
-        pages: Final = tuple(chain.from_iterable(job.segments for job in visual))
-        all_segments: Final = (*regular, *pages)
         text_segments: Final = tuple(seg for seg in regular if seg.analyze and seg.text.strip())
-        analyze_segments: Final = (*text_segments, *pages)
-        has_policy_work: Final = bool(visual or pdf_jobs or agg_changed or policy.enabled)
-        if not analyze_segments and not has_policy_work:
+        has_policy_work: Final = bool(pending or pdf_jobs or agg_changed or policy.enabled)
+        if not text_segments and not has_policy_work:
             return data
 
         instructions: Final = tuple(seg for seg in text_segments if seg.role == "system")
@@ -1343,17 +1387,14 @@ class LocalPresidioGuardrail(CustomGuardrail):
             if dialogue and (cfg.remote_analyzer_url or cfg.text_llm)
             else None
         )
-        dialogue_counts: Final = (
-            await self._dual_check.inspect_segments(
-                segments=dialogue,
-                payload_version=payload_version,
-                is_internal_call=is_internal_call,
-                history=history,
-                endpoint=None if is_internal_call or managed else text_endpoint(cfg, constraints, policy),
-            )
-            if dialogue
-            else (0, 0, 0, 0)
+        endpoint: Final = None if is_internal_call or managed else text_endpoint(cfg, constraints, policy)
+
+        visual, dialogue_counts = await self._inspect_inputs(
+            pending, dialogue, payload_version, is_internal_call, history, endpoint
         )
+        pages: Final = tuple(chain.from_iterable(job.segments for job in visual))
+        all_segments: Final = (*regular, *pages)
+        analyze_segments: Final = (*text_segments, *pages)
         system_counts: Final = (
             await self._system_check.inspect_segments(
                 segments=instructions, payload_version=payload_version, is_internal_call=is_internal_call

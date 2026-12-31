@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
 from typing import Final
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
@@ -23,6 +24,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import ValidationError
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import guardrail_log_entries
 from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
 from litellm.litellm_core_utils.served_output_texts import (
@@ -33,7 +35,8 @@ from litellm.litellm_core_utils.served_output_texts import (
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio import rejected_images
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, rejected_images
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
@@ -55,7 +58,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.private_preview imp
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import configure_proxy_spend_masking
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.vision_pixels import encode, recognize
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.vision_pixels import Scan, encode, recognize
 from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
@@ -488,6 +491,224 @@ async def test_mixed_request_single_page_calls_and_shared_alias(monkeypatch: pyt
         result = await guard.async_post_call_success_hook(request, UserAPIKeyAuth(), response)
         assert json.loads(result.choices[0].message.content) == {alias: [_NUMBER, 2]}
         assert _NUMBER not in response.choices[0].message.content
+
+
+def _multimodal_guard() -> LocalPresidioGuardrail:
+    cfg: Final = replace(
+        _config(concurrency=4),
+        remote_analyzer_url="http://127.0.0.1:5001",
+        qwen_text_enabled=True,
+        qwen_text_min_chars=1,
+    )
+    return LocalPresidioGuardrail(config=cfg)
+
+
+def _text_reply() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "model": "qwen3.8-27b",
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"items":[]}'}}],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_three_pages_overlap_with_caption(monkeypatch: pytest.MonkeyPatch, managed: bool) -> None:
+    guard: Final = _multimodal_guard()
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    barrier: Final = Barrier(4, timeout=8)
+    parts: Final = [
+        {"type": "text", "text": "Please check 82 items."},
+        {"type": "image_url", "image_url": {"url": image_url(encode(_image(1)))}},
+        {"type": "file", "file": {"filename": "batch.pdf", "file_data": _pdf()}},
+    ]
+    request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        content: Final = json.loads(request.content)["messages"][-1]["content"]
+        barrier.wait()
+        if isinstance(content, str):
+            assert "82 items" in content and "Sample" not in content
+            return _text_reply()
+        return _reply()
+
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(side_effect=reply)
+        if managed:
+            checked = _checked(request, Privacy(scope="all"))
+            outgoing = checked.messages[0].model_dump()["content"]
+        else:
+            await guard.async_pre_call_hook(data=request)
+            outgoing = request["messages"][0]["content"]
+        assert route.call_count == 4
+    assert outgoing[0]["text"] == "Please check 82 items."
+    assert len(outgoing[1::2]) == 3
+    for number, part in enumerate(outgoing[1::2], 1):
+        scan = recognize(base64.b64decode(part["image_url"]["url"].split(",")[1]), time.monotonic() + 10)
+        assert f"Sample{number}" in scan.text.replace(" ", "")
+        assert _NUMBER not in scan.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_duplicate_pages_reuse_only_authenticated_session_offsets(
+    monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    cache: Final = DualCache()
+    url: Final = image_url(encode(_image(1)))
+
+    async def send(member: str, session: str, *, private: bool = False) -> None:
+        parts: Final = [{"type": "image_url", "image_url": {"url": url}} for _ in range(2)]
+        data: Final = {
+            "model": "demo",
+            "messages": [{"role": "user", "content": parts}],
+            "metadata": {"session_id": session, "no_retention": private} if session else {},
+        }
+        if managed:
+            fields, layout = expand(json.dumps(data).encode())
+            access = gateway_runtime._Access(
+                Identity(member_id=member, instance_id="device"),
+                None,
+                Settings(version=1, payload=Privacy(scope="all").model_dump()),
+                Settings(),
+            )
+            checked = gateway_runtime._check(gateway_runtime.Chat.model_validate(fields), layout, access, "org", cache)
+            outgoing = checked.messages[0].model_dump()["content"]
+            assert tuple(checked.protected.restore.values()) == (_NUMBER,)
+        else:
+            await guard.async_pre_call_hook(UserAPIKeyAuth(user_id=member), cache, data)
+            outgoing = data["messages"][0]["content"]
+        assert len(outgoing) == 2
+        assert all(item["image_url"]["url"] != url for item in outgoing)
+
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        await send("alice", "first")
+        assert route.call_count == 1
+        await send("alice", "first")
+        assert route.call_count == 1
+        await send("alice", "second")
+        await send("bob", "first")
+        assert route.call_count == 3
+        await send("alice", "")
+        await send("alice", "")
+        assert route.call_count == 5
+        await send("alice", "first", private=True)
+        await send("alice", "first", private=True)
+        assert route.call_count == 7
+
+
+def test_visual_cache_checks_pixels_ocr_policy_and_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg: Final = _config()
+    vision: Final = cfg.attachment_vision
+    assert vision
+    backend: Final = DualCache()
+    cache: Final = AnalysisCache(backend, cfg, "scope")
+    categories: Final = {"PHONE": "PHONE_NUMBER"}
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+    scan: Final = recognize(png, deadline)
+    key: Final = cache.vision_key(png, scan.text, vision, categories)
+
+    def run() -> tuple[attachment_vision.Page, ...]:
+        return attachment_vision.prepare_pages(
+            vision, ((png, ""),), categories, lambda _: (), restricted=False, deadline=deadline, history=cache
+        ).classified
+
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        first = run()
+        packed = backend.get_cache(key=key)
+        assert packed and _NUMBER not in str(packed) and "Sample" not in str(packed)
+        assert _NUMBER not in key and "Sample" not in key
+        assert key != cache.vision_key(encode(_image(2)), scan.text, vision, categories)
+        assert key != cache.vision_key(png, scan.text + " ", vision, categories)
+        assert key != cache.vision_key(png, scan.text, vision, {"PERSON": "PERSON"})
+        assert key != AnalysisCache(backend, cfg, "other").vision_key(png, scan.text, vision, categories)
+        assert run()[0].spans == first[0].spans and route.call_count == 1
+        backend.set_cache(key=key, value={"signed": packed["signed"] + "!"})
+        assert run()[0].spans == first[0].spans and route.call_count == 2
+        monkeypatch.setattr(attachment_vision, "recognize", lambda *_: Scan("password=" + "sample", ()))
+        with pytest.raises(HTTPException, match="attachment_credential"):
+            run()
+        assert route.call_count == 2
+
+
+def test_vision_failure_does_not_seed_cache_and_empty_results_are_reusable() -> None:
+    cfg: Final = _config()
+    vision: Final = cfg.attachment_vision
+    assert vision
+    history: Final = AnalysisCache(DualCache(), cfg, "scope")
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+
+    def run() -> tuple[attachment_vision.Page, ...]:
+        return attachment_vision.prepare_pages(
+            vision,
+            ((png, ""),),
+            {"PERSON": "PERSON"},
+            lambda _: (),
+            restricted=False,
+            deadline=deadline,
+            history=history,
+        ).classified
+
+    empty: Final = httpx.Response(
+        200,
+        json={"model": vision.model, "choices": [{"finish_reason": "stop", "message": {"content": '{"entities":[]}'}}]},
+    )
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(side_effect=[httpx.Response(503), empty])
+        with pytest.raises(HTTPException, match="attachment_analysis_failed"):
+            run()
+        assert run()[0].spans == ()
+        assert run()[0].spans == ()
+        assert route.call_count == 2
+
+
+def test_pending_pages_keep_local_denials_ahead_of_both_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_multimodal_guard()])
+    parts: Final = [
+        {"type": "text", "text": "Please check 82 items."},
+        *({"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2)),
+    ]
+    request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
+    scans: Final = iter(("Invoice 82", "password=" + "sample"))
+    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: Scan(next(scans), ()))
+    with respx.mock as provider:
+        with pytest.raises(HTTPException, match="privacy_blocked"):
+            _checked(request, Privacy(scope="all"))
+        assert not provider.calls
+
+
+def test_managed_parallel_high_resolution_retry_realigns_before_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_multimodal_guard()])
+    original: Final = encode(_image(1))
+    parts: Final = [
+        {"type": "text", "text": "Please check 82 items."},
+        {"type": "image_url", "image_url": {"url": image_url(original)}},
+    ]
+
+    def read(png: bytes, deadline: float) -> Scan:
+        scan: Final = recognize(png, deadline)
+        return replace(scan, text="Sample 1") if png == original else scan
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        return _reply() if isinstance(json.loads(request.content)["messages"][-1]["content"], list) else _text_reply()
+
+    monkeypatch.setattr(attachment_vision, "recognize", read)
+    with respx.mock as provider:
+        route = provider.post(_URL + "/chat/completions").mock(side_effect=reply)
+        result = _checked({"model": "demo", "messages": [{"role": "user", "content": parts}]}, Privacy(scope="all"))
+        assert sum(isinstance(json.loads(c.request.content)["messages"][-1]["content"], list) for c in route.calls) == 1
+        assert tuple(result.protected.restore.values()) == (_NUMBER,)
+        outgoing = result.messages[0].model_dump()["content"][1]["image_url"]["url"]
+        scan = recognize(base64.b64decode(outgoing.split(",")[1]), time.monotonic() + 10)
+        assert _NUMBER not in scan.text
 
 
 @pytest.mark.asyncio

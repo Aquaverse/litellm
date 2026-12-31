@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import time
@@ -15,7 +16,7 @@ from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
-from .config import LocalPresidioConfig
+from .config import AttachmentVision, LocalPresidioConfig
 from .detector_metrics import cache_hit
 from .models import DetectedEntity
 
@@ -110,6 +111,22 @@ class AnalysisCache:
             "utf-8", "surrogatepass"
         )
         return "local_presidio:llm:v1:" + hmac.digest(self._key, payload, "sha256").hex()
+
+    def vision_key(self, png: bytes, text: str, endpoint: AttachmentVision, categories: Mapping[str, str]) -> str:
+        # Bind offsets to both the pixels sent to the model and the exact local OCR transcript.
+        payload: Final = json.dumps(
+            (
+                "vision:v1",
+                endpoint.base_url,
+                endpoint.endpoint_scope,
+                endpoint.model,
+                endpoint.api_key.get_secret_value(),
+                tuple(categories.items()),
+                hashlib.sha256(png).hexdigest(),
+                text,
+            )
+        ).encode()
+        return "local_presidio:vision:v1:" + hmac.digest(self._key, payload, "sha256").hex()
 
     @cached_property
     def _field_chunks(self) -> AnalysisCache:

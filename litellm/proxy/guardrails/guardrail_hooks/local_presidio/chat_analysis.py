@@ -24,6 +24,7 @@ from .recognizers import (
 )
 
 if TYPE_CHECKING:
+    from .attachment_vision import PageBatch
     from .privacy import Category
 
 SHORT_DIALOGUE_CHARS: Final = 384
@@ -37,6 +38,7 @@ class ManagedSession:
 
 @dataclass(frozen=True, slots=True)
 class ScanContext:
+    pending_pages: PageBatch | None = None
     visual: Mapping[int, tuple[SpanTuple, ...]] = field(default_factory=dict[int, tuple[SpanTuple, ...]])
     session: ManagedSession | None = None
     symbols: frozenset[int] = frozenset()

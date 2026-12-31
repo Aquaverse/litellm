@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from itertools import chain, groupby
@@ -16,6 +16,7 @@ from pydantic import Field, JsonValue, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 
 from . import privacy as policies
+from .attachment_vision import PageBatch
 from .chat_analysis import ManagedSession, ScanContext, trusted_tool
 from .input_sources import InputRanges, input_range_slice, openclaw_input_ranges
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, SpanTuple
@@ -309,6 +310,34 @@ def _ocr_ranges_after_cleanup(original: str, cleaned: str, ranges: InputRanges) 
     return tuple((start - shift, end - shift) for start, end in ranges)
 
 
+def _check_size(fields: Sequence[tuple[Source, str]], messages: tuple[Message, ...]) -> None:
+    if sum(len(text) for _, text in fields) + sum(len(m.content) for m in messages) > MAX_CHAT_CHARS:
+        raise HTTPException(422, "managed_text_limit")
+
+
+def _inspect_chat(
+    inspect: Callable[[tuple[tuple[Source, str], ...], ScanContext], Protection],
+    fields: tuple[tuple[Source, str], ...],
+    messages: tuple[Message, ...],
+    context: ScanContext,
+) -> Protection:
+    try:
+        return inspect(fields, context)
+    except policies.PageTextChanged:
+        if not context.pending_pages:
+            raise
+        # Realign the local rules before any aliases are issued. Reuse the completed vision result.
+        pages: Final = dict(zip(context.ocr_fields, context.pending_pages.classified, strict=True))
+        rescanned: Final = replace(
+            context, pending_pages=None, visual={**context.visual, **{i: page.spans for i, page in pages.items()}}
+        )
+        updated: Final[tuple[tuple[Source, str], ...]] = tuple(
+            (src, pages[i].scan.text if i in pages else text) for i, (src, text) in enumerate(fields, len(messages))
+        )
+        _check_size(updated, messages)
+        return inspect(updated, rescanned)
+
+
 def protect_chat(
     messages: tuple[Message, ...],
     tools: tuple[Tool, ...] | None,
@@ -324,6 +353,7 @@ def protect_chat(
     ocr_ranges: Mapping[int, InputRanges] = MappingProxyType({}),
     image_positions: tuple[int, ...] = (),
     visual_spans: tuple[tuple[SpanTuple, ...], ...] = (),
+    pending_pages: PageBatch | None = None,
     visual_names: frozenset[int] = frozenset(),
     blocked_pages: tuple[Category, ...] = (),
     unreadable_image: bool = False,
@@ -367,8 +397,7 @@ def protect_chat(
     definitions: Final = range(first, len(messages) + len(parts))
     for text in image_texts:
         collect("attachment", text)
-    if sum(len(text) for _, text in parts) + sum(len(m.content) for m in messages) > MAX_CHAT_CHARS:
-        raise HTTPException(422, "managed_text_limit")
+    _check_size(parts, messages)
     # Strip client-only notices before scanning the next turn, after checking the original request size.
     history: Final = tuple({"role": msg.role, "content": msg.content} for msg in messages)
     summary: Final = clean_request_history(history)
@@ -404,6 +433,7 @@ def protect_chat(
         image_start + offset for offset, position in enumerate(image_positions) if position in notice_users
     )
     context: Final = ScanContext(
+        pending_pages=pending_pages,
         visual={**dict.fromkeys(visual_names, ()), **{image_start + i: spans for i, spans in enumerate(visual_spans)}},
         session=session,
         symbols=frozenset(symbols),
@@ -425,18 +455,23 @@ def protect_chat(
         ocr_fields=range(image_start, image_start + len(image_texts)),
         unreadable_image=unreadable_image,
     )
-    protected: Final = protect(
-        bodies + tuple(parts),
-        privacy,
-        prefs,
-        detector=detector,
-        context=context,
-        metadata=metadata,
-        word_breaks=layout_breaks,
-        ocr_ranges={
-            i: _ocr_ranges_after_cleanup(messages[i].content, bodies[i][1], ranges) for i, ranges in ocr_ranges.items()
-        },
-    )
+
+    def inspect(fields: tuple[tuple[Source, str], ...], scan: ScanContext) -> Protection:
+        return protect(
+            bodies + fields,
+            privacy,
+            prefs,
+            detector=detector,
+            context=scan,
+            metadata=metadata,
+            word_breaks=layout_breaks,
+            ocr_ranges={
+                i: _ocr_ranges_after_cleanup(messages[i].content, bodies[i][1], ranges)
+                for i, ranges in ocr_ranges.items()
+            },
+        )
+
+    protected: Final = _inspect_chat(inspect, tuple(parts), messages, context)
     if protected.blocked:
         return protected, (), None
     values: Final = iter(protected.texts[len(messages) :])

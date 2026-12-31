@@ -147,7 +147,7 @@ def collect_metrics(
             metrics.publish(guard, data)
 
 
-def cache_hit(backend: Literal["llm", "onnx"], model: str = "", *, count: int = 1) -> None:
+def cache_hit(backend: Literal["llm", "onnx", "vision"], model: str = "", *, count: int = 1) -> None:
     metrics: Final = _METRICS.get()
     if metrics and count:
         metrics.add(f"{backend}:{model}" if model else backend, {f"{backend}_cache_hits": count})
