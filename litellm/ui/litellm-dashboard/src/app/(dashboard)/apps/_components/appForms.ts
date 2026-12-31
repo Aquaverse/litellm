@@ -2,7 +2,7 @@ import type { components } from "@/lib/http/schema";
 import { hasLegacyCustomerBudget } from "../../customers/_components/customerBudgetForm";
 
 export type App = components["schemas"]["App"];
-export type Budget = components["schemas"]["Budget"];
+export type Budget = NonNullable<components["schemas"]["AppCreate"]["budget"]>;
 export type AppOrganization = components["schemas"]["AppOrganization"];
 export type AppMember = components["schemas"]["AppMember"];
 export type AppResourceType = components["schemas"]["AppResourceType"];

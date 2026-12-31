@@ -2,7 +2,7 @@ import type { ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { components } from "@/lib/http/schema";
+import type { Budget } from "./customerBudgetForm";
 
 export const rateFields = ["tpm", "rpm"] as const;
 
@@ -19,7 +19,7 @@ export function CustomerRateLimitInput({ placeholder, ...props }: ComponentProps
   );
 }
 
-export type CustomerRateLimits = Pick<components["schemas"]["Budget"], "tpm_limit" | "rpm_limit">;
+export type CustomerRateLimits = Pick<Budget, "tpm_limit" | "rpm_limit">;
 
 interface RateFieldsProps {
   id: string;

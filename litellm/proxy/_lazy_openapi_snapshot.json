@@ -45236,6 +45236,72 @@
           "title": "Body_authorize_complete_authorize_complete_post",
           "type": "object"
         },
+        "Body_exchange_token_management_v1_askpepio_token_post": {
+          "properties": {
+            "audience": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Audience"
+            },
+            "client_assertion": {
+              "title": "Client Assertion",
+              "type": "string"
+            },
+            "client_assertion_type": {
+              "title": "Client Assertion Type",
+              "type": "string"
+            },
+            "client_id": {
+              "title": "Client Id",
+              "type": "string"
+            },
+            "grant_type": {
+              "title": "Grant Type",
+              "type": "string"
+            },
+            "scope": {
+              "title": "Scope",
+              "type": "string"
+            },
+            "subject_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Token"
+            },
+            "subject_token_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Token Type"
+            }
+          },
+          "required": [
+            "grant_type",
+            "client_id",
+            "client_assertion_type",
+            "client_assertion",
+            "scope"
+          ],
+          "title": "Body_exchange_token_management_v1_askpepio_token_post",
+          "type": "object"
+        },
         "Body_introspect_endpoint_introspect_post": {
           "properties": {
             "token": {
@@ -47461,6 +47527,42 @@
           "title": "RegisterGuardrailResponse",
           "type": "object"
         },
+        "TokenExchangeResponse": {
+          "description": "OAuth 2.0 / RFC 8693 response for ``POST /management/v1/askpepio/token``.",
+          "properties": {
+            "access_token": {
+              "title": "Access Token",
+              "type": "string"
+            },
+            "expires_in": {
+              "title": "Expires In",
+              "type": "integer"
+            },
+            "issued_token_type": {
+              "const": "urn:ietf:params:oauth:token-type:access_token",
+              "default": "urn:ietf:params:oauth:token-type:access_token",
+              "title": "Issued Token Type",
+              "type": "string"
+            },
+            "scope": {
+              "title": "Scope",
+              "type": "string"
+            },
+            "token_type": {
+              "const": "Bearer",
+              "default": "Bearer",
+              "title": "Token Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "access_token",
+            "expires_in",
+            "scope"
+          ],
+          "title": "TokenExchangeResponse",
+          "type": "object"
+        },
         "ValidationError": {
           "properties": {
             "ctx": {
@@ -48574,6 +48676,49 @@
           "tags": [
             "mcp_discoverable"
           ]
+        }
+      },
+      "/management/v1/askpepio/token": {
+        "post": {
+          "description": "Exchange RS256 client/subject assertions for a short-lived opaque AskPepio management token.",
+          "operationId": "exchange_token_management_v1_askpepio_token_post",
+          "requestBody": {
+            "content": {
+              "application/x-www-form-urlencoded": {
+                "schema": {
+                  "$ref": "#/components/schemas/Body_exchange_token_management_v1_askpepio_token_post"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/TokenExchangeResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Exchange Token",
+          "tags": [
+            "mcp_discoverable"
+          ],
+          "x-litellm-route-category": "auth"
         }
       },
       "/register": {

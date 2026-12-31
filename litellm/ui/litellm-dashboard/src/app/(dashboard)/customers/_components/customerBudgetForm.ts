@@ -1,7 +1,7 @@
 import type { components } from "@/lib/http/schema";
 import { isValidBudgetDuration, normalizeBudgetDuration } from "@/utils/budgetUtils";
 
-export type Budget = components["schemas"]["Budget"];
+export type Budget = NonNullable<components["schemas"]["OrganizationCreate"]["budget"]>;
 const budgetKeys = [
   "max_budget",
   "soft_budget",

@@ -10391,6 +10391,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/analytics/cost-attribution/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cost Attribution Analytics Summary
+         * @description Compute four-layer cost attribution totals, refusal rates, and model/provider slices.
+         */
+        get: operations["get_cost_attribution_analytics_summary_management_v1_analytics_cost_attribution_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/app_budget_groups": {
         parameters: {
             query?: never;
@@ -10693,6 +10713,958 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/askpepio/operations/{operation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Operation Status
+         * @description Retrieve the idempotent operation status scoped to the authenticated caller.
+         */
+        get: operations["get_operation_status_management_v1_askpepio_operations__operation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Organization
+         * @description Create or update an AskPepio organization and its attached budget.
+         */
+        put: operations["put_organization_management_v1_askpepio_organizations__org_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/admins/{admin_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Org Admin
+         * @description Assign or revoke an organization administrator non-destructively.
+         */
+        put: operations["put_org_admin_management_v1_askpepio_organizations__org_id__admins__admin_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Budgets */
+        get: operations["get_budgets_management_v1_askpepio_organizations__org_id__budgets_get"];
+        /** Set Budgets */
+        put: operations["set_budgets_management_v1_askpepio_organizations__org_id__budgets_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/budgets/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Budgets */
+        get: operations["get_budgets_management_v1_askpepio_organizations__org_id__budgets_alerts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/analysis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Costs */
+        get: operations["costs_management_v1_askpepio_organizations__org_id__costs_analysis_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/daily": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Daily Costs
+         * @description Return daily charges and a period total with the same dates as the usage report.
+         */
+        get: operations["daily_costs_management_v1_askpepio_organizations__org_id__costs_daily_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/exceptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Outstanding
+         * @description List missing prices and unresolved reservations older than fifteen minutes.
+         */
+        get: operations["outstanding_management_v1_askpepio_organizations__org_id__costs_exceptions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cost Csv */
+        get: operations["cost_csv_management_v1_askpepio_organizations__org_id__costs_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rescan
+         * @description Recheck spend receipts by organization and logical request, including old receipts.
+         */
+        post: operations["rescan_management_v1_askpepio_organizations__org_id__costs_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Costs */
+        get: operations["costs_management_v1_askpepio_organizations__org_id__costs_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/transactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Charges */
+        get: operations["charges_management_v1_askpepio_organizations__org_id__costs_transactions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/transactions/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Charge Detail */
+        get: operations["charge_detail_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/costs/transactions/{request_id}/corrections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Correction Log
+         * @description Read the immutable before and after values of prior corrections.
+         */
+        get: operations["correction_log_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__corrections_get"];
+        put?: never;
+        /**
+         * Correct
+         * @description Record evidence and atomically update a stale, unpriced, or disputed transaction.
+         */
+        post: operations["correct_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__corrections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/admins/{subject}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Setup Access */
+        get: operations["read_setup_access_management_v1_askpepio_organizations__org_id__gateway_admins__subject__get"];
+        /** Change Setup Access */
+        put: operations["change_setup_access_management_v1_askpepio_organizations__org_id__gateway_admins__subject__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Changes
+         * @description List recent setup revisions and failed requests without including message text or credentials.
+         */
+        get: operations["get_changes_management_v1_askpepio_organizations__org_id__gateway_changes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/contexts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Context
+         * @description Bind a logical request to a verified instance, agent and optional task run.
+         */
+        post: operations["create_context_management_v1_askpepio_organizations__org_id__gateway_contexts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/instances/{instance_id}/agents/{agent_id}/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Preferences
+         * @description Use session_only for chats without a registered request context, which ignore saved agent preferences.
+         */
+        get: operations["get_preferences_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__preferences_get"];
+        /** Set Preferences */
+        put: operations["set_preferences_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__preferences_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/instances/{instance_id}/agents/{agent_id}/privacy/ruleset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Client Ruleset
+         * @description Return only explicitly shared blocking rules for the authenticated instance and member.
+         */
+        get: operations["get_client_ruleset_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__privacy_ruleset_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Catalog */
+        get: operations["get_catalog_management_v1_askpepio_organizations__org_id__gateway_models_get"];
+        /** Set Catalog */
+        put: operations["set_catalog_management_v1_askpepio_organizations__org_id__gateway_models_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/privacy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Privacy */
+        get: operations["get_privacy_management_v1_askpepio_organizations__org_id__gateway_privacy_get"];
+        /** Set Privacy */
+        put: operations["set_privacy_management_v1_askpepio_organizations__org_id__gateway_privacy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/privacy/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Requests Page */
+        get: operations["requests_page_management_v1_askpepio_organizations__org_id__gateway_privacy_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/privacy/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview
+         * @description Inspect a synthetic text sample without persistence, routing or billing.
+         */
+        post: operations["preview_management_v1_askpepio_organizations__org_id__gateway_privacy_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/provider-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Provider Profiles */
+        get: operations["get_provider_profiles_management_v1_askpepio_organizations__org_id__gateway_provider_profiles_get"];
+        /** Set Provider Profiles */
+        put: operations["set_provider_profiles_management_v1_askpepio_organizations__org_id__gateway_provider_profiles_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Providers
+         * @description Read the eligible LiteLLM model groups, providers, and prices without deployment credentials.
+         */
+        get: operations["get_providers_management_v1_askpepio_organizations__org_id__gateway_providers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Platform Readiness */
+        get: operations["platform_readiness_management_v1_askpepio_organizations__org_id__gateway_readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Requests Page */
+        get: operations["requests_page_management_v1_askpepio_organizations__org_id__gateway_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Request Detail */
+        get: operations["request_detail_management_v1_askpepio_organizations__org_id__gateway_requests__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Workspace Setup */
+        get: operations["workspace_setup_management_v1_askpepio_organizations__org_id__gateway_setup_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/gateway/task-runs/{run_id}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish
+         * @description Declare the verified request list without charging the task again.
+         */
+        post: operations["finish_management_v1_askpepio_organizations__org_id__gateway_task_runs__run_id__close_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/members/{member_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Member
+         * @description Idempotently provision an isolated organization member.
+         */
+        put: operations["put_member_management_v1_askpepio_organizations__org_id__members__member_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/members/{member_id}/instances/{instance_id}/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Instance Key
+         * @description Inspect current instance key binding and effective model configuration without returning secrets.
+         */
+        get: operations["get_instance_key_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_get"];
+        /**
+         * Put Instance Key
+         * @description Provision or rotate a per-instance Virtual Key using safe ``open-sol`` template projection.
+         */
+        put: operations["put_instance_key_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/members/{member_id}/instances/{instance_id}/key/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Instance Key Status
+         * @description Pause (user logout), resume, or permanently revoke an instance Virtual Key.
+         */
+        patch: operations["patch_instance_key_status_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_status_patch"];
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/members/{member_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Member Status
+         * @description Suspend all member keys in ``org_id`` or selectively unblock member-suspended keys.
+         */
+        patch: operations["patch_member_status_management_v1_askpepio_organizations__org_id__members__member_id__status_patch"];
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/task-runs/usage/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Task Batch
+         * @description Return execution totals without exposing charges to usage-only callers.
+         */
+        post: operations["task_batch_management_v1_askpepio_organizations__org_id__task_runs_usage_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/task-runs/{run_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Task Usage */
+        get: operations["task_usage_management_v1_askpepio_organizations__org_id__task_runs__run_id__usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/teams/{team_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Team
+         * @description Create or update a team scoped to ``org_id``.
+         */
+        put: operations["put_team_management_v1_askpepio_organizations__org_id__teams__team_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Usage
+         * @description Aggregate deduplicated organization usage attributed to members and device instances.
+         *
+         *     Pass the returned as_of timestamp to related queries to exclude later arrivals.
+         *     Reuse next_cursor with the same organization, time range, bucket and grouping.
+         *     If the report totals change during pagination, discard earlier pages and restart
+         *     without a cursor after a 409 usage_snapshot_changed response.
+         */
+        get: operations["get_usage_management_v1_askpepio_organizations__org_id__usage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/usage/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reporting Settings
+         * @description Read the organization's default reporting date and revision.
+         */
+        get: operations["reporting_settings_management_v1_askpepio_organizations__org_id__usage_settings_get"];
+        /**
+         * Set Reporting Settings
+         * @description Set the default reporting date or clear it with null.
+         */
+        put: operations["set_reporting_settings_management_v1_askpepio_organizations__org_id__usage_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/organizations/{org_id}/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Usage Summary
+         * @description Return Beijing calendar usage and, with a cost grant, settled enterprise charges.
+         */
+        get: operations["usage_summary_management_v1_askpepio_organizations__org_id__usage_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/platform-admins/{admin_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Platform Admin
+         * @description Create or update an AskPepio platform admin grant using ``LITELLM_MASTER_KEY``.
+         */
+        put: operations["put_platform_admin_management_v1_askpepio_platform_admins__admin_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/sessions/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Session
+         * @description Idempotently revoke all AskPepio management sessions matching an ``ap-revoke+jwt`` assertion.
+         */
+        post: operations["revoke_session_management_v1_askpepio_sessions_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/askpepio/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Token
+         * @description Exchange RS256 client/subject assertions for a short-lived opaque AskPepio management token.
+         */
+        post: operations["exchange_token_management_v1_askpepio_token_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/adjustments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Billing Quarantine Adjustments
+         * @description List recorded platform write-off accounting adjustment audit entries.
+         */
+        get: operations["list_billing_quarantine_adjustments_management_v1_billing_quarantine_adjustments_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Billing Quarantine Alerts
+         * @description List recorded quarantine saturation and observation SLA alerts.
+         */
+        get: operations["list_billing_quarantine_alerts_management_v1_billing_quarantine_alerts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconcile Billing Quarantine Attempt
+         * @description Idempotently settle delayed upstream cost for a reserved or quarantined attempt.
+         */
+        post: operations["reconcile_billing_quarantine_attempt_management_v1_billing_quarantine_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/scopes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Billing Quarantine Scope
+         * @description Create or update commercial edition, hard budget, quota, and quarantine bounds for a scope.
+         */
+        post: operations["upsert_billing_quarantine_scope_management_v1_billing_quarantine_scopes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/scopes/{scope_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Billing Quarantine Scope
+         * @description Retrieve four-way ledger summary and bounds for a configured billing quarantine scope.
+         */
+        get: operations["get_billing_quarantine_scope_management_v1_billing_quarantine_scopes__scope_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/billing-quarantine/write-off": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Write Off Billing Quarantine Attempt
+         * @description Record an audited accounting write-off entry prior to closing customer reservation liability.
+         */
+        post: operations["write_off_billing_quarantine_attempt_management_v1_billing_quarantine_write_off_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/budgets": {
         parameters: {
             query?: never;
@@ -10726,6 +11698,334 @@ export interface paths {
         get: operations["list_budgets_management_v1_budgets_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Byok Audit Endpoint
+         * @description List secret-free BYOK lifecycle, fallback switch, and circuit lock audit events.
+         */
+        get: operations["list_byok_audit_endpoint_management_v1_byok_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Byok Binding Endpoint
+         * @description Configure or recover a workspace scope provider BYOK binding and credential mode.
+         */
+        post: operations["upsert_byok_binding_endpoint_management_v1_byok_bindings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/bindings/{workspace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Byok Bindings Endpoint
+         * @description List workspace BYOK bindings and current circuit breaker states.
+         */
+        get: operations["list_byok_bindings_endpoint_management_v1_byok_bindings__workspace_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Byok Credentials Endpoint
+         * @description List sanitized workspace BYOK credentials with zero plaintext secret fields.
+         */
+        get: operations["list_byok_credentials_endpoint_management_v1_byok_credentials_get"];
+        put?: never;
+        /**
+         * Upsert Byok Credential Endpoint
+         * @description Create or update an encrypted write-only workspace upstream BYOK credential.
+         */
+        post: operations["upsert_byok_credential_endpoint_management_v1_byok_credentials_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/credentials/{workspace_id}/{credential_name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Byok Credential Endpoint
+         * @description Fetch a single sanitized workspace BYOK credential view without plaintext secret material.
+         */
+        get: operations["get_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Byok Credential Endpoint
+         * @description Delete an encrypted workspace BYOK credential and lock any referencing bindings.
+         */
+        delete: operations["delete_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/credentials/{workspace_id}/{credential_name}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Byok Credential Endpoint
+         * @description Actively revoke a workspace BYOK credential and trip the revocation circuit breaker.
+         */
+        post: operations["revoke_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/credentials/{workspace_id}/{credential_name}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate Byok Credential Endpoint
+         * @description Atomically rotate a workspace BYOK secret to version+1 or lock bound traffic on rotation failure.
+         */
+        post: operations["rotate_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/byok/ledger/{workspace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Byok Ledger Endpoint
+         * @description Inspect workspace dual-ledger totals separating platform receivables from vendor direct estimates.
+         */
+        get: operations["get_byok_ledger_endpoint_management_v1_byok_ledger__workspace_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/attempts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record Cost Attribution Attempt
+         * @description Record an upstream attempt under a logical generation in pending or confirmed settlement state.
+         */
+        post: operations["record_cost_attribution_attempt_management_v1_cost_attribution_attempts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/attempts/settle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Settle Cost Attribution Attempt
+         * @description Idempotently settle confirmed attempt usage and apply per-attempt zero-output insurance.
+         */
+        post: operations["settle_cost_attribution_attempt_management_v1_cost_attribution_attempts_settle_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/generations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Cost Attribution Generation
+         * @description Register one admitted logical generation counted once in analytics denominator N.
+         */
+        post: operations["create_cost_attribution_generation_management_v1_cost_attribution_generations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/generations/{generation_id}/outcome": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Update Cost Attribution Generation Outcome
+         * @description Update outcome and strict-schema verification verdict for an admitted logical generation.
+         */
+        post: operations["update_cost_attribution_generation_outcome_management_v1_cost_attribution_generations__generation_id__outcome_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/generations/{generation_id}/receipt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cost Attribution Generation Receipt
+         * @description Retrieve a redacted metadata-only four-layer attribution receipt for generation_id.
+         */
+        get: operations["get_cost_attribution_generation_receipt_management_v1_cost_attribution_generations__generation_id__receipt_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/inspection-budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Cost Attribution Inspection Budget
+         * @description Configure platform internal classifier cost and call limits for pre-cache dual inspection.
+         */
+        post: operations["upsert_cost_attribution_inspection_budget_management_v1_cost_attribution_inspection_budgets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/internal-inspections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record Cost Attribution Internal Inspection
+         * @description Execute or record a platform-borne internal inspection without adding customer attempts or N.
+         */
+        post: operations["record_cost_attribution_internal_inspection_management_v1_cost_attribution_internal_inspections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/cost-attribution/pre-admission-rejections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record Cost Attribution Pre Admission Rejection
+         * @description Record a pre-admission refusal outside admitted logical generation denominator N.
+         */
+        post: operations["record_cost_attribution_pre_admission_rejection_management_v1_cost_attribution_pre_admission_rejections_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -11185,6 +12485,466 @@ export interface paths {
          * @description Update a customer team and its budgets. Proxy admins only.
          */
         patch: operations["update_customer_team_management_v1_customer_teams__customer_team_id__patch"];
+        trace?: never;
+    };
+    "/management/v1/governance/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Governance Audit
+         * @description Retrieve redacted governance control-plane audit history and version lineage.
+         */
+        get: operations["list_governance_audit_management_v1_governance_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/config/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback Governance Config
+         * @description Rollback governance configuration to target_version while preserving shared quotas.
+         */
+        post: operations["rollback_governance_config_management_v1_governance_config_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Governance Health
+         * @description Check management control-plane auth and shared governance KV/quota backend health.
+         */
+        get: operations["get_governance_health_management_v1_governance_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue Governance Key
+         * @description Issue a workspace-scoped management or inference credential.
+         */
+        post: operations["issue_governance_key_management_v1_governance_keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/keys/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Governance Key
+         * @description Immediately revoke a credential and evict stale auth cache entries.
+         */
+        post: operations["revoke_governance_key_management_v1_governance_keys_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/keys/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate Governance Key
+         * @description Rotate a credential with explicit same-subject history migration semantics.
+         */
+        post: operations["rotate_governance_key_management_v1_governance_keys_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register Governance Resource
+         * @description Register a protected historical payload, file, batch, cache entry, or export.
+         */
+        post: operations["register_governance_resource_management_v1_governance_resources_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/resources/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Governance Resource Access
+         * @description Evaluate four-dimensional access intersection for a historical resource read.
+         */
+        post: operations["check_governance_resource_access_management_v1_governance_resources_access_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Governance Workspace
+         * @description Create or update an isolated governance workspace and optional policy layers.
+         */
+        post: operations["upsert_governance_workspace_management_v1_governance_workspaces_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/workspaces/policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Update Governance Workspace Policies
+         * @description Update decoupled budget, admission, or content rules for a workspace or organization.
+         */
+        post: operations["update_governance_workspace_policies_management_v1_governance_workspaces_policies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/workspaces/{workspace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Governance Workspace
+         * @description Retrieve isolated workspace metadata while enforcing cross-workspace boundaries.
+         */
+        get: operations["get_governance_workspace_management_v1_governance_workspaces__workspace_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/governance/workspaces/{workspace_id}/effective-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Governance Effective Policy
+         * @description Compute deny-first effective policy across organization, workspace, and optional key.
+         */
+        get: operations["get_governance_effective_policy_management_v1_governance_workspaces__workspace_id__effective_policy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Iam Audit Events
+         * @description List chronological secret-free enterprise IAM admission and security audit events.
+         */
+        get: operations["list_iam_audit_events_management_v1_iam_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/personal-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue Iam Scim Personal Key
+         * @description Issue a SCIM-governed personal key bounded by workspace security settings and role.
+         */
+        post: operations["issue_iam_scim_personal_key_management_v1_iam_personal_keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/resources/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Iam Federated Resource Access
+         * @description Evaluate 4D resource access combining live SCIM state, security settings, and resource grants.
+         */
+        post: operations["check_iam_federated_resource_access_management_v1_iam_resources_access_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/scim/v2/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Iam Scim User
+         * @description Provision or replace an enterprise SCIM user and workspace role memberships.
+         */
+        post: operations["upsert_iam_scim_user_management_v1_iam_scim_v2_users_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/scim/v2/users/{subject_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Iam Scim User
+         * @description Inspect current SCIM user status and workspace role memberships.
+         */
+        get: operations["get_iam_scim_user_management_v1_iam_scim_v2_users__subject_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/scim/v2/users/{subject_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Iam Scim User
+         * @description Apply SCIM deactivation, workspace removal, or role changes with instant key revocation.
+         */
+        post: operations["sync_iam_scim_user_management_v1_iam_scim_v2_users__subject_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/security-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Iam Security Settings
+         * @description Configure workspace credential TTL, CIDR allow/deny, and origin security settings.
+         */
+        post: operations["upsert_iam_security_settings_management_v1_iam_security_settings_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/security-settings/{workspace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Iam Security Settings
+         * @description Retrieve workspace account and credential security settings.
+         */
+        get: operations["get_iam_security_settings_management_v1_iam_security_settings__workspace_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/sso/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Iam Sso Session
+         * @description Create a workspace-scoped enterprise SSO session token bounded by SCIM role permissions.
+         */
+        post: operations["create_iam_sso_session_management_v1_iam_sso_sessions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/workload-trust": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upsert Iam Workload Trust
+         * @description Register or update a trusted workload identity issuer, application binding, and scope ceiling.
+         */
+        post: operations["upsert_iam_workload_trust_management_v1_iam_workload_trust_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/iam/workload-trust/{trust_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Iam Workload Trust
+         * @description Retrieve public projection of a registered workload identity trust policy.
+         */
+        get: operations["get_iam_workload_trust_management_v1_iam_workload_trust__trust_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/management/v1/roles": {
@@ -15988,6 +17748,23 @@ export interface paths {
          * @description Return enabled (public) Claude Code skills, or none when the marketplace requires a key.
          */
         get: operations["public_skill_hub_public_skill_hub_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/v1/catalog/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Public Catalog Models */
+        get: operations["public_catalog_models_public_v1_catalog_models_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -22776,6 +24553,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/catalog/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Catalog Models */
+        get: operations["catalog_models_v1_catalog_models_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/change_requests": {
         parameters: {
             query?: never;
@@ -23663,6 +25457,26 @@ export interface paths {
          *     - `fine_tuning_job_id`: The ID of the fine-tuning job to cancel.
          */
         post: operations["cancel_fine_tuning_job_v1_fine_tuning_jobs__fine_tuning_job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/iam/oauth/token-exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Federated Workload Token
+         * @description Exchange a signed workload or OAuth assertion for a short-lived scoped gateway token.
+         */
+        post: operations["exchange_federated_workload_token_v1_iam_oauth_token_exchange_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28905,6 +30719,156 @@ export interface components {
             } | null;
         };
         /**
+         * AccountSecuritySettings
+         * @description Stored workspace account and credential security policy enforced at admission.
+         */
+        AccountSecuritySettings: {
+            /**
+             * Allowed Audiences
+             * @default []
+             */
+            allowed_audiences: string[];
+            /**
+             * Allowed Oidc Issuers
+             * @default []
+             */
+            allowed_oidc_issuers: string[];
+            /**
+             * Allowed Origins
+             * @default []
+             */
+            allowed_origins: string[];
+            /**
+             * Allowed Source Cidrs
+             * @default []
+             */
+            allowed_source_cidrs: string[];
+            /**
+             * Block Static Long Lived Keys For Workloads
+             * @default true
+             */
+            block_static_long_lived_keys_for_workloads: boolean;
+            /**
+             * Denied Source Cidrs
+             * @default []
+             */
+            denied_source_cidrs: string[];
+            /**
+             * Enforce Jti Replay Protection
+             * @default true
+             */
+            enforce_jti_replay_protection: boolean;
+            /**
+             * Max Credential Ttl Seconds
+             * @default 3600
+             */
+            max_credential_ttl_seconds: number;
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Require Credential Expiration
+             * @default true
+             */
+            require_credential_expiration: boolean;
+            /**
+             * Require Source Ip When Cidr Configured
+             * @default true
+             */
+            require_source_ip_when_cidr_configured: boolean;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * AccountSecuritySettingsUpsertRequest
+         * @description Request payload configuring workspace-level credential lifetime and origin guardrails.
+         */
+        AccountSecuritySettingsUpsertRequest: {
+            /**
+             * Allowed Audiences
+             * @default []
+             */
+            allowed_audiences: string[];
+            /**
+             * Allowed Oidc Issuers
+             * @default []
+             */
+            allowed_oidc_issuers: string[];
+            /**
+             * Allowed Origins
+             * @default []
+             */
+            allowed_origins: string[];
+            /**
+             * Allowed Source Cidrs
+             * @default []
+             */
+            allowed_source_cidrs: string[];
+            /**
+             * Block Static Long Lived Keys For Workloads
+             * @default true
+             */
+            block_static_long_lived_keys_for_workloads: boolean;
+            /**
+             * Denied Source Cidrs
+             * @default []
+             */
+            denied_source_cidrs: string[];
+            /**
+             * Enforce Jti Replay Protection
+             * @default true
+             */
+            enforce_jti_replay_protection: boolean;
+            /**
+             * Max Credential Ttl Seconds
+             * @default 3600
+             */
+            max_credential_ttl_seconds: number;
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Require Credential Expiration
+             * @default true
+             */
+            require_credential_expiration: boolean;
+            /**
+             * Require Source Ip When Cidr Configured
+             * @default true
+             */
+            require_source_ip_when_cidr_configured: boolean;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * AccountingAdjustmentEntry
+         * @description Audited write-off ledger entry recorded prior to closing customer reservation liability.
+         */
+        AccountingAdjustmentEntry: {
+            /** Adjustment Id */
+            adjustment_id: string;
+            /** Approver Id */
+            approver_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Authorization Ref */
+            authorization_ref: string;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /** Customer Charged Nanos */
+            customer_charged_nanos: number;
+            /** Original Reserved Nanos */
+            original_reserved_nanos: number;
+            /** Platform Absorbed Nanos */
+            platform_absorbed_nanos: number;
+            /** Reason */
+            reason: string;
+            /** Request Id */
+            request_id: string;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
          * AcknowledgedSafetyCheck
          * @description A pending safety check for the computer call.
          */
@@ -29203,6 +31167,14 @@ export interface components {
                 [key: string]: string;
             };
         };
+        /**
+         * AdjustmentsListResponse
+         * @description Response listing recorded audited platform write-off adjustment entries.
+         */
+        AdjustmentsListResponse: {
+            /** Entries */
+            entries: components["schemas"]["AccountingAdjustmentEntry"][];
+        };
         /** AdminIgnore */
         AdminIgnore: {
             /**
@@ -29372,6 +31344,57 @@ export interface components {
             transport: "sse" | "http" | "stdio";
             /** Url */
             url?: string | null;
+        };
+        /**
+         * AdmissionPolicySpec
+         * @description Decoupled model, provider, and route admission specification (deny-first).
+         */
+        AdmissionPolicySpec: {
+            /**
+             * Allowed Models
+             * @default []
+             */
+            allowed_models: string[];
+            /**
+             * Allowed Providers
+             * @default []
+             */
+            allowed_providers: string[];
+            /**
+             * Allowed Routes
+             * @default []
+             */
+            allowed_routes: string[];
+            /**
+             * Denied Models
+             * @default []
+             */
+            denied_models: string[];
+            /**
+             * Denied Providers
+             * @default []
+             */
+            denied_providers: string[];
+            /**
+             * Denied Routes
+             * @default []
+             */
+            denied_routes: string[];
+            /**
+             * Models Allowlist Configured
+             * @default false
+             */
+            models_allowlist_configured: boolean;
+            /**
+             * Providers Allowlist Configured
+             * @default false
+             */
+            providers_allowlist_configured: boolean;
+            /**
+             * Routes Allowlist Configured
+             * @default false
+             */
+            routes_allowlist_configured: boolean;
         };
         /**
          * AgentCapabilities
@@ -30226,6 +32249,14 @@ export interface components {
              */
             next_cursor?: string | null;
         };
+        /**
+         * AlertsListResponse
+         * @description Response listing recorded quarantine saturation and SLA diagnostic alerts.
+         */
+        AlertsListResponse: {
+            /** Entries */
+            entries: components["schemas"]["QuarantineAlertEvent"][];
+        };
         /** AllowedVectorStoreIndexItem */
         AllowedVectorStoreIndexItem: {
             /** Index Name */
@@ -30326,7 +32357,7 @@ export interface components {
              * @default true
              */
             auto_create_customers: boolean;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
             /**
@@ -30343,7 +32374,7 @@ export interface components {
             created_by: string;
             /** Customer Margin */
             customer_margin?: number | null;
-            default_customer_member_budget?: components["schemas"]["Budget"] | null;
+            default_customer_member_budget?: components["schemas"]["Budget-Output"] | null;
             /** Default Customer Member Budget Id */
             default_customer_member_budget_id?: string | null;
             /** Default Tier Budget Id */
@@ -30378,7 +32409,7 @@ export interface components {
              * @description Whether this app may register a customer organization or member the proxy has never seen. When false, a request from this app naming an unknown customer is refused with 403. Defaults to true.
              */
             auto_create_customers?: boolean | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked budget preset. Omit to keep the current assignment, or send null to remove it. Send budget instead to create a private custom budget, preserving the preset's untouched limits.
@@ -30389,7 +32420,7 @@ export interface components {
              * @description Fraction added to the cost of every request this app makes for a customer, e.g. 0.02 adds 2%. It replaces the gateway-wide customer surcharge for this app, so 0 turns the surcharge off for it. Null uses the gateway-wide customer surcharge.
              */
             customer_margin?: number | null;
-            default_customer_member_budget?: components["schemas"]["Budget"] | null;
+            default_customer_member_budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Default Customer Member Budget Id
              * @description Linked app × customer member budget group used as this app's per-member default. Omit to preserve it, or send null to remove it. Send default_customer_member_budget instead for custom limits.
@@ -30424,7 +32455,7 @@ export interface components {
         AppGroup: {
             /** App Group Id */
             app_group_id: string;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
             /**
@@ -30468,7 +32499,7 @@ export interface components {
         };
         /** AppGroupBudgetPut */
         AppGroupBudgetPut: {
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked budget preset. Omit to keep the current assignment, or send null to remove it. Send budget instead to create a private custom budget, preserving the preset's untouched limits.
@@ -30483,7 +32514,7 @@ export interface components {
              * @default []
              */
             apps: components["schemas"]["AppGroupApp"][];
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked budget preset. Omit to keep the current assignment, or send null to remove it. Send budget instead to create a private custom budget, preserving the preset's untouched limits.
@@ -30502,7 +32533,7 @@ export interface components {
         AppGroupOrganization: {
             /** App Group Id */
             app_group_id: string;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
             /**
@@ -30526,7 +32557,7 @@ export interface components {
              * @default []
              */
             apps: components["schemas"]["AppGroupApp"][];
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked budget preset. Omit to keep the current assignment, or send null to remove it. Send budget instead to create a private custom budget, preserving the preset's untouched limits.
@@ -30545,10 +32576,10 @@ export interface components {
         AppMember: {
             /** App Id */
             app_id: string;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["Budget-Output"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Budget Override Id */
@@ -30562,7 +32593,7 @@ export interface components {
             budget_usage?: components["schemas"]["CustomerBudgetUsage"][] | null;
             /** Customer Member Id */
             customer_member_id: string;
-            effective_budget?: components["schemas"]["Budget"] | null;
+            effective_budget?: components["schemas"]["Budget-Output"] | null;
             /**
              * Spend
              * @default 0
@@ -30579,13 +32610,13 @@ export interface components {
         /** AppMemberPut */
         AppMemberPut: {
             /** @description Permanent budget for this app and customer member. Copies inherited policy on first edit. Explicit null fields clear limits. Null budget returns to inheritance. Independent of temporary increases. */
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked app × customer member budget group. Omit to preserve it, or send null to inherit defaults. Send budget instead to fork the preset into private custom limits. Temporary increases remain independent.
              */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
         };
@@ -30593,10 +32624,10 @@ export interface components {
         AppOrganization: {
             /** App Id */
             app_id: string;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["Budget-Output"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Budget Override Id */
@@ -30610,8 +32641,8 @@ export interface components {
             customer_member_budget_id?: string | null;
             /** Customer Org Id */
             customer_org_id: string;
-            effective_budget?: components["schemas"]["Budget"] | null;
-            effective_customer_member_budget?: components["schemas"]["Budget"] | null;
+            effective_budget?: components["schemas"]["Budget-Output"] | null;
+            effective_customer_member_budget?: components["schemas"]["Budget-Output"] | null;
             /**
              * Spend
              * @default 0
@@ -30624,13 +32655,13 @@ export interface components {
         };
         /** AppOrganizationPut */
         AppOrganizationPut: {
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
-            customer_member_budget?: components["schemas"]["Budget"] | null;
+            customer_member_budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Customer Member Budget Id
              * @description Linked app × customer member budget group for members of this customer in this app. Omit to preserve it, or send null to inherit the app default. Send customer_member_budget for custom limits.
@@ -30651,7 +32682,7 @@ export interface components {
              * @description Whether this app may register a customer organization or member the proxy has never seen. When false, a request from this app naming an unknown customer is refused with 403. Defaults to true.
              */
             auto_create_customers?: boolean | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Linked budget preset. Omit to keep the current assignment, or send null to remove it. Send budget instead to create a private custom budget, preserving the preset's untouched limits.
@@ -30662,7 +32693,7 @@ export interface components {
              * @description Fraction added to the cost of every request this app makes for a customer, e.g. 0.02 adds 2%. It replaces the gateway-wide customer surcharge for this app, so 0 turns the surcharge off for it. Null uses the gateway-wide customer surcharge.
              */
             customer_margin?: number | null;
-            default_customer_member_budget?: components["schemas"]["Budget"] | null;
+            default_customer_member_budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Default Customer Member Budget Id
              * @description Linked app × customer member budget group used as this app's per-member default. Omit to preserve it, or send null to remove it. Send default_customer_member_budget instead for custom limits.
@@ -31055,6 +33086,257 @@ export interface components {
              */
             unnamed_teams_count: number;
         };
+        /**
+         * AttemptAttributionRecord
+         * @description Layer-2 and Layer-4 per-attempt usage, model/provider attribution, and settlement ledger.
+         */
+        AttemptAttributionRecord: {
+            accounting_status: components["schemas"]["SettlementAccountingStatus"];
+            /** Actual Model */
+            actual_model: string;
+            /** Actual Provider */
+            actual_provider: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Attempt Index */
+            attempt_index: number;
+            /** Auxiliary Service Cost Nanos */
+            auxiliary_service_cost_nanos: number;
+            /** Byok External Vendor Estimate Nanos */
+            byok_external_vendor_estimate_nanos: number;
+            /** Cached Prompt Tokens */
+            cached_prompt_tokens: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Confirmed Customer Auxiliary Payable Nanos */
+            confirmed_customer_auxiliary_payable_nanos?: number | null;
+            /** Confirmed Customer Model Payable Nanos */
+            confirmed_customer_model_payable_nanos?: number | null;
+            /** Confirmed Customer Total Payable Nanos */
+            confirmed_customer_total_payable_nanos?: number | null;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            credential_source: components["schemas"]["CredentialFundingSource"];
+            /** Customer Payable Display */
+            customer_payable_display: string;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Generation Id */
+            generation_id: string;
+            /** Has Usable Media Output */
+            has_usable_media_output: boolean;
+            /** Has Usable Tool Call */
+            has_usable_tool_call: boolean;
+            /** Input Model Cost Nanos */
+            input_model_cost_nanos?: number | null;
+            /** Is Refusal */
+            is_refusal: boolean;
+            /** Output Model Cost Nanos */
+            output_model_cost_nanos?: number | null;
+            /** Platform Zero Completion Absorbed Nanos */
+            platform_zero_completion_absorbed_nanos: number;
+            /** Pricing Version */
+            pricing_version: string;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Provisional Pending Estimate Nanos */
+            provisional_pending_estimate_nanos: number;
+            /** Quarantine Attempt Id */
+            quarantine_attempt_id?: string | null;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Reserved Upper Bound Nanos */
+            reserved_upper_bound_nanos: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Settled At Epoch */
+            settled_at_epoch?: number | null;
+            /** Settlement Event Id */
+            settlement_event_id?: string | null;
+            termination_kind: components["schemas"]["AttemptTerminationKind"];
+            /** Usage Confirmed */
+            usage_confirmed: boolean;
+            /** Zero Completion Reason */
+            zero_completion_reason: string;
+            /** Zero Completion Waived */
+            zero_completion_waived: boolean;
+        };
+        /**
+         * AttemptLiabilityStatus
+         * @description Financial commitment state of an attempt execution.
+         * @enum {string}
+         */
+        AttemptLiabilityStatus: "reserved" | "pending_reconciliation" | "settled" | "platform_written_off" | "license_exempt";
+        /**
+         * AttemptRecordCreateRequest
+         * @description Request registering an actual upstream attempt under a logical generation.
+         */
+        AttemptRecordCreateRequest: {
+            /** Actual Model */
+            actual_model: string;
+            /** Actual Provider */
+            actual_provider: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /**
+             * Auxiliary Service Cost Nanos
+             * @default 0
+             */
+            auxiliary_service_cost_nanos: number;
+            /**
+             * Cached Prompt Tokens
+             * @default 0
+             */
+            cached_prompt_tokens: number;
+            /**
+             * Completion Tokens
+             * @default 0
+             */
+            completion_tokens: number;
+            /** Created At Epoch */
+            created_at_epoch?: number | null;
+            /** @default platform_managed */
+            credential_source: components["schemas"]["CredentialFundingSource"];
+            /** Generation Id */
+            generation_id: string;
+            /**
+             * Has Usable Media Output
+             * @default false
+             */
+            has_usable_media_output: boolean;
+            /**
+             * Has Usable Tool Call
+             * @default false
+             */
+            has_usable_tool_call: boolean;
+            /** Input Model Cost Nanos */
+            input_model_cost_nanos?: number | null;
+            /**
+             * Is Refusal
+             * @default false
+             */
+            is_refusal: boolean;
+            /** Output Model Cost Nanos */
+            output_model_cost_nanos?: number | null;
+            /**
+             * Pricing Version
+             * @default v1
+             */
+            pricing_version: string;
+            /**
+             * Prompt Tokens
+             * @default 0
+             */
+            prompt_tokens: number;
+            /** Quarantine Attempt Id */
+            quarantine_attempt_id?: string | null;
+            /**
+             * Reasoning Tokens
+             * @default 0
+             */
+            reasoning_tokens: number;
+            /**
+             * Reserved Upper Bound Nanos
+             * @default 0
+             */
+            reserved_upper_bound_nanos: number;
+            /** Settlement Event Id */
+            settlement_event_id?: string | null;
+            /** @default unconfirmed_timeout_or_disconnect */
+            termination_kind: components["schemas"]["AttemptTerminationKind"];
+            /**
+             * Usage Confirmed
+             * @default false
+             */
+            usage_confirmed: boolean;
+        };
+        /**
+         * AttemptSettleRequest
+         * @description Request idempotently settling a pending or completed attempt with confirmed usage and costs.
+         */
+        AttemptSettleRequest: {
+            /** Attempt Id */
+            attempt_id: string;
+            /**
+             * Auxiliary Service Cost Nanos
+             * @default 0
+             */
+            auxiliary_service_cost_nanos: number;
+            /**
+             * Cached Prompt Tokens
+             * @default 0
+             */
+            cached_prompt_tokens: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /**
+             * Has Usable Media Output
+             * @default false
+             */
+            has_usable_media_output: boolean;
+            /**
+             * Has Usable Tool Call
+             * @default false
+             */
+            has_usable_tool_call: boolean;
+            /** Input Model Cost Nanos */
+            input_model_cost_nanos: number;
+            /**
+             * Is Refusal
+             * @default false
+             */
+            is_refusal: boolean;
+            /** Output Model Cost Nanos */
+            output_model_cost_nanos: number;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /**
+             * Reasoning Tokens
+             * @default 0
+             */
+            reasoning_tokens: number;
+            /** Settled At Epoch */
+            settled_at_epoch?: number | null;
+            /** Settlement Event Id */
+            settlement_event_id: string;
+            termination_kind: components["schemas"]["AttemptTerminationKind"];
+        };
+        /**
+         * AttemptSettlementReceipt
+         * @description Idempotent settlement receipt summarizing attempt waiver, quarantine release, and net generation cost.
+         */
+        AttemptSettlementReceipt: {
+            attempt: components["schemas"]["AttemptAttributionRecord"];
+            /** Attempt Id */
+            attempt_id: string;
+            /** Generation Confirmed Customer Payable Nanos */
+            generation_confirmed_customer_payable_nanos?: number | null;
+            /** Generation Id */
+            generation_id: string;
+            /** Generation Platform Zero Completion Absorbed Nanos */
+            generation_platform_zero_completion_absorbed_nanos: number;
+            /** Generation Provisional Pending Nanos */
+            generation_provisional_pending_nanos: number;
+            /** Idempotent Replay */
+            idempotent_replay: boolean;
+            /** Quarantine Released Difference Nanos */
+            quarantine_released_difference_nanos: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Settlement Event Id */
+            settlement_event_id: string;
+        };
+        /**
+         * AttemptSlotPhase
+         * @description Lifecycle phase of a physical execution slot.
+         * @enum {string}
+         */
+        AttemptSlotPhase: "active" | "quarantined" | "released";
+        /**
+         * AttemptTerminationKind
+         * @description Per-attempt termination category driving zero-completion settlement eligibility.
+         * @enum {string}
+         */
+        AttemptTerminationKind: "normal_completion" | "refusal_completion" | "truncated_completion" | "empty_completion" | "upstream_error" | "unconfirmed_timeout_or_disconnect";
         /**
          * AuditLogResponse
          * @description Response model for a single audit log entry
@@ -32282,6 +34564,25 @@ export interface components {
              */
             version?: string | null;
         };
+        /** Body_exchange_token_management_v1_askpepio_token_post */
+        Body_exchange_token_management_v1_askpepio_token_post: {
+            /** Audience */
+            audience?: string | null;
+            /** Client Assertion */
+            client_assertion: string;
+            /** Client Assertion Type */
+            client_assertion_type: string;
+            /** Client Id */
+            client_id: string;
+            /** Grant Type */
+            grant_type: string;
+            /** Scope */
+            scope: string;
+            /** Subject Token */
+            subject_token?: string | null;
+            /** Subject Token Type */
+            subject_token_type?: string | null;
+        };
         /** Body_image_edit_api_images_edits_post */
         Body_image_edit_api_images_edits_post: {
             /** Image */
@@ -32350,6 +34651,15 @@ export interface components {
             client_id: string;
             /** Token */
             token: string;
+        };
+        /** Body_revoke_session_management_v1_askpepio_sessions_revoke_post */
+        Body_revoke_session_management_v1_askpepio_sessions_revoke_post: {
+            /** Client Assertion */
+            client_assertion: string;
+            /** Client Assertion Type */
+            client_assertion_type: string;
+            /** Client Id */
+            client_id: string;
         };
         /** Body_scan_draft_skill_skill_hub_skills_scan_post */
         Body_scan_draft_skill_skill_hub_skills_scan_post: {
@@ -32574,7 +34884,7 @@ export interface components {
             } | null;
         };
         /** Budget */
-        Budget: {
+        "Budget-Output": {
             /** Allowed Models */
             allowed_models?: string[] | null;
             /** Budget Duration */
@@ -32618,6 +34928,14 @@ export interface components {
         BudgetDeleteRequest: {
             /** Id */
             id: string;
+        };
+        /** BudgetEdit */
+        BudgetEdit: {
+            budgets: components["schemas"]["Budgets"];
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
         };
         /** BudgetGroupChange */
         BudgetGroupChange: {
@@ -32789,6 +35107,23 @@ export interface components {
              */
             updated_at: string;
         };
+        /**
+         * BudgetQuotaPolicySpec
+         * @description Decoupled budget and shared quota rule specification.
+         */
+        BudgetQuotaPolicySpec: {
+            /**
+             * Deny Over Budget
+             * @default true
+             */
+            deny_over_budget: boolean;
+            /** Max Budget Usd */
+            max_budget_usd?: number | null;
+            /** Max Requests */
+            max_requests?: number | null;
+            /** Max Tokens */
+            max_tokens?: number | null;
+        };
         /** BudgetRequest */
         BudgetRequest: {
             /** Budgets */
@@ -32899,6 +35234,11 @@ export interface components {
              * @description Max tokens per minute, allowed for this budget id.
              */
             tpm_limit?: number | null;
+        };
+        /** Budgets */
+        Budgets: {
+            /** Rules */
+            rules: components["schemas"]["litellm__proxy__management_endpoints__askpepio__gateway_policy__Budget"][];
         };
         /**
          * BulkDeleteUserRequest
@@ -33339,6 +35679,313 @@ export interface components {
             successful_updates: number;
             /** Total Requested */
             total_requested: number;
+        };
+        /**
+         * ByokAuditEvent
+         * @description Secret-free governance audit event covering credential lifecycle, switches, and circuit blocks.
+         */
+        ByokAuditEvent: {
+            /** Actor Id */
+            actor_id: string;
+            /** Circuit State */
+            circuit_state: string;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /** Credential Name */
+            credential_name: string | null;
+            /** Credential Version */
+            credential_version: number | null;
+            /** Edition */
+            edition: string;
+            /** Event Id */
+            event_id: string;
+            /** Event Type */
+            event_type: string;
+            /** Mode */
+            mode: string;
+            /** Provider */
+            provider: string;
+            /** Reason */
+            reason: string | null;
+            /** Scope Key */
+            scope_key: string;
+            /** Work Id */
+            work_id?: string | null;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokAuditListResponse
+         * @description Response listing secret-free BYOK audit events.
+         */
+        ByokAuditListResponse: {
+            /** Data */
+            data: components["schemas"]["ByokAuditEvent"][];
+        };
+        /**
+         * ByokBindingCircuitState
+         * @description Circuit state controlling whether a binding admits traffic or stays locked pending admin action.
+         * @enum {string}
+         */
+        ByokBindingCircuitState: "active" | "credential_action_required";
+        /**
+         * ByokBindingListResponse
+         * @description Response listing workspace BYOK bindings and circuit states.
+         */
+        ByokBindingListResponse: {
+            /** Data */
+            data: components["schemas"]["ByokBindingRecord"][];
+        };
+        /**
+         * ByokBindingRecord
+         * @description Snapshot of a workspace scope provider binding and its revocation circuit breaker state.
+         */
+        ByokBindingRecord: {
+            /** Billing Scope Id */
+            billing_scope_id: string;
+            /** Binding Epoch */
+            binding_epoch: number;
+            circuit_state: components["schemas"]["ByokBindingCircuitState"];
+            /** Credential Name */
+            credential_name: string | null;
+            /** Disclosure Accepted At Epoch */
+            disclosure_accepted_at_epoch: number | null;
+            /** Disclosure Accepted By */
+            disclosure_accepted_by: string | null;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            mode: components["schemas"]["ByokCredentialMode"];
+            /** Platform Billing Disclosure Accepted */
+            platform_billing_disclosure_accepted: boolean;
+            /** Provider */
+            provider: string;
+            /** Recovered Min Epoch */
+            recovered_min_epoch: number;
+            /** Scope Key */
+            scope_key: string;
+            unavailable_reason: components["schemas"]["ByokUnavailableReason"] | null;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
+            /** Updated By */
+            updated_by: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokBindingUpsertRequest
+         * @description Request configuring a workspace provider credential binding, edition, and fallback mode.
+         */
+        ByokBindingUpsertRequest: {
+            /**
+             * Acknowledge Action Required Recovery
+             * @default false
+             */
+            acknowledge_action_required_recovery: boolean;
+            /** Billing Scope Id */
+            billing_scope_id?: string | null;
+            /** Credential Name */
+            credential_name?: string | null;
+            /** @default saas */
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** @default byok_only */
+            mode: components["schemas"]["ByokCredentialMode"];
+            /**
+             * Platform Billing Disclosure Accepted
+             * @default false
+             */
+            platform_billing_disclosure_accepted: boolean;
+            /** Provider */
+            provider: string;
+            /**
+             * Scope Key
+             * @default default
+             */
+            scope_key: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokCredentialDeleteResponse
+         * @description Response confirming credential deletion and reporting any circuit-locked bindings.
+         */
+        ByokCredentialDeleteResponse: {
+            /** Circuit Locked Bindings */
+            circuit_locked_bindings: number;
+            /** Credential Name */
+            credential_name: string;
+            /** Deleted */
+            deleted: boolean;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokCredentialListResponse
+         * @description Response listing sanitized workspace BYOK credentials without plaintext secrets.
+         */
+        ByokCredentialListResponse: {
+            /** Data */
+            data: components["schemas"]["ByokCredentialPublicView"][];
+        };
+        /**
+         * ByokCredentialMode
+         * @description Execution credential fallback mode bound to a workspace scope and provider.
+         * @enum {string}
+         */
+        ByokCredentialMode: "byok_only" | "byok_then_platform";
+        /**
+         * ByokCredentialPublicView
+         * @description Sanitized public view of a workspace BYOK credential containing zero plaintext secret material.
+         */
+        ByokCredentialPublicView: {
+            /** Api Base */
+            api_base?: string | null;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /** Credential Id */
+            credential_id: string;
+            /** Credential Name */
+            credential_name: string;
+            /**
+             * Masked Secret
+             * @default ********
+             */
+            masked_secret: string;
+            /** Organization */
+            organization?: string | null;
+            /** Provider */
+            provider: string;
+            /** Secret Fingerprint */
+            secret_fingerprint: string;
+            status: components["schemas"]["ByokCredentialStatus"];
+            unavailable_reason?: components["schemas"]["ByokUnavailableReason"] | null;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
+            /** Updated By */
+            updated_by: string;
+            /** Version */
+            version: number;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokCredentialRevokeRequest
+         * @description Request payload to actively revoke a workspace BYOK credential and lock bound traffic.
+         */
+        ByokCredentialRevokeRequest: {
+            /**
+             * Reason
+             * @default admin_revoked
+             */
+            reason: string;
+        };
+        /**
+         * ByokCredentialRotateRequest
+         * @description Write-only payload to atomically rotate an encrypted workspace BYOK secret to a new version.
+         */
+        ByokCredentialRotateRequest: {
+            /** Failure Detail */
+            failure_detail?: string | null;
+            /** New Api Base */
+            new_api_base?: string | null;
+            /** New Api Key */
+            new_api_key: string;
+            /** New Extra Headers */
+            new_extra_headers?: {
+                [key: string]: string;
+            } | null;
+            /** New Organization */
+            new_organization?: string | null;
+            /**
+             * Simulate Rotation Failure
+             * @default false
+             */
+            simulate_rotation_failure: boolean;
+        };
+        /**
+         * ByokCredentialStatus
+         * @description Lifecycle status of an encrypted workspace upstream provider credential.
+         * @enum {string}
+         */
+        ByokCredentialStatus: "active" | "admin_revoked" | "rotation_failed";
+        /**
+         * ByokCredentialUpsertRequest
+         * @description Write-only payload to create or update a workspace upstream provider credential.
+         */
+        ByokCredentialUpsertRequest: {
+            /** Api Base */
+            api_base?: string | null;
+            /** Api Key */
+            api_key: string;
+            /** Credential Name */
+            credential_name: string;
+            /** Extra Headers */
+            extra_headers?: {
+                [key: string]: string;
+            };
+            /** Organization */
+            organization?: string | null;
+            /** Provider */
+            provider: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokSettlementRecord
+         * @description Dual-ledger cost record separating platform receivables from external vendor direct estimates.
+         */
+        ByokSettlementRecord: {
+            /** Attempt Id */
+            attempt_id: string;
+            credential_source: components["schemas"]["CredentialSourceKind"];
+            /** Credential Source Switch */
+            credential_source_switch: boolean;
+            /** Credential Version */
+            credential_version: number | null;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** External Vendor Direct Estimate Nanos */
+            external_vendor_direct_estimate_nanos: number;
+            /** Platform Receivable Nanos */
+            platform_receivable_nanos: number;
+            /** Provider */
+            provider: string;
+            /** Request Id */
+            request_id: string;
+            /** Settled At Epoch */
+            settled_at_epoch: number;
+            /** Settlement Id */
+            settlement_id: string;
+            /** Switch Reason */
+            switch_reason: string | null;
+            /** Work Id */
+            work_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ByokUnavailableReason
+         * @description Explicit unavailability classification separating transient failures from circuit-locking events.
+         * @enum {string}
+         */
+        ByokUnavailableReason: "not_configured" | "provider_unavailable" | "admin_revoked" | "rotation_failed";
+        /**
+         * ByokWorkspaceLedgerSummary
+         * @description Aggregated workspace BYOK accounting summary separating platform and vendor-direct totals.
+         */
+        ByokWorkspaceLedgerSummary: {
+            /** Blocked Attempt Count */
+            blocked_attempt_count: number;
+            /** Byok Attempt Count */
+            byok_attempt_count: number;
+            edition: components["schemas"]["DeploymentBillingEdition"] | null;
+            /** Platform Fallback Attempt Count */
+            platform_fallback_attempt_count: number;
+            /** Settlements */
+            settlements: components["schemas"]["ByokSettlementRecord"][];
+            /** Total External Vendor Direct Estimate Nanos */
+            total_external_vendor_direct_estimate_nanos: number;
+            /** Total Platform Receivable Nanos */
+            total_platform_receivable_nanos: number;
+            /** Workspace Id */
+            workspace_id: string;
         };
         /** CacheActivityErrorBucket */
         CacheActivityErrorBucket: {
@@ -33856,6 +36503,229 @@ export interface components {
             threshold: number;
             /** Upper Threshold */
             upper_threshold: number | null;
+        };
+        /** Catalog */
+        Catalog: {
+            /** Default */
+            default: string;
+            /** Member Providers */
+            member_providers?: {
+                [key: string]: string[];
+            };
+            /** Models */
+            models: components["schemas"]["ModelRule"][];
+        };
+        /** CatalogArchitectureInfo */
+        CatalogArchitectureInfo: {
+            /**
+             * Input Modalities
+             * @default [
+             *       "text"
+             *     ]
+             */
+            input_modalities: string[];
+            /**
+             * Modality
+             * @default text->text
+             */
+            modality: string;
+            /**
+             * Output Modalities
+             * @default [
+             *       "text"
+             *     ]
+             */
+            output_modalities: string[];
+        };
+        /** CatalogCapabilitiesInfo */
+        CatalogCapabilitiesInfo: {
+            /**
+             * Supports Function Calling
+             * @default false
+             */
+            supports_function_calling: boolean;
+            /**
+             * Supports Parallel Function Calling
+             * @default false
+             */
+            supports_parallel_function_calling: boolean;
+            /**
+             * Supports Prompt Caching
+             * @default false
+             */
+            supports_prompt_caching: boolean;
+            /**
+             * Supports Reasoning
+             * @default false
+             */
+            supports_reasoning: boolean;
+            /**
+             * Supports Response Schema
+             * @default false
+             */
+            supports_response_schema: boolean;
+            /**
+             * Supports Vision
+             * @default false
+             */
+            supports_vision: boolean;
+        };
+        /** CatalogEdit */
+        CatalogEdit: {
+            catalog: components["schemas"]["Catalog"];
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+        };
+        /** CatalogEndpointSummary */
+        CatalogEndpointSummary: {
+            /** Context Length */
+            context_length?: number | null;
+            /**
+             * Data Collection
+             * @default allow
+             * @enum {string}
+             */
+            data_collection: "allow" | "deny";
+            /**
+             * Endpoint Kind
+             * @default public
+             * @enum {string}
+             */
+            endpoint_kind: "public" | "enterprise_private" | "local_on_prem";
+            /**
+             * Jurisdiction
+             * @default
+             */
+            jurisdiction: string;
+            /** Max Completion Tokens */
+            max_completion_tokens?: number | null;
+            /**
+             * No Retention Verified
+             * @default false
+             */
+            no_retention_verified: boolean;
+            pricing: components["schemas"]["CatalogPricingInfo"];
+            /**
+             * Private Endpoint
+             * @default false
+             */
+            private_endpoint: boolean;
+            /** Provider */
+            provider: string;
+            /** Quantization */
+            quantization?: string | null;
+            /**
+             * Region
+             * @default
+             */
+            region: string;
+            /**
+             * Retention Category
+             * @default provider_default
+             * @enum {string}
+             */
+            retention_category: "no_retention" | "zdr_only" | "provider_default";
+            /**
+             * Status
+             * @default active
+             * @enum {string}
+             */
+            status: "active" | "cooldown";
+            /**
+             * Supported Parameters
+             * @default []
+             */
+            supported_parameters: string[];
+            /**
+             * Tool Retention Verified
+             * @default false
+             */
+            tool_retention_verified: boolean;
+            /** Workspace Id */
+            workspace_id?: string | null;
+        };
+        /** CatalogModelEntry */
+        CatalogModelEntry: {
+            architecture: components["schemas"]["CatalogArchitectureInfo"];
+            capabilities: components["schemas"]["CatalogCapabilitiesInfo"];
+            /** Context Length */
+            context_length?: number | null;
+            /**
+             * Endpoints
+             * @default []
+             */
+            endpoints: components["schemas"]["CatalogEndpointSummary"][];
+            /** Id */
+            id: string;
+            /**
+             * Is Dedicated Router
+             * @default false
+             */
+            is_dedicated_router: boolean;
+            /**
+             * Is Latest Alias
+             * @default false
+             */
+            is_latest_alias: boolean;
+            /** Max Completion Tokens */
+            max_completion_tokens?: number | null;
+            /**
+             * Mode
+             * @default chat
+             */
+            mode: string;
+            /** Name */
+            name: string;
+            pricing: components["schemas"]["CatalogPricingInfo"];
+            /** Resolves To */
+            resolves_to?: string | null;
+            /**
+             * Supported Parameters
+             * @default []
+             */
+            supported_parameters: string[];
+        };
+        /** CatalogModelsResponse */
+        CatalogModelsResponse: {
+            /** Catalog Version */
+            catalog_version: string;
+            /** Data */
+            data: components["schemas"]["CatalogModelEntry"][];
+            /**
+             * Object
+             * @default list
+             * @constant
+             */
+            object: "list";
+            /** Pricing Version */
+            pricing_version: string;
+            /**
+             * View
+             * @enum {string}
+             */
+            view: "public" | "callable";
+        };
+        /** CatalogPricingInfo */
+        CatalogPricingInfo: {
+            /** Completion */
+            completion?: number | null;
+            /** Completion Per 1M */
+            completion_per_1m?: number | null;
+            /**
+             * Currency
+             * @default USD
+             */
+            currency: string;
+            /** Input Cache Read */
+            input_cache_read?: number | null;
+            /** Prompt */
+            prompt?: number | null;
+            /** Prompt Per 1M */
+            prompt_per_1m?: number | null;
+            /** Request */
+            request?: number | null;
         };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
@@ -34625,6 +37495,14 @@ export interface components {
             y: number;
         } & {
             [key: string]: unknown;
+        };
+        /** CloseRun */
+        CloseRun: {
+            /** Expected Version */
+            expected_version: number;
+            manifest: components["schemas"]["Manifest"];
+            /** Operation Id */
+            operation_id: string;
         };
         /**
          * CloudZeroExportRequest
@@ -36101,6 +38979,19 @@ export interface components {
             };
         };
         /**
+         * ConfigRollbackRequest
+         * @description Request payload for rolling back governance configuration to an earlier version.
+         */
+        ConfigRollbackRequest: {
+            /**
+             * Reason
+             * @default operator_rollback
+             */
+            reason: string;
+            /** Target Version */
+            target_version: number;
+        };
+        /**
          * ConfigYAML
          * @description Documents all the fields supported by the config.yaml
          */
@@ -36363,6 +39254,62 @@ export interface components {
              */
             pattern_type: "prebuilt" | "regex";
         };
+        /**
+         * ContentProtectionPolicySpec
+         * @description Decoupled content protection and redaction rule specification.
+         */
+        ContentProtectionPolicySpec: {
+            /**
+             * Allow Unredacted History
+             * @default false
+             */
+            allow_unredacted_history: boolean;
+            /**
+             * Max Sensitivity Level
+             * @default confidential
+             */
+            max_sensitivity_level: string;
+            /**
+             * Pii Redaction Mode
+             * @default reversible
+             */
+            pii_redaction_mode: string;
+            /**
+             * Prohibited Guardrails Bypass
+             * @default true
+             */
+            prohibited_guardrails_bypass: boolean;
+            /**
+             * Require Guardrails
+             * @default false
+             */
+            require_guardrails: boolean;
+            /**
+             * Required Guardrails
+             * @default []
+             */
+            required_guardrails: string[];
+        };
+        /** Context */
+        Context: {
+            /** Agent Id */
+            agent_id: string;
+            /**
+             * Attachments
+             * @default []
+             */
+            attachments: number[];
+            /** Instance Id */
+            instance_id: string;
+            /** Member Id */
+            member_id: string;
+            /** Messages Sha256 */
+            messages_sha256?: string | null;
+            /** Request Id */
+            request_id: string;
+            /** Run Id */
+            run_id?: string | null;
+        };
         /** ContextCompactionConfig */
         ContextCompactionConfig: {
             /**
@@ -36557,6 +39504,43 @@ export interface components {
              * @description Connection status: 'healthy' or 'unhealthy'
              */
             status: string;
+        };
+        /** Correction */
+        Correction: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "release" | "price" | "adjust";
+            /** Amount Micros */
+            amount_micros?: number | null;
+            /** Evidence Id */
+            evidence_id: string;
+            /** Expected Amount Micros */
+            expected_amount_micros?: number | null;
+            /**
+             * Expected Status
+             * @enum {string}
+             */
+            expected_status: "pending" | "unpriced" | "settled";
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+            /** Rate Version */
+            rate_version?: string | null;
+        };
+        /**
+         * CostAttributionAnalyticsSummaryResponse
+         * @description Combined analytics summary reporting four-layer ledger totals, quality metrics, and slices.
+         */
+        CostAttributionAnalyticsSummaryResponse: {
+            /** By Model Provider */
+            by_model_provider: components["schemas"]["ModelProviderAttributionSlice"][];
+            quality_metrics: components["schemas"]["QualityAndRefusalMetrics"];
+            /** Scope Id */
+            scope_id?: string | null;
+            totals: components["schemas"]["FourLayerLedgerTotals"];
         };
         /**
          * CostEstimateRequest
@@ -36826,6 +39810,12 @@ export interface components {
         CreateSearchToolRequest: {
             search_tool: components["schemas"]["SearchTool"];
         };
+        /**
+         * CredentialFundingSource
+         * @description Funding origin distinguishing platform-managed, BYOK, and on-prem credentials.
+         * @enum {string}
+         */
+        CredentialFundingSource: "platform_managed" | "customer_byok" | "on_prem_customer";
         /** CredentialItem */
         CredentialItem: {
             /** Credential Info */
@@ -36841,6 +39831,18 @@ export interface components {
             /** Display Name */
             display_name?: string | null;
         };
+        /**
+         * CredentialKind
+         * @description Separated credential classes enforcing strict capability boundaries.
+         * @enum {string}
+         */
+        CredentialKind: "management" | "inference" | "admin_view_only";
+        /**
+         * CredentialSourceKind
+         * @description Credential source recorded per attempt for accounting separation.
+         * @enum {string}
+         */
+        CredentialSourceKind: "customer_byok" | "platform";
         /** CredentialView */
         CredentialView: {
             /** Credential Info */
@@ -36991,10 +39993,10 @@ export interface components {
         CustomerMember: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["Budget-Output"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Budget Override Id */
@@ -37015,7 +40017,7 @@ export interface components {
             created_by: string;
             /** Customer Member Id */
             customer_member_id: string;
-            effective_budget: components["schemas"]["Budget"];
+            effective_budget: components["schemas"]["Budget-Output"];
             /** Parent Org Id */
             parent_org_id: string;
             /** Parent Team Ids */
@@ -37680,6 +40682,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * DeploymentBillingEdition
+         * @description Commercial deployment mode controlling whether usage reservations incur receivables.
+         * @enum {string}
+         */
+        DeploymentBillingEdition: "saas" | "on_prem_license";
         /** DeploymentPricing */
         DeploymentPricing: {
             /** Costs */
@@ -38181,6 +41189,15 @@ export interface components {
              */
             type?: "message";
         };
+        /** Edit */
+        Edit: {
+            /** Default Start Date */
+            default_start_date: string | null;
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+        };
         /** EditMemory */
         EditMemory: {
             /** Content */
@@ -38214,6 +41231,22 @@ export interface components {
             source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
         /**
+         * EffectiveGovernancePolicy
+         * @description Resolved intersection across organization, workspace, and key policy layers.
+         */
+        EffectiveGovernancePolicy: {
+            admission: components["schemas"]["AdmissionPolicySpec"];
+            budget: components["schemas"]["BudgetQuotaPolicySpec"];
+            /**
+             * Config Version
+             * @default 1
+             */
+            config_version: number;
+            content: components["schemas"]["ContentProtectionPolicySpec"];
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
          * EffectiveLimit
          * @description The widest audience a page may be shared with and the level whose limit decided it, None where no admin
          *     set one. ``limits`` are the ones set for the page, most specific first, of which the first applies.
@@ -38232,6 +41265,13 @@ export interface components {
             organization_id: string | null;
             /** Target Id */
             target_id: string | null;
+        };
+        /**
+         * EffectivePolicyResponse
+         * @description Response model containing resolved effective policies for a workspace or key.
+         */
+        EffectivePolicyResponse: {
+            effective_policy: components["schemas"]["EffectiveGovernancePolicy"];
         };
         /**
          * EmailEvent
@@ -38352,6 +41392,41 @@ export interface components {
             };
             /** Template Id */
             template_id: string;
+        };
+        /**
+         * EnterpriseIamAuditEvent
+         * @description Secret-free IAM admission, SCIM lifecycle, and security policy audit record.
+         */
+        EnterpriseIamAuditEvent: {
+            /** Action */
+            action: string;
+            /** Application Id */
+            application_id?: string | null;
+            /** Audit Id */
+            audit_id: string;
+            /** Credential Id */
+            credential_id?: string | null;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            outcome: components["schemas"]["GovernanceDecisionOutcome"];
+            /** Reason Code */
+            reason_code: string;
+            /** Subject Id */
+            subject_id?: string | null;
+            /** Timestamp Epoch */
+            timestamp_epoch: number;
+            /** Workspace Id */
+            workspace_id?: string | null;
+        };
+        /**
+         * EnterpriseIamAuditListResponse
+         * @description Response payload returning chronological enterprise IAM audit events.
+         */
+        EnterpriseIamAuditListResponse: {
+            /** Events */
+            events: components["schemas"]["EnterpriseIamAuditEvent"][];
         };
         /** EntityRule */
         EntityRule: {
@@ -38512,6 +41587,29 @@ export interface components {
             }[];
             /** Updated At */
             updated_at?: number | null;
+        };
+        /** Example */
+        Example: {
+            /**
+             * Attachment
+             * @default
+             */
+            attachment: string;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            file?: components["schemas"]["File"] | null;
+            /** Member Id */
+            member_id?: string | null;
+            /**
+             * @default {
+             *       "attachment_opt_in": false,
+             *       "body_opt_in": false
+             *     }
+             */
+            preferences: components["schemas"]["Preferences"];
         };
         /**
          * ExportType
@@ -38705,6 +41803,166 @@ export interface components {
              */
             model: string;
         };
+        /**
+         * FederatedCredentialIssueResponse
+         * @description Response payload returning a federated credential, raw token, and governance key.
+         */
+        FederatedCredentialIssueResponse: {
+            /** Access Token */
+            access_token: string;
+            credential: components["schemas"]["FederatedCredentialRecord"];
+            governance_key: components["schemas"]["GovernanceKeyRecord"];
+        };
+        /**
+         * FederatedCredentialRecord
+         * @description Active or revoked federated credential metadata tracked by enterprise IAM.
+         */
+        FederatedCredentialRecord: {
+            /** Application Id */
+            application_id?: string | null;
+            /** Audience */
+            audience?: string | null;
+            /** Credential Id */
+            credential_id: string;
+            /** Expires At Epoch */
+            expires_at_epoch: number | null;
+            /** Governance Key Id */
+            governance_key_id: string;
+            /** Granted Scopes */
+            granted_scopes: string[];
+            identity_kind: components["schemas"]["FederatedIdentityKind"];
+            /** Issued At Epoch */
+            issued_at_epoch: number;
+            /** Issuer */
+            issuer?: string | null;
+            /** Jti */
+            jti?: string | null;
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Revoked
+             * @default false
+             */
+            revoked: boolean;
+            /** Revoked At Epoch */
+            revoked_at_epoch?: number | null;
+            /** Revoked Reason */
+            revoked_reason?: string | null;
+            /** Subject Id */
+            subject_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * FederatedIdentityKind
+         * @description Supported enterprise identity and short-lived credential categories.
+         * @enum {string}
+         */
+        FederatedIdentityKind: "workload_identity" | "oauth_short_lived" | "sso_session" | "scim_personal_key";
+        /**
+         * FederatedResourceAccessRequest
+         * @description Request payload checking 4D resource access with live federated/SCIM state.
+         */
+        FederatedResourceAccessRequest: {
+            /** Actor Subject Id */
+            actor_subject_id: string;
+            /** Application Id */
+            application_id?: string | null;
+            /** Key Id */
+            key_id: string;
+            /** Now Epoch */
+            now_epoch?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Resource Id */
+            resource_id: string;
+            /** Source Ip */
+            source_ip?: string | null;
+        };
+        /**
+         * FederatedResourceAccessResponse
+         * @description Response payload describing federated four-dimensional resource access verdict.
+         */
+        FederatedResourceAccessResponse: {
+            /** Actor Subject Id */
+            actor_subject_id: string;
+            /** Allowed */
+            allowed: boolean;
+            /** Effective Scopes */
+            effective_scopes: string[];
+            /** Key Id */
+            key_id: string;
+            outcome: components["schemas"]["GovernanceDecisionOutcome"];
+            /** Reason Code */
+            reason_code: string;
+            /** Resource Id */
+            resource_id: string;
+            resource_type: components["schemas"]["HistoricalResourceType"];
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * FederatedTokenExchangeRequest
+         * @description Request payload exchanging a signed OAuth or workload assertion for a gateway token.
+         */
+        FederatedTokenExchangeRequest: {
+            /** Application Id */
+            application_id: string;
+            /** Assertion Jwt */
+            assertion_jwt: string;
+            /** Now Epoch */
+            now_epoch?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /**
+             * Requested Scopes
+             * @default []
+             */
+            requested_scopes: string[];
+            /**
+             * Requested Ttl Seconds
+             * @default 300
+             */
+            requested_ttl_seconds: number;
+            /** Source Ip */
+            source_ip?: string | null;
+            /** Trust Id */
+            trust_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * FederatedTokenExchangeResponse
+         * @description Issued short-lived scoped credential returned from token exchange.
+         */
+        FederatedTokenExchangeResponse: {
+            /** Access Token */
+            access_token: string;
+            /** Application Id */
+            application_id: string;
+            /** Credential Id */
+            credential_id: string;
+            /** Expires At Epoch */
+            expires_at_epoch: number;
+            /** Governance Key Id */
+            governance_key_id: string;
+            /** Granted Scopes */
+            granted_scopes: string[];
+            identity_kind: components["schemas"]["FederatedIdentityKind"];
+            /** Issued At Epoch */
+            issued_at_epoch: number;
+            /** Organization Id */
+            organization_id: string;
+            /** Subject Id */
+            subject_id: string;
+            /**
+             * Token Type
+             * @default Bearer
+             */
+            token_type: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
         /** FieldDetail */
         FieldDetail: {
             /** Field Default Value */
@@ -38717,6 +41975,13 @@ export interface components {
             field_type: string;
             /** Stored In Db */
             stored_in_db: boolean | null;
+        };
+        /** File */
+        File: {
+            /** File Data */
+            file_data: string;
+            /** Filename */
+            filename: string;
         };
         /** FileDataType */
         FileDataType: {
@@ -38789,6 +42054,42 @@ export interface components {
             rpm?: number | null;
             /** Tpm */
             tpm?: number | null;
+        };
+        /**
+         * FourLayerLedgerTotals
+         * @description Four-layer financial and count summary separating generation, attempt, inspection, and settlement.
+         */
+        FourLayerLedgerTotals: {
+            /** Business Attempt Count */
+            business_attempt_count: number;
+            /** Byok External Vendor Estimate Nanos */
+            byok_external_vendor_estimate_nanos: number;
+            /** Cache Hit Generation Count */
+            cache_hit_generation_count: number;
+            /** Confirmed Customer Auxiliary Payable Nanos */
+            confirmed_customer_auxiliary_payable_nanos: number;
+            /** Confirmed Customer Model Payable Nanos */
+            confirmed_customer_model_payable_nanos: number;
+            /** Confirmed Customer Total Payable Nanos */
+            confirmed_customer_total_payable_nanos: number;
+            /** Has Pending Reconciliation */
+            has_pending_reconciliation: boolean;
+            /** Internal Inspection Count */
+            internal_inspection_count: number;
+            /** Internal Inspection Tokens */
+            internal_inspection_tokens: number;
+            /** Logical Generation Count */
+            logical_generation_count: number;
+            /** Overall Customer Cost Display */
+            overall_customer_cost_display: string;
+            /** Pending Reconciliation Attempt Count */
+            pending_reconciliation_attempt_count: number;
+            /** Platform Internal Inspection Cost Nanos */
+            platform_internal_inspection_cost_nanos: number;
+            /** Platform Zero Completion Absorbed Nanos */
+            platform_zero_completion_absorbed_nanos: number;
+            /** Provisional Pending Estimate Nanos */
+            provisional_pending_estimate_nanos: number;
         };
         /** FunctionCall */
         FunctionCall: {
@@ -39447,6 +42748,23 @@ export interface components {
             /** User Id */
             user_id?: string | null;
         };
+        /**
+         * GenerationOutcomeStatus
+         * @description Final or pending outcome classification for an admitted logical generation.
+         * @enum {string}
+         */
+        GenerationOutcomeStatus: "in_flight_pending" | "completed_valid" | "completed_refusal" | "completed_cache_hit" | "completed_truncated" | "completed_schema_invalid" | "upstream_filter_or_error" | "stream_disconnect";
+        /**
+         * GenerationOutcomeUpdateRequest
+         * @description Request updating the outcome and schema validation verdict of a logical generation.
+         */
+        GenerationOutcomeUpdateRequest: {
+            outcome_status: components["schemas"]["GenerationOutcomeStatus"];
+            /** Schema Validated */
+            schema_validated?: boolean | null;
+            /** Updated At Epoch */
+            updated_at_epoch?: number | null;
+        };
         /** GenericGuardrailAPIInputs */
         GenericGuardrailAPIInputs: {
             /** Images */
@@ -39547,6 +42865,212 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * GovernanceAuditListResponse
+         * @description Response containing redacted governance audit records.
+         */
+        GovernanceAuditListResponse: {
+            /** Current Version */
+            current_version: number;
+            /** Entries */
+            entries: components["schemas"]["GovernanceAuditRecord"][];
+        };
+        /**
+         * GovernanceAuditRecord
+         * @description Redacted control-plane audit entry recording configuration mutations and rollbacks.
+         */
+        GovernanceAuditRecord: {
+            /** Action */
+            action: string;
+            /** Actor Key Id */
+            actor_key_id: string;
+            /** Actor Subject Id */
+            actor_subject_id: string;
+            /** Audit Id */
+            audit_id: string;
+            /** Details */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** Target Workspace Id */
+            target_workspace_id?: string | null;
+            /** Timestamp Epoch */
+            timestamp_epoch: number;
+            /** Version */
+            version: number;
+        };
+        /**
+         * GovernanceConfigVersionResponse
+         * @description Response summarizing active configuration version after mutation or rollback.
+         */
+        GovernanceConfigVersionResponse: {
+            /** Restored From Version */
+            restored_from_version?: number | null;
+            /** Rolled Back From Version */
+            rolled_back_from_version?: number | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * GovernanceDecisionOutcome
+         * @description Outcome emitted by policy and resource access evaluators.
+         * @enum {string}
+         */
+        GovernanceDecisionOutcome: "allow" | "deny";
+        /**
+         * GovernanceHealthResponse
+         * @description Health status covering management control plane and shared KV backend.
+         */
+        GovernanceHealthResponse: {
+            /** Backend Healthy */
+            backend_healthy: boolean;
+            /** Config Version */
+            config_version: number;
+            /** Status */
+            status: string;
+            /** Workspace Count */
+            workspace_count: number;
+        };
+        /**
+         * GovernanceKeyIssueRequest
+         * @description Request payload for issuing a management or inference credential.
+         */
+        GovernanceKeyIssueRequest: {
+            admission_policy?: components["schemas"]["AdmissionPolicySpec"] | null;
+            /**
+             * Allowed Resource Ids
+             * @default []
+             */
+            allowed_resource_ids: string[];
+            /**
+             * Allowed Scopes
+             * @default []
+             */
+            allowed_scopes: string[];
+            budget_policy?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            content_policy?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            /** Created At Epoch */
+            created_at_epoch?: number | null;
+            /** Key Id */
+            key_id: string;
+            key_kind: components["schemas"]["CredentialKind"];
+            /** Organization Id */
+            organization_id: string;
+            /** Raw Token */
+            raw_token?: string | null;
+            /** Subject Id */
+            subject_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * GovernanceKeyRecord
+         * @description Credential record binding a token hash to workspace, role, scopes, and history window.
+         */
+        GovernanceKeyRecord: {
+            admission_policy?: components["schemas"]["AdmissionPolicySpec"] | null;
+            /**
+             * Allowed Resource Ids
+             * @default []
+             */
+            allowed_resource_ids: string[];
+            /**
+             * Allowed Scopes
+             * @default []
+             */
+            allowed_scopes: string[];
+            budget_policy?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            content_policy?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /**
+             * Explicit History Migration
+             * @default false
+             */
+            explicit_history_migration: boolean;
+            /** History Access From Epoch */
+            history_access_from_epoch: number;
+            /** Inherit History From Epoch */
+            inherit_history_from_epoch?: number | null;
+            /** Key Id */
+            key_id: string;
+            key_kind: components["schemas"]["CredentialKind"];
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Revoked
+             * @default false
+             */
+            revoked: boolean;
+            /** Revoked At Epoch */
+            revoked_at_epoch?: number | null;
+            /** Rotated From Key Id */
+            rotated_from_key_id?: string | null;
+            /** Subject Id */
+            subject_id: string;
+            /** Token Hash */
+            token_hash: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * GovernanceKeyResponse
+         * @description Response payload returning key metadata without exposing internal secret tables.
+         */
+        GovernanceKeyResponse: {
+            /** Config Version */
+            config_version: number;
+            /** Issued Token */
+            issued_token?: string | null;
+            key: components["schemas"]["GovernanceKeyRecord"];
+        };
+        /**
+         * GovernanceKeyRevokeRequest
+         * @description Request payload for immediately revoking a workspace governance credential.
+         */
+        GovernanceKeyRevokeRequest: {
+            /** Key Id */
+            key_id: string;
+            /**
+             * Reason
+             * @default revoked_by_admin
+             */
+            reason: string;
+        };
+        /**
+         * GovernanceKeyRotateRequest
+         * @description Request payload for rotating a credential with explicit history migration control.
+         */
+        GovernanceKeyRotateRequest: {
+            /** Actor Subject Id */
+            actor_subject_id?: string | null;
+            /** Allowed Scopes */
+            allowed_scopes?: string[] | null;
+            /**
+             * Explicit History Migration
+             * @default false
+             */
+            explicit_history_migration: boolean;
+            /** New Key Id */
+            new_key_id: string;
+            /** New Raw Token */
+            new_raw_token?: string | null;
+            /**
+             * Revoke Previous
+             * @default true
+             */
+            revoke_previous: boolean;
+            /** Rotated At Epoch */
+            rotated_at_epoch?: number | null;
+            /** Source Key Id */
+            source_key_id: string;
+        };
+        /**
+         * GovernanceScopeTier
+         * @description Hierarchy level at which a governance policy layer is attached.
+         * @enum {string}
+         */
+        GovernanceScopeTier: "organization" | "workspace" | "key";
         /**
          * Grammar
          * @description A grammar defined by the user.
@@ -39859,6 +43383,127 @@ export interface components {
              */
             vault_token?: string | null;
         };
+        /**
+         * HistoricalAccessCheckRequest
+         * @description Request payload for evaluating four-dimensional access to a historical resource.
+         */
+        HistoricalAccessCheckRequest: {
+            /** Actor Subject Id */
+            actor_subject_id: string;
+            /** Key Id */
+            key_id: string;
+            /** Resource Id */
+            resource_id: string;
+        };
+        /**
+         * HistoricalAccessCheckResponse
+         * @description Result of evaluating subject, workspace, credential scope, and resource grant.
+         */
+        HistoricalAccessCheckResponse: {
+            /** Allowed */
+            allowed: boolean;
+            /** Key Id */
+            key_id: string;
+            outcome: components["schemas"]["GovernanceDecisionOutcome"];
+            /** Reason Code */
+            reason_code: string;
+            /** Resource Id */
+            resource_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * HistoricalResourceRecord
+         * @description Protected historical payload, file, batch, cache entry, or export artifact.
+         */
+        HistoricalResourceRecord: {
+            /**
+             * Authorized Key Ids
+             * @default []
+             */
+            authorized_key_ids: string[];
+            /**
+             * Authorized Subjects
+             * @default []
+             */
+            authorized_subjects: string[];
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /**
+             * Grant Revoked
+             * @default false
+             */
+            grant_revoked: boolean;
+            /** Grantor Key Id */
+            grantor_key_id: string;
+            /** Metadata */
+            metadata?: {
+                [key: string]: string;
+            };
+            /** Organization Id */
+            organization_id: string;
+            /** Owner Subject Id */
+            owner_subject_id: string;
+            /** Resource Id */
+            resource_id: string;
+            resource_type: components["schemas"]["HistoricalResourceType"];
+            /**
+             * Sensitivity Level
+             * @default internal
+             */
+            sensitivity_level: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * HistoricalResourceRegisterRequest
+         * @description Request payload for registering a workspace-scoped historical resource.
+         */
+        HistoricalResourceRegisterRequest: {
+            /**
+             * Authorized Key Ids
+             * @default []
+             */
+            authorized_key_ids: string[];
+            /**
+             * Authorized Subjects
+             * @default []
+             */
+            authorized_subjects: string[];
+            /** Created At Epoch */
+            created_at_epoch?: number | null;
+            /**
+             * Grant Revoked
+             * @default false
+             */
+            grant_revoked: boolean;
+            /** Grantor Key Id */
+            grantor_key_id: string;
+            /** Metadata */
+            metadata?: {
+                [key: string]: string;
+            };
+            /** Organization Id */
+            organization_id: string;
+            /** Owner Subject Id */
+            owner_subject_id: string;
+            /** Resource Id */
+            resource_id: string;
+            resource_type: components["schemas"]["HistoricalResourceType"];
+            /**
+             * Sensitivity Level
+             * @default internal
+             */
+            sensitivity_level: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * HistoricalResourceType
+         * @description Five historical data classes governed by four-dimensional access intersection.
+         * @enum {string}
+         */
+        HistoricalResourceType: "history_payload" | "file" | "batch" | "cache" | "export";
         /** HttpxBlobType */
         HttpxBlobType: {
             /** Data */
@@ -39974,6 +43619,25 @@ export interface components {
             src: string;
             /** Theme */
             theme?: ("light" | "dark") | null;
+        };
+        /** IdentifierRule */
+        IdentifierRule: {
+            /**
+             * Client Enabled
+             * @default false
+             */
+            client_enabled: boolean;
+            /** Digits */
+            digits: number;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Prefix */
+            prefix: string;
+            /** Rule Id */
+            rule_id: string;
         };
         /**
          * ImageGeneration
@@ -40237,6 +43901,148 @@ export interface components {
             [key: string]: unknown;
         };
         /**
+         * InstanceKeyInspectResponse
+         * @description Response for ``GET .../instances/{instance_id}/key`` (never includes plaintext key).
+         */
+        InstanceKeyInspectResponse: {
+            /** Active */
+            active: boolean;
+            /**
+             * Binding Version
+             * @default 1
+             */
+            binding_version: number;
+            /** Block Reason */
+            block_reason?: string | null;
+            /** Blocked */
+            blocked: boolean;
+            /** Instance Id */
+            instance_id: string;
+            /** Key Id */
+            key_id: string;
+            /**
+             * Member Email Missing
+             * @default false
+             */
+            member_email_missing: boolean;
+            /** Model Configurations */
+            model_configurations: {
+                [key: string]: components["schemas"]["ModelConfiguration"];
+            };
+            /** Models */
+            models: string[];
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Status
+             * @default active
+             * @enum {string}
+             */
+            status: "active" | "paused" | "revoked";
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * InstanceKeyProvisionRequest
+         * @description Request for ``PUT .../instances/{instance_id}/key``.
+         */
+        InstanceKeyProvisionRequest: {
+            /** Key */
+            key: string;
+            /** Key Id */
+            key_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /**
+             * Template Ref
+             * @default open-sol
+             */
+            template_ref: string;
+        };
+        /**
+         * InstanceKeyResponse
+         * @description Response for ``PUT .../instances/{instance_id}/key``.
+         */
+        InstanceKeyResponse: {
+            /** Active */
+            active: boolean;
+            /**
+             * Binding Version
+             * @default 1
+             */
+            binding_version: number;
+            /** Instance Id */
+            instance_id: string;
+            /** Key Id */
+            key_id: string;
+            /** Model Configurations */
+            model_configurations: {
+                [key: string]: components["schemas"]["ModelConfiguration"];
+            };
+            /** Models */
+            models: string[];
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Status
+             * @default active
+             * @enum {string}
+             */
+            status: "active" | "paused" | "revoked";
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * InstanceKeyStatusPatchRequest
+         * @description Request for ``PATCH .../instances/{instance_id}/key/status``.
+         */
+        InstanceKeyStatusPatchRequest: {
+            /** Binding Version */
+            binding_version: number;
+            /** Key Id */
+            key_id: string;
+            /** Operation Id */
+            operation_id?: string | null;
+            /** Reason */
+            reason: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "paused" | "revoked";
+        };
+        /**
+         * InstanceKeyStatusPatchResponse
+         * @description Response for ``PATCH .../instances/{instance_id}/key/status``.
+         */
+        InstanceKeyStatusPatchResponse: {
+            /** Active */
+            active: boolean;
+            /** Binding Version */
+            binding_version: number;
+            /** Blocked */
+            blocked: boolean;
+            /** Instance Id */
+            instance_id: string;
+            /** Key Id */
+            key_id: string;
+            /** Member Id */
+            member_id: string;
+            /** Organization Id */
+            organization_id: string;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "paused" | "revoked";
+        };
+        /**
          * InteractionsAPIResponse
          * @description Response from the Interactions API.
          *
@@ -40281,6 +44087,68 @@ export interface components {
             } | null;
         } & {
             [key: string]: unknown;
+        };
+        /**
+         * InternalInspectionCostRecord
+         * @description Layer-3 internal classifier cost record billed exclusively to platform capacity.
+         */
+        InternalInspectionCostRecord: {
+            /** Classifier Model */
+            classifier_model: string;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Failure Reason */
+            failure_reason?: string | null;
+            /** Generation Id */
+            generation_id?: string | null;
+            /** Inspection Id */
+            inspection_id: string;
+            /** Platform Cost Nanos */
+            platform_cost_nanos: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Stage */
+            stage: string;
+            /** Succeeded */
+            succeeded: boolean;
+            /** Timestamp Epoch */
+            timestamp_epoch: number;
+            /** Tokens Used */
+            tokens_used: number;
+        };
+        /**
+         * InternalInspectionRecordRequest
+         * @description Request executing or recording a platform-borne internal dual-check classifier run.
+         */
+        InternalInspectionRecordRequest: {
+            /** Classifier Model */
+            classifier_model: string;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Failure Reason */
+            failure_reason?: string | null;
+            /** Generation Id */
+            generation_id?: string | null;
+            /** Inspection Id */
+            inspection_id: string;
+            /** Platform Cost Nanos */
+            platform_cost_nanos: number;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Stage
+             * @default pre_call_dual_check
+             */
+            stage: string;
+            /**
+             * Succeeded
+             * @default true
+             */
+            succeeded: boolean;
+            /** Timestamp Epoch */
+            timestamp_epoch?: number | null;
+            /** Tokens Used */
+            tokens_used: number;
         };
         /**
          * InternalUserSettingsResponse
@@ -40578,6 +44446,36 @@ export interface components {
             type: "keypress";
         } & {
             [key: string]: unknown;
+        };
+        /** Keyword */
+        Keyword: {
+            /** Action */
+            action?: ("replace" | "mask" | "block") | null;
+            /**
+             * Client Enabled
+             * @default false
+             */
+            client_enabled: boolean;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Mandatory
+             * @default false
+             */
+            mandatory: boolean;
+            /**
+             * Match
+             * @default standard
+             * @enum {string}
+             */
+            match: "standard" | "exact";
+            /** Rule Id */
+            rule_id: string;
+            /** Term */
+            term: string;
         };
         /**
          * KeywordTierRule
@@ -44455,6 +48353,50 @@ export interface components {
             type: "local";
         };
         /**
+         * LocalObservabilityReceipt
+         * @description Redacted local audit and attribution receipt per logical generation.
+         */
+        LocalObservabilityReceipt: {
+            /** Actual Providers */
+            actual_providers: string[];
+            /** Attempts */
+            attempts: components["schemas"]["AttemptAttributionRecord"][];
+            /** Business Attempt Count */
+            business_attempt_count: number;
+            /** Byok External Vendor Estimate Nanos */
+            byok_external_vendor_estimate_nanos: number;
+            /** Cache Hit */
+            cache_hit: boolean;
+            /** Confirmed Customer Payable Nanos */
+            confirmed_customer_payable_nanos?: number | null;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Customer Cost Display */
+            customer_cost_display: string;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Generation Id */
+            generation_id: string;
+            /** Internal Inspection Count */
+            internal_inspection_count: number;
+            outcome_status: components["schemas"]["GenerationOutcomeStatus"];
+            /** Platform Internal Inspection Cost Nanos */
+            platform_internal_inspection_cost_nanos: number;
+            /** Platform Zero Completion Absorbed Nanos */
+            platform_zero_completion_absorbed_nanos: number;
+            /** Provisional Pending Estimate Nanos */
+            provisional_pending_estimate_nanos: number;
+            /** Redacted Metadata */
+            redacted_metadata?: {
+                [key: string]: unknown;
+            };
+            /** Requested Model */
+            requested_model: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Settlement Source */
+            settlement_source: string;
+        };
+        /**
          * LocalShell
          * @description A tool that allows the model to execute shell commands in a local environment.
          */
@@ -44588,6 +48530,72 @@ export interface components {
              * @description Level for every facility without a level of its own. Unset keeps LITELLM_LOG and --debug.
              */
             level?: ("DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL") | null;
+        };
+        /**
+         * LogicalGenerationCreateRequest
+         * @description Request creating one admitted logical generation counted once in denominator N.
+         */
+        LogicalGenerationCreateRequest: {
+            /**
+             * Cache Hit
+             * @default false
+             */
+            cache_hit: boolean;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Created At Epoch */
+            created_at_epoch?: number | null;
+            /** @default saas */
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Generation Id */
+            generation_id: string;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @default in_flight_pending */
+            outcome_status: components["schemas"]["GenerationOutcomeStatus"];
+            /** Requested Model */
+            requested_model: string;
+            /** Schema Validated */
+            schema_validated?: boolean | null;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Strict Schema Requested
+             * @default false
+             */
+            strict_schema_requested: boolean;
+        };
+        /**
+         * LogicalGenerationRecord
+         * @description Layer-1 logical generation record decoupled from retry attempts and internal checks.
+         */
+        LogicalGenerationRecord: {
+            /** Cache Hit */
+            cache_hit: boolean;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Generation Id */
+            generation_id: string;
+            outcome_status: components["schemas"]["GenerationOutcomeStatus"];
+            /** Redacted Metadata */
+            redacted_metadata?: {
+                [key: string]: unknown;
+            };
+            /** Requested Model */
+            requested_model: string;
+            /** Schema Validated */
+            schema_validated?: boolean | null;
+            /** Scope Id */
+            scope_id: string;
+            /** Strict Schema Requested */
+            strict_schema_requested: boolean;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
         };
         /**
          * Logprob
@@ -45267,6 +49275,17 @@ export interface components {
             /** Last Authenticated At */
             last_authenticated_at?: string | null;
         };
+        /** Manifest */
+        Manifest: {
+            /** Agent Id */
+            agent_id: string;
+            /** Instance Id */
+            instance_id: string;
+            /** Member Id */
+            member_id: string;
+            /** Request Ids */
+            request_ids: string[];
+        };
         /**
          * Mcp
          * @description Give the model access to additional tools via remote Model Context Protocol
@@ -45483,10 +49502,10 @@ export interface components {
             /** Alias */
             alias?: string | null;
             /** @description Permanent member-specific budget. When leaving a preset, copies its settings into a private budget and applies supplied fields. Later edits patch that private budget. Explicit null fields clear limits. Independent of temporary budget_override. */
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Customer Member Id */
@@ -45507,10 +49526,10 @@ export interface components {
             /** Alias */
             alias?: string | null;
             /** @description Permanent member-specific budget. When leaving a preset, copies its settings into a private budget and applies supplied fields. Later edits patch that private budget. Explicit null fields clear limits. Independent of temporary budget_override. */
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /**
@@ -45519,15 +49538,88 @@ export interface components {
              */
             parent_team_ids?: string[];
         };
+        /**
+         * MemberProvisionRequest
+         * @description Request for ``PUT /management/v1/askpepio/organizations/{org_id}/members/{member_id}``.
+         */
+        MemberProvisionRequest: {
+            /**
+             * Email Only
+             * @default false
+             */
+            email_only: boolean;
+            /** Legacy Key Id */
+            legacy_key_id?: string | null;
+            /** Models */
+            models?: string[] | null;
+            /** Team Id */
+            team_id?: string | null;
+            /** User Email */
+            user_email?: string | null;
+        };
+        /**
+         * MemberProvisionResponse
+         * @description Response for ``PUT /management/v1/askpepio/organizations/{org_id}/members/{member_id}``.
+         */
+        MemberProvisionResponse: {
+            /**
+             * Legacy Key Verified
+             * @default false
+             */
+            legacy_key_verified: boolean;
+            /** Organization Id */
+            organization_id: string;
+            /** Role */
+            role: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * MemberStatusPatchRequest
+         * @description Request for ``PATCH /management/v1/askpepio/organizations/{org_id}/members/{member_id}/status``.
+         */
+        MemberStatusPatchRequest: {
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "disabled";
+            /**
+             * Unblock Key Ids
+             * @default []
+             */
+            unblock_key_ids: string[];
+        };
+        /**
+         * MemberStatusPatchResponse
+         * @description Response for ``PATCH /management/v1/askpepio/organizations/{org_id}/members/{member_id}/status``.
+         */
+        MemberStatusPatchResponse: {
+            /** Affected Key Ids */
+            affected_key_ids: string[];
+            /** Member Id */
+            member_id: string;
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "disabled";
+        };
         /** MemberUpsert */
         MemberUpsert: {
             /** Alias */
             alias?: string | null;
             /** @description Permanent member-specific budget. When leaving a preset, copies its settings into a private budget and applies supplied fields. Later edits patch that private budget. Explicit null fields clear limits. Independent of temporary budget_override. */
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Customer Member Id */
@@ -45543,10 +49635,10 @@ export interface components {
         MemberUpsertResponse: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["Budget-Output"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Budget Override Id */
@@ -45569,7 +49661,7 @@ export interface components {
             created_by: string;
             /** Customer Member Id */
             customer_member_id: string;
-            effective_budget: components["schemas"]["Budget"];
+            effective_budget: components["schemas"]["Budget-Output"];
             /** Parent Org Id */
             parent_org_id: string;
             /** Parent Team Ids */
@@ -45838,6 +49930,14 @@ export interface components {
             desired?: components["schemas"]["FleetModelConfig"] | null;
             /** Ownership Marker */
             ownership_marker?: string | null;
+        };
+        /**
+         * ModelConfiguration
+         * @description Per-model capability metadata returned alongside provisioned/inspected instance keys.
+         */
+        ModelConfiguration: {
+            /** Max Input Tokens */
+            max_input_tokens?: number | null;
         };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
@@ -46154,6 +50254,41 @@ export interface components {
             /** Model Name */
             model_name: string;
         };
+        /**
+         * ModelProviderAttributionSlice
+         * @description Per-model, per-provider, per-pricing-version attribution rollup over business attempts.
+         */
+        ModelProviderAttributionSlice: {
+            /** Actual Model */
+            actual_model: string;
+            /** Actual Provider */
+            actual_provider: string;
+            /** Attempt Count */
+            attempt_count: number;
+            /** Byok External Vendor Estimate Nanos */
+            byok_external_vendor_estimate_nanos: number;
+            /** Cached Prompt Tokens */
+            cached_prompt_tokens: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Confirmed Customer Payable Nanos */
+            confirmed_customer_payable_nanos: number;
+            credential_source: components["schemas"]["CredentialFundingSource"];
+            /** Pending Attempt Count */
+            pending_attempt_count: number;
+            /** Platform Zero Completion Absorbed Nanos */
+            platform_zero_completion_absorbed_nanos: number;
+            /** Pricing Version */
+            pricing_version: string;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Provisional Pending Estimate Nanos */
+            provisional_pending_estimate_nanos: number;
+            /** Reasoning Tokens */
+            reasoning_tokens: number;
+            /** Zero Completion Waived Attempt Count */
+            zero_completion_waived_attempt_count: number;
+        };
         /** ModelResponse */
         ModelResponse: {
             /** Choices */
@@ -46170,6 +50305,31 @@ export interface components {
             system_fingerprint?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ModelRule */
+        ModelRule: {
+            /** Code */
+            code?: string | null;
+            /**
+             * Daily Limit
+             * @default 0
+             */
+            daily_limit: number;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Fallback Model */
+            fallback_model?: string | null;
+            /** Members */
+            members?: string[] | null;
+            /** Model */
+            model: string;
+            /** Name */
+            name: string;
+            /** Provider Id */
+            provider_id?: string | null;
         };
         /** ModelTopKeysResponse */
         ModelTopKeysResponse: {
@@ -47695,6 +51855,31 @@ export interface components {
             [key: string]: unknown;
         };
         /**
+         * OperationStatusResponse
+         * @description Response for ``GET /management/v1/askpepio/operations/{operation_id}``.
+         */
+        OperationStatusResponse: {
+            /** Action */
+            action: string;
+            /** Error Code */
+            error_code?: string | null;
+            /** Http Status */
+            http_status?: number | null;
+            /** Operation Id */
+            operation_id: string;
+            /** Org Id */
+            org_id: string;
+            /** Result */
+            result?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "succeeded" | "failed";
+        };
+        /**
          * OperationUpdateFile
          * @description Instruction describing how to update a file via the apply_patch tool.
          */
@@ -47710,6 +51895,36 @@ export interface components {
             type: "update_file";
         } & {
             [key: string]: unknown;
+        };
+        /**
+         * OrgAdminPutRequest
+         * @description Request for ``PUT /management/v1/askpepio/organizations/{org_id}/admins/{admin_id}``.
+         */
+        OrgAdminPutRequest: {
+            /**
+             * Action
+             * @default assign
+             * @enum {string}
+             */
+            action: "assign" | "revoke";
+            /** Scopes */
+            scopes?: string[] | null;
+        };
+        /**
+         * OrgAdminPutResponse
+         * @description Response for ``PUT /management/v1/askpepio/organizations/{org_id}/admins/{admin_id}``.
+         */
+        OrgAdminPutResponse: {
+            /** Active */
+            active: boolean;
+            /** Admin Id */
+            admin_id: string;
+            /** Litellm User Id */
+            litellm_user_id: string;
+            /** Organization Id */
+            organization_id: string;
+            /** User Role */
+            user_role: string;
         };
         /** OrgMember */
         OrgMember: {
@@ -47733,7 +51948,7 @@ export interface components {
         Organization: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Groups Revision */
             readonly budget_groups_revision: string;
             /** Budget Id */
@@ -47832,7 +52047,7 @@ export interface components {
         OrganizationCreate: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Organization budget group ID. Null clears it; omit to keep it.
@@ -47882,7 +52097,7 @@ export interface components {
         OrganizationPatch: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Organization budget group ID. Null clears it; omit to keep it.
@@ -47890,6 +52105,45 @@ export interface components {
             budget_id?: string | null;
             /** Default Budget Template Id */
             default_budget_template_id?: string | null;
+        };
+        /**
+         * OrganizationPutRequest
+         * @description Request for ``PUT /management/v1/askpepio/organizations/{org_id}``.
+         */
+        OrganizationPutRequest: {
+            /** Auto Provision Enabled */
+            auto_provision_enabled?: boolean | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Models */
+            models?: string[] | null;
+            /** Organization Alias */
+            organization_alias: string;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Status */
+            status?: ("active" | "disabled") | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /**
+         * OrganizationPutResponse
+         * @description Response for ``PUT /management/v1/askpepio/organizations/{org_id}``.
+         */
+        OrganizationPutResponse: {
+            /** Models */
+            models: string[];
+            /** Organization Alias */
+            organization_alias: string;
+            /** Organization Id */
+            organization_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "disabled";
+            /** Version */
+            version: number;
         };
         /** OrganizationRequest */
         OrganizationRequest: {
@@ -47935,7 +52189,7 @@ export interface components {
         OrganizationUpsert: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /**
              * Budget Id
              * @description Organization budget group ID. Null clears it; omit to keep it.
@@ -47955,7 +52209,7 @@ export interface components {
         OrganizationUpsertResponse: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Groups Revision */
             readonly budget_groups_revision: string;
             /** Budget Id */
@@ -48865,6 +53119,88 @@ export interface components {
             }[];
         };
         /**
+         * PlatformAdminPutRequest
+         * @description Request for ``PUT /management/v1/askpepio/platform-admins/{admin_id}``.
+         */
+        PlatformAdminPutRequest: {
+            /** Issuer */
+            issuer?: string | null;
+            /**
+             * Scopes
+             * @default []
+             */
+            scopes: string[];
+            /**
+             * Status
+             * @default active
+             * @enum {string}
+             */
+            status: "active" | "disabled";
+        };
+        /**
+         * PlatformAdminPutResponse
+         * @description Response for ``PUT /management/v1/askpepio/platform-admins/{admin_id}``.
+         */
+        PlatformAdminPutResponse: {
+            /** Admin Id */
+            admin_id: string;
+            /** Litellm User Id */
+            litellm_user_id: string;
+            /** Scopes */
+            scopes: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "disabled";
+        };
+        /**
+         * PlatformInspectionBudgetConfig
+         * @description Internal platform classifier budget and call ceiling for pre-cache dual inspection.
+         */
+        PlatformInspectionBudgetConfig: {
+            /** @default saas */
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Max Inspection Budget Nanos */
+            max_inspection_budget_nanos?: number | null;
+            /** Max Inspection Calls */
+            max_inspection_calls?: number | null;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
+         * PlatformInspectionBudgetState
+         * @description Current consumed inspection budget and call counts against configured platform bounds.
+         */
+        PlatformInspectionBudgetState: {
+            config: components["schemas"]["PlatformInspectionBudgetConfig"];
+            /** Consumed Budget Nanos */
+            consumed_budget_nanos: number;
+            /** Executed Calls */
+            executed_calls: number;
+        };
+        /**
+         * PlatformWriteOffRequest
+         * @description Control-plane request authorizing a platform-absorbed liability write-off.
+         */
+        PlatformWriteOffRequest: {
+            /** Adjustment Id */
+            adjustment_id: string;
+            /** Approver Id */
+            approver_id: string;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Authorization Ref */
+            authorization_ref: string;
+            /**
+             * Customer Charged Nanos
+             * @default 0
+             */
+            customer_charged_nanos: number;
+            /** Reason */
+            reason: string;
+        };
+        /**
          * PluginAuthor
          * @description Plugin author information.
          */
@@ -49384,6 +53720,16 @@ export interface components {
             scope: components["schemas"]["PolicyScopeResponse"];
         };
         /**
+         * PolicyLayerBundle
+         * @description Bundle holding decoupled budget, admission, and content rules for one tier.
+         */
+        PolicyLayerBundle: {
+            admission?: components["schemas"]["AdmissionPolicySpec"] | null;
+            budget?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            content?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            tier: components["schemas"]["GovernanceScopeTier"];
+        };
+        /**
          * PolicyListDBResponse
          * @description Response for listing policies from the database.
          */
@@ -49719,6 +54065,66 @@ export interface components {
              */
             version_status: string;
         };
+        /**
+         * PreAdmissionRejectionCreateRequest
+         * @description Request recording a pre-admission auth, governance, or budget refusal outside denominator N.
+         */
+        PreAdmissionRejectionCreateRequest: {
+            /** Correlation Id */
+            correlation_id: string;
+            /** Reason Code */
+            reason_code: string;
+            /** Rejection Id */
+            rejection_id: string;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Stage
+             * @default pre_admission
+             */
+            stage: string;
+            /** Timestamp Epoch */
+            timestamp_epoch?: number | null;
+        };
+        /**
+         * PreAdmissionRejectionRecord
+         * @description Recorded pre-admission refusal excluded from admitted logical generation denominator N.
+         */
+        PreAdmissionRejectionRecord: {
+            /** Correlation Id */
+            correlation_id: string;
+            /** Reason Code */
+            reason_code: string;
+            /** Rejection Id */
+            rejection_id: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Stage */
+            stage: string;
+            /** Timestamp Epoch */
+            timestamp_epoch: number;
+        };
+        /** PreferenceEdit */
+        PreferenceEdit: {
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+            preferences: components["schemas"]["Preferences"];
+        };
+        /** Preferences */
+        Preferences: {
+            /**
+             * Attachment Opt In
+             * @default false
+             */
+            attachment_opt_in: boolean;
+            /**
+             * Body Opt In
+             * @default false
+             */
+            body_opt_in: boolean;
+        };
         /** PriceTier */
         PriceTier: {
             /** Costs */
@@ -49730,6 +54136,59 @@ export interface components {
                 number,
                 number
             ];
+        };
+        /** Privacy */
+        Privacy: {
+            /**
+             * Client Categories
+             * @default []
+             */
+            client_categories: ("EMAIL" | "PHONE" | "ID" | "CARD" | "IP" | "SECRET" | "ACCOUNT" | "PUBLIC_KEY" | "PRIVATE_KEY")[];
+            /**
+             * Identifiers
+             * @default []
+             */
+            identifiers: components["schemas"]["IdentifierRule"][];
+            /**
+             * Keywords
+             * @default []
+             */
+            keywords: components["schemas"]["Keyword"][];
+            /** Members */
+            members?: {
+                [key: string]: components["schemas"]["PrivacyRules"];
+            };
+            /** Rules */
+            rules?: {
+                [key: string]: "replace" | "mask" | "block" | "off";
+            };
+            /**
+             * Scope
+             * @default user
+             * @enum {string}
+             */
+            scope: "user" | "attachments" | "all";
+        };
+        /** PrivacyEdit */
+        PrivacyEdit: {
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+            privacy: components["schemas"]["Privacy"];
+        };
+        /** PrivacyRules */
+        PrivacyRules: {
+            /** Rules */
+            rules?: {
+                [key: string]: "replace" | "mask" | "block" | "off";
+            };
+            /**
+             * Scope
+             * @default user
+             * @enum {string}
+             */
+            scope: "user" | "attachments" | "all";
         };
         /**
          * ProfileView
@@ -50043,6 +54502,43 @@ export interface components {
             tooltip?: string | null;
         };
         /**
+         * ProviderProfile
+         * @description Organization directory metadata. Never resolve references or route traffic from this record.
+         */
+        ProviderProfile: {
+            /** Credential */
+            credential: string;
+            /** Endpoint */
+            endpoint: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Protocol
+             * @enum {string}
+             */
+            protocol: "openai" | "anthropic" | "gemini";
+            /** Source */
+            source?: string | null;
+        };
+        /** ProviderProfileEdit */
+        ProviderProfileEdit: {
+            /** Expected Version */
+            expected_version: number;
+            /** Operation Id */
+            operation_id: string;
+            profiles: components["schemas"]["ProviderProfiles"];
+        };
+        /** ProviderProfiles */
+        ProviderProfiles: {
+            /** Items */
+            items: components["schemas"]["ProviderProfile"][];
+        };
+        /**
          * ProxyChatCompletionRequest
          * @description Pydantic model for chat completion requests that includes both OpenAI standard fields
          *     and LiteLLM-specific parameters. This replaces the previous TypedDict version.
@@ -50222,6 +54718,76 @@ export interface components {
             } | null;
         };
         /**
+         * QualityAndRefusalMetrics
+         * @description Refusal, technical completion, business effective answer, and structured usability rates.
+         */
+        QualityAndRefusalMetrics: {
+            /** Admitted Generation Count */
+            admitted_generation_count: number;
+            /** Business Effective Answer Count */
+            business_effective_answer_count: number;
+            /** Business Effective Answer Rate */
+            business_effective_answer_rate?: number | null;
+            /** Business Effective Answer Rate Pct */
+            business_effective_answer_rate_pct: string;
+            /** Cache Hit Generation Count */
+            cache_hit_generation_count: number;
+            /** Pending Generation Count */
+            pending_generation_count: number;
+            /** Pre Admission Rejection Count */
+            pre_admission_rejection_count: number;
+            /** Pre Admission Rejections By Reason */
+            pre_admission_rejections_by_reason?: {
+                [key: string]: number;
+            };
+            /** Refusal Count */
+            refusal_count: number;
+            /** Refusal Rate */
+            refusal_rate?: number | null;
+            /** Refusal Rate Pct */
+            refusal_rate_pct: string;
+            /** Strict Schema Generation Count */
+            strict_schema_generation_count: number;
+            /** Strict Schema Valid Count */
+            strict_schema_valid_count: number;
+            /** Structured Usability Rate */
+            structured_usability_rate?: number | null;
+            /** Structured Usability Rate Pct */
+            structured_usability_rate_pct: string;
+            /** Technical Completion Count */
+            technical_completion_count: number;
+            /** Technical Completion Rate */
+            technical_completion_rate?: number | null;
+            /** Technical Completion Rate Pct */
+            technical_completion_rate_pct: string;
+            /** Upstream Error Or Disconnect Count */
+            upstream_error_or_disconnect_count: number;
+        };
+        /**
+         * QuarantineAlertEvent
+         * @description Operational alert emitted on quarantine saturation or observation SLA exceedance.
+         */
+        QuarantineAlertEvent: {
+            /** Active Slots In Use */
+            active_slots_in_use: number;
+            /** Alert Id */
+            alert_id: string;
+            /** Attempt Id */
+            attempt_id?: string | null;
+            /** Max Quarantine Slots */
+            max_quarantine_slots: number;
+            /** Message */
+            message: string;
+            /** Quarantine Slots In Use */
+            quarantine_slots_in_use: number;
+            /** Reason Code */
+            reason_code: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Timestamp Epoch */
+            timestamp_epoch: number;
+        };
+        /**
          * RankingOptions
          * @description Ranking options for search.
          */
@@ -50308,6 +54874,47 @@ export interface components {
             generate_summary?: ("auto" | "concise" | "detailed") | null;
             /** Summary */
             summary?: ("auto" | "concise" | "detailed") | null;
+        };
+        /**
+         * ReconcileAttemptRequest
+         * @description Control-plane request for idempotent upstream billing settlement of an attempt.
+         */
+        ReconcileAttemptRequest: {
+            /** Actual Cost Nanos */
+            actual_cost_nanos: number;
+            /** Attempt Id */
+            attempt_id: string;
+            /** Reconciliation Id */
+            reconciliation_id: string;
+            /**
+             * Upstream Confirmed Ended
+             * @default true
+             */
+            upstream_confirmed_ended: boolean;
+        };
+        /**
+         * ReconciliationReceipt
+         * @description Idempotent result returned upon delayed or repeated upstream reconciliation.
+         */
+        ReconciliationReceipt: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** External Vendor Actual Nanos */
+            external_vendor_actual_nanos: number;
+            /** Idempotent Replay */
+            idempotent_replay: boolean;
+            liability_status: components["schemas"]["AttemptLiabilityStatus"];
+            /** Platform Overage Absorbed Nanos */
+            platform_overage_absorbed_nanos: number;
+            /** Reconciliation Id */
+            reconciliation_id: string;
+            /** Released Difference Nanos */
+            released_difference_nanos: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Settled Receivable Nanos */
+            settled_receivable_nanos: number;
+            slot_phase: components["schemas"]["AttemptSlotPhase"];
         };
         /** ReferenceExchangeRates */
         ReferenceExchangeRates: {
@@ -51268,6 +55875,11 @@ export interface components {
          * @enum {string}
          */
         RequestType: "code_generation" | "code_understanding" | "technical_design" | "analytical_reasoning" | "writing" | "factual_lookup" | "general";
+        /** Rescan */
+        Rescan: {
+            /** Request Id */
+            request_id: string;
+        };
         /** ResetSpendRequest */
         ResetSpendRequest: {
             /** Reset To */
@@ -53550,6 +58162,258 @@ export interface components {
              */
             window_seconds: number;
         };
+        /**
+         * ScimPersonalKeyIssueRequest
+         * @description Request payload issuing a SCIM-governed personal inference or resource key.
+         */
+        ScimPersonalKeyIssueRequest: {
+            /**
+             * Allowed Resource Ids
+             * @default []
+             */
+            allowed_resource_ids: string[];
+            /** Key Id */
+            key_id?: string | null;
+            /** Now Epoch */
+            now_epoch?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Requested Scopes */
+            requested_scopes: string[];
+            /** Source Ip */
+            source_ip?: string | null;
+            /** Subject Id */
+            subject_id: string;
+            /**
+             * Ttl Seconds
+             * @default 3600
+             */
+            ttl_seconds: number | null;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ScimSyncResponse
+         * @description Response summarizing SCIM sync changes and immediately revoked credentials.
+         */
+        ScimSyncResponse: {
+            /** Revoked Credential Ids */
+            revoked_credential_ids: string[];
+            /** Revoked Governance Key Ids */
+            revoked_governance_key_ids: string[];
+            user: components["schemas"]["ScimUserRecord"];
+        };
+        /**
+         * ScimUserRecord
+         * @description Authoritative SCIM user record evaluated dynamically during permission intersection.
+         */
+        ScimUserRecord: {
+            /** Active */
+            active: boolean;
+            /** Email */
+            email?: string | null;
+            /** External Id */
+            external_id?: string | null;
+            /** Organization Id */
+            organization_id: string;
+            /** Subject Id */
+            subject_id: string;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
+            /** Workspace Memberships */
+            workspace_memberships: components["schemas"]["ScimWorkspaceMembership"][];
+        };
+        /**
+         * ScimUserSyncRequest
+         * @description Request payload applying incremental SCIM deactivation, removal, or role changes.
+         */
+        ScimUserSyncRequest: {
+            /** Active */
+            active: boolean;
+            /**
+             * Reason
+             * @default scim_lifecycle_sync
+             */
+            reason: string;
+            /**
+             * Revoke Personal Keys On Role Change
+             * @default true
+             */
+            revoke_personal_keys_on_role_change: boolean;
+            /**
+             * Workspace Memberships
+             * @default []
+             */
+            workspace_memberships: components["schemas"]["ScimWorkspaceMembership"][];
+        };
+        /**
+         * ScimUserUpsertRequest
+         * @description Request payload provisioning or updating a SCIM user and workspace memberships.
+         */
+        ScimUserUpsertRequest: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            /** Email */
+            email?: string | null;
+            /** External Id */
+            external_id?: string | null;
+            /** Organization Id */
+            organization_id: string;
+            /** Subject Id */
+            subject_id: string;
+            /**
+             * Workspace Memberships
+             * @default []
+             */
+            workspace_memberships: components["schemas"]["ScimWorkspaceMembership"][];
+        };
+        /**
+         * ScimWorkspaceMembership
+         * @description Workspace membership and role binding synced for an enterprise directory subject.
+         */
+        ScimWorkspaceMembership: {
+            /** Custom Scopes */
+            custom_scopes?: string[] | null;
+            role: components["schemas"]["WorkspaceMemberRole"];
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * ScopeCapacityAndBudgetConfig
+         * @description Per-scope configuration separating edition, hard budget, local quotas, and slot bounds.
+         */
+        ScopeCapacityAndBudgetConfig: {
+            /** @default saas */
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Hard Budget Limit Nanos */
+            hard_budget_limit_nanos?: number | null;
+            /** Local Token Quota Limit */
+            local_token_quota_limit?: number | null;
+            /**
+             * Max Active Execution Slots
+             * @default 32
+             */
+            max_active_execution_slots: number;
+            /**
+             * Max Logical Connections
+             * @default 128
+             */
+            max_logical_connections: number;
+            /**
+             * Max Quarantine Slots
+             * @default 8
+             */
+            max_quarantine_slots: number;
+            /**
+             * Migrate To Quarantine On Disconnect
+             * @default true
+             */
+            migrate_to_quarantine_on_disconnect: boolean;
+            /**
+             * Pricing Version
+             * @default v1
+             */
+            pricing_version: string;
+            /**
+             * Quarantine Observation Sla Seconds
+             * @default 300
+             */
+            quarantine_observation_sla_seconds: number;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
+         * ScopeConfigUpsertRequest
+         * @description Control-plane request creating or updating a billing and quarantine scope.
+         */
+        ScopeConfigUpsertRequest: {
+            /** @default saas */
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** Hard Budget Limit Nanos */
+            hard_budget_limit_nanos?: number | null;
+            /** Local Token Quota Limit */
+            local_token_quota_limit?: number | null;
+            /**
+             * Max Active Execution Slots
+             * @default 32
+             */
+            max_active_execution_slots: number;
+            /**
+             * Max Logical Connections
+             * @default 128
+             */
+            max_logical_connections: number;
+            /**
+             * Max Quarantine Slots
+             * @default 8
+             */
+            max_quarantine_slots: number;
+            /**
+             * Migrate To Quarantine On Disconnect
+             * @default true
+             */
+            migrate_to_quarantine_on_disconnect: boolean;
+            /**
+             * Pricing Version
+             * @default v1
+             */
+            pricing_version: string;
+            /**
+             * Quarantine Observation Sla Seconds
+             * @default 300
+             */
+            quarantine_observation_sla_seconds: number;
+            /** Scope Id */
+            scope_id: string;
+        };
+        /**
+         * ScopeLedgerSummary
+         * @description Point-in-time four-way snapshot of connections, slots, quarantine, and finances.
+         */
+        ScopeLedgerSummary: {
+            /** Active Execution Slots In Use */
+            active_execution_slots_in_use: number;
+            /** Alert Count */
+            alert_count: number;
+            edition: components["schemas"]["DeploymentBillingEdition"];
+            /** External Vendor Cost Estimate Total Nanos */
+            external_vendor_cost_estimate_total_nanos: number;
+            /** Hard Budget Limit Nanos */
+            hard_budget_limit_nanos: number | null;
+            /** Local Tokens In Use */
+            local_tokens_in_use: number;
+            /** Logical Connections Open */
+            logical_connections_open: number;
+            /** Max Active Execution Slots */
+            max_active_execution_slots: number;
+            /** Max Quarantine Slots */
+            max_quarantine_slots: number;
+            /** Pending Reserved Nanos */
+            pending_reserved_nanos: number;
+            /** Platform Absorbed Write Off Total Nanos */
+            platform_absorbed_write_off_total_nanos: number;
+            /** Platform Refund Total Nanos */
+            platform_refund_total_nanos: number;
+            /** Platform Usage Receivable Nanos */
+            platform_usage_receivable_nanos: number;
+            /** Quarantine Slots In Use */
+            quarantine_slots_in_use: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Settled Spend Nanos */
+            settled_spend_nanos: number;
+        };
+        /**
+         * ScopeStateResponse
+         * @description Response wrapper containing scope configuration and live four-way ledger summary.
+         */
+        ScopeStateResponse: {
+            config: components["schemas"]["ScopeCapacityAndBudgetConfig"];
+            summary: components["schemas"]["ScopeLedgerSummary"];
+        };
         /** ScoreAnswer */
         ScoreAnswer: {
             /** Confidence */
@@ -53764,6 +58628,44 @@ export interface components {
         SessionLogoutResponse: {
             /** Message */
             message: string;
+        };
+        /** Settings */
+        Settings: {
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Version
+             * @default 0
+             */
+            version: number;
+        };
+        /**
+         * SettlementAccountingStatus
+         * @description Accounting status for an execution attempt separating confirmed, waived, and pending states.
+         * @enum {string}
+         */
+        SettlementAccountingStatus: "pending_reconciliation" | "settled_charged" | "settled_zero_completion_waived" | "settled_byok_external" | "settled_on_prem_license" | "settled_cache_hit_free";
+        /** SetupEdit */
+        SetupEdit: {
+            /** Assignment */
+            assignment: string;
+            /** Expected Version */
+            expected_version: number;
+            /**
+             * Extended
+             * @default false
+             */
+            extended: boolean;
+            /** Operation Id */
+            operation_id: string;
+            permissions: components["schemas"]["SetupPermissions"];
+        };
+        /** SetupPermissions */
+        SetupPermissions: {
+            /** Scopes */
+            scopes: string[];
         };
         /**
          * ShadowEvalGradePair
@@ -55235,6 +60137,35 @@ export interface components {
              */
             total_tokens: number;
         };
+        /**
+         * SsoSessionCreateRequest
+         * @description Request payload issuing a workspace-scoped SSO session token.
+         */
+        SsoSessionCreateRequest: {
+            /** Audience */
+            audience: string;
+            /** Idp Issuer */
+            idp_issuer: string;
+            /** Now Epoch */
+            now_epoch?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Requested Scopes */
+            requested_scopes: string[];
+            /** Session Jti */
+            session_jti?: string | null;
+            /** Source Ip */
+            source_ip?: string | null;
+            /** Subject Id */
+            subject_id: string;
+            /**
+             * Ttl Seconds
+             * @default 1800
+             */
+            ttl_seconds: number;
+            /** Workspace Id */
+            workspace_id: string;
+        };
         /** StandardLoggingHeuristicV2Forecast */
         StandardLoggingHeuristicV2Forecast: {
             /** Predicted Tier */
@@ -55822,14 +60753,19 @@ export interface components {
             /** Tpm Limit */
             tpm_limit?: number | null;
         };
+        /** TaskQuery */
+        TaskQuery: {
+            /** Run Ids */
+            run_ids: string[];
+        };
         /** Team */
         Team: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["Budget-Output"] | null;
             /** Budget Id */
             budget_id?: string | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget_override?: components["schemas"]["Budget-Output"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Budget Override Id */
@@ -55850,7 +60786,7 @@ export interface components {
             created_by: string;
             /** Customer Team Id */
             customer_team_id: string;
-            effective_budget: components["schemas"]["Budget"];
+            effective_budget: components["schemas"]["Budget-Output"];
             /** Parent Org Id */
             parent_org_id: string;
             /**
@@ -55993,8 +60929,8 @@ export interface components {
         TeamCreate: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
             /** Customer Team Id */
@@ -56534,10 +61470,40 @@ export interface components {
         TeamPatch: {
             /** Alias */
             alias?: string | null;
-            budget?: components["schemas"]["Budget"] | null;
-            budget_override?: components["schemas"]["Budget"] | null;
+            budget?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
+            budget_override?: components["schemas"]["litellm__types__proxy__management_endpoints__customer_hierarchy__Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /**
+         * TeamPutRequest
+         * @description Request for ``PUT /management/v1/askpepio/organizations/{org_id}/teams/{team_id}``.
+         */
+        TeamPutRequest: {
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Models */
+            models?: string[] | null;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Team Alias */
+            team_alias: string;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /**
+         * TeamPutResponse
+         * @description Response for ``PUT /management/v1/askpepio/organizations/{org_id}/teams/{team_id}``.
+         */
+        TeamPutResponse: {
+            /** Models */
+            models: string[];
+            /** Organization Id */
+            organization_id: string;
+            /** Team Alias */
+            team_alias: string;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamShare */
         TeamShare: {
@@ -56984,6 +61950,30 @@ export interface components {
             tokenizer_type: string;
             /** Total Tokens */
             total_tokens: number;
+        };
+        /**
+         * TokenExchangeResponse
+         * @description OAuth 2.0 / RFC 8693 response for ``POST /management/v1/askpepio/token``.
+         */
+        TokenExchangeResponse: {
+            /** Access Token */
+            access_token: string;
+            /** Expires In */
+            expires_in: number;
+            /**
+             * Issued Token Type
+             * @default urn:ietf:params:oauth:token-type:access_token
+             * @constant
+             */
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token";
+            /** Scope */
+            scope: string;
+            /**
+             * Token Type
+             * @default Bearer
+             * @constant
+             */
+            token_type: "Bearer";
         };
         /**
          * ToolAnnotations
@@ -58713,7 +63703,7 @@ export interface components {
             /** Num Retries */
             num_retries?: number | null;
             /** Optional Pre Call Checks */
-            optional_pre_call_checks?: ("prompt_caching" | "router_budget_limiting" | "responses_api_deployment_check" | "deployment_affinity" | "session_affinity" | "forward_client_headers_by_model_group" | "enforce_model_rate_limits" | "encrypted_content_affinity")[] | null;
+            optional_pre_call_checks?: ("prompt_caching" | "router_budget_limiting" | "responses_api_deployment_check" | "deployment_affinity" | "session_affinity" | "forward_client_headers_by_model_group" | "enforce_model_rate_limits" | "chatgpt_quota" | "encrypted_content_affinity")[] | null;
             /** Retry After */
             retry_after?: number | null;
             retry_policy?: components["schemas"]["RetryPolicy"] | null;
@@ -59394,6 +64384,67 @@ export interface components {
             usageUnits: {
                 [key: string]: number;
             };
+        };
+        /**
+         * UsageResponse
+         * @description Response for ``GET /management/v1/askpepio/organizations/{org_id}/usage``.
+         */
+        UsageResponse: {
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /**
+             * Coverage
+             * @enum {string}
+             */
+            coverage: "complete" | "partial";
+            /**
+             * Has Unattributed
+             * @default false
+             */
+            has_unattributed: boolean;
+            /** Next Cursor */
+            next_cursor?: string | null;
+            /** Rows */
+            rows: components["schemas"]["UsageRow"][];
+            totals?: components["schemas"]["UsageTotals"] | null;
+        };
+        /**
+         * UsageRow
+         * @description Aggregated usage row returned by ``GET /organizations/{org_id}/usage``.
+         */
+        UsageRow: {
+            /** Bucket End */
+            bucket_end?: string | null;
+            /** Bucket Start */
+            bucket_start?: string | null;
+            /** Calls */
+            calls: number;
+            /** Input Tokens */
+            input_tokens?: number | null;
+            /** Instance Id */
+            instance_id?: string | null;
+            /** Member Id */
+            member_id?: string | null;
+            /** Organization Id */
+            organization_id?: string | null;
+            /** Output Tokens */
+            output_tokens?: number | null;
+            /** Total Tokens */
+            total_tokens: number;
+        };
+        /** UsageTotals */
+        UsageTotals: {
+            /** Calls */
+            calls: number;
+            /** Input Tokens */
+            input_tokens: number | null;
+            /** Output Tokens */
+            output_tokens: number | null;
+            /** Total Tokens */
+            total_tokens: number;
         };
         /** UsageUnitsDailyPoint */
         UsageUnitsDailyPoint: {
@@ -60425,6 +65476,147 @@ export interface components {
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
         };
+        /**
+         * WorkloadTrustPolicyUpsertRequest
+         * @description Request payload registering an issuer and application binding for workload tokens.
+         */
+        WorkloadTrustPolicyUpsertRequest: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            /** Allowed Subjects */
+            allowed_subjects: string[];
+            /** Application Id */
+            application_id: string;
+            /** Audience */
+            audience: string;
+            /** @default workload_identity */
+            identity_kind: components["schemas"]["FederatedIdentityKind"];
+            /** Issuer */
+            issuer: string;
+            /** Max Allowed Scopes */
+            max_allowed_scopes: string[];
+            /**
+             * Max Token Ttl Seconds
+             * @default 900
+             */
+            max_token_ttl_seconds: number;
+            /** Organization Id */
+            organization_id: string;
+            /** Shared Hmac Secret */
+            shared_hmac_secret: string;
+            /** Trust Id */
+            trust_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * WorkloadTrustPolicyView
+         * @description Public workload trust projection omitting all verification secrets.
+         */
+        WorkloadTrustPolicyView: {
+            /** Active */
+            active: boolean;
+            /** Allowed Subjects */
+            allowed_subjects: string[];
+            /** Application Id */
+            application_id: string;
+            /** Audience */
+            audience: string;
+            identity_kind: components["schemas"]["FederatedIdentityKind"];
+            /** Issuer */
+            issuer: string;
+            /** Max Allowed Scopes */
+            max_allowed_scopes: string[];
+            /** Max Token Ttl Seconds */
+            max_token_ttl_seconds: number;
+            /** Organization Id */
+            organization_id: string;
+            /** Trust Id */
+            trust_id: string;
+            /** Updated At Epoch */
+            updated_at_epoch: number;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * WorkspaceMemberRole
+         * @description Least-privilege workspace roles managed via SSO and SCIM lifecycle sync.
+         * @enum {string}
+         */
+        WorkspaceMemberRole: "workspace_admin" | "developer" | "data_reader" | "inference_caller" | "billing_viewer" | "suspended";
+        /**
+         * WorkspacePolicyUpdateRequest
+         * @description Request payload for updating decoupled workspace or organization policy layers.
+         */
+        WorkspacePolicyUpdateRequest: {
+            admission_policy?: components["schemas"]["AdmissionPolicySpec"] | null;
+            budget_policy?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            content_policy?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            /** Organization Id */
+            organization_id?: string | null;
+            organization_policy?: components["schemas"]["PolicyLayerBundle"] | null;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * WorkspaceRecord
+         * @description Isolated workspace entity owning credentials, policies, quotas, and resources.
+         */
+        WorkspaceRecord: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            admission_policy?: components["schemas"]["AdmissionPolicySpec"] | null;
+            budget_policy?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            content_policy?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            /** Created At Epoch */
+            created_at_epoch: number;
+            /** Name */
+            name: string;
+            /** Organization Id */
+            organization_id: string;
+            /** Workspace Id */
+            workspace_id: string;
+        };
+        /**
+         * WorkspaceResponse
+         * @description Response model describing an isolated workspace and current config version.
+         */
+        WorkspaceResponse: {
+            /** Config Version */
+            config_version: number;
+            workspace: components["schemas"]["WorkspaceRecord"];
+        };
+        /**
+         * WorkspaceUpsertRequest
+         * @description Request payload for creating or updating an isolated workspace.
+         */
+        WorkspaceUpsertRequest: {
+            /**
+             * Active
+             * @default true
+             */
+            active: boolean;
+            admission_policy?: components["schemas"]["AdmissionPolicySpec"] | null;
+            budget_policy?: components["schemas"]["BudgetQuotaPolicySpec"] | null;
+            /** Config Secrets */
+            config_secrets?: {
+                [key: string]: string;
+            };
+            content_policy?: components["schemas"]["ContentProtectionPolicySpec"] | null;
+            /** Name */
+            name: string;
+            /** Organization Id */
+            organization_id: string;
+            organization_policy?: components["schemas"]["PolicyLayerBundle"] | null;
+            /** Workspace Id */
+            workspace_id: string;
+        };
         /** _A2AJsonRpcResponse */
         _A2AJsonRpcResponse: {
             /** Error */
@@ -60538,6 +65730,33 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** Budget */
+        litellm__proxy__management_endpoints__askpepio__gateway_policy__Budget: {
+            /** Amount Micros */
+            amount_micros: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "warn" | "block";
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "daily" | "monthly";
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "organization" | "member" | "model";
+            /** Target */
+            target?: string | null;
+            /**
+             * Threshold
+             * @default 80
+             */
+            threshold: number;
+        };
         /** ComputerToolParam */
         litellm__types__llms__openai__ComputerToolParam: {
             /** Display Height */
@@ -60548,6 +65767,36 @@ export interface components {
             environment: ("mac" | "windows" | "ubuntu" | "browser") | string;
             /** Type */
             type: "computer_use_preview" | string;
+        };
+        /** Budget */
+        litellm__types__proxy__management_endpoints__customer_hierarchy__Budget: {
+            /** Allowed Models */
+            allowed_models?: string[] | null;
+            /** Budget Duration */
+            budget_duration?: string | null;
+            /** Budget Limits */
+            budget_limits?: components["schemas"]["BudgetLimit"][] | null;
+            /**
+             * Cap Policy
+             * @description What a paused member can do at the cap: wait for the reset (default) or request a temporary increase
+             */
+            cap_policy?: ("pause_until_reset" | "pause_allow_increase") | null;
+            /** Max Budget */
+            max_budget?: number | null;
+            /** Model Rpm Limit */
+            model_rpm_limit?: {
+                [key: string]: number;
+            } | null;
+            /** Model Tpm Limit */
+            model_tpm_limit?: {
+                [key: string]: number;
+            } | null;
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
         };
         /** ModelInfo */
         litellm__types__router__ModelInfo: {
@@ -72968,98 +78217,6 @@ export interface operations {
             };
         };
     };
-    ui_view_image_comparison_spend_logs_image_comparison__comparison_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                comparison_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    ui_view_original_text_spend_logs_original_text__original_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                original_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    ui_delete_pii_preview_spend_logs_pii_preview__kind___identifier__delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                kind: "text" | "images";
-                identifier: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     get_global_activity_global_activity_cache_hits_get: {
         parameters: {
             query: {
@@ -76972,6 +82129,39 @@ export interface operations {
             };
         };
     };
+    get_cost_attribution_analytics_summary_management_v1_analytics_cost_attribution_summary_get: {
+        parameters: {
+            query?: {
+                scope_id?: string | null;
+                window_start_epoch?: number | null;
+                window_end_epoch?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CostAttributionAnalyticsSummaryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_app_budget_groups_management_v1_app_budget_groups_get: {
         parameters: {
             query?: never;
@@ -77770,6 +82960,2119 @@ export interface operations {
             };
         };
     };
+    get_operation_status_management_v1_askpepio_operations__operation_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_organization_management_v1_askpepio_organizations__org_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrganizationPutRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrganizationPutResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_org_admin_management_v1_askpepio_organizations__org_id__admins__admin_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                admin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrgAdminPutRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrgAdminPutResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budgets_management_v1_askpepio_organizations__org_id__budgets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_budgets_management_v1_askpepio_organizations__org_id__budgets_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budgets_management_v1_askpepio_organizations__org_id__budgets_alerts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    costs_management_v1_askpepio_organizations__org_id__costs_analysis_get: {
+        parameters: {
+            query: {
+                group_by?: "member" | "instance" | "model" | "date" | "provider" | "source";
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    daily_costs_management_v1_askpepio_organizations__org_id__costs_daily_get: {
+        parameters: {
+            query?: {
+                range?: ("today" | "7d" | "30d" | "90d" | "month" | "1y" | "all" | "custom") | null;
+                from?: string | null;
+                to?: string | null;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    outstanding_management_v1_askpepio_organizations__org_id__costs_exceptions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cost_csv_management_v1_askpepio_organizations__org_id__costs_export_get: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rescan_management_v1_askpepio_organizations__org_id__costs_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rescan"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    costs_management_v1_askpepio_organizations__org_id__costs_summary_get: {
+        parameters: {
+            query: {
+                group_by?: "member" | "instance" | "model" | "date" | "provider" | "source";
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    charges_management_v1_askpepio_organizations__org_id__costs_transactions_get: {
+        parameters: {
+            query: {
+                limit?: number;
+                offset?: number;
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    charge_detail_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    correction_log_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__corrections_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    correct_management_v1_askpepio_organizations__org_id__costs_transactions__request_id__corrections_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Correction"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_setup_access_management_v1_askpepio_organizations__org_id__gateway_admins__subject__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_setup_access_management_v1_askpepio_organizations__org_id__gateway_admins__subject__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetupEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_changes_management_v1_askpepio_organizations__org_id__gateway_changes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_context_management_v1_askpepio_organizations__org_id__gateway_contexts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Context"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_preferences_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__preferences_get: {
+        parameters: {
+            query?: {
+                session_only?: boolean;
+            };
+            header?: never;
+            path: {
+                instance_id: string;
+                agent_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_preferences_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__preferences_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instance_id: string;
+                agent_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreferenceEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_client_ruleset_management_v1_askpepio_organizations__org_id__gateway_instances__instance_id__agents__agent_id__privacy_ruleset_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instance_id: string;
+                agent_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_catalog_management_v1_askpepio_organizations__org_id__gateway_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_catalog_management_v1_askpepio_organizations__org_id__gateway_models_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CatalogEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_privacy_management_v1_askpepio_organizations__org_id__gateway_privacy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_privacy_management_v1_askpepio_organizations__org_id__gateway_privacy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrivacyEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    requests_page_management_v1_askpepio_organizations__org_id__gateway_privacy_events_get: {
+        parameters: {
+            query: {
+                limit?: number;
+                offset?: number;
+                order?: "time" | "duration_ms" | "input_tokens" | "output_tokens";
+                ascending?: boolean;
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_management_v1_askpepio_organizations__org_id__gateway_privacy_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Example"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_provider_profiles_management_v1_askpepio_organizations__org_id__gateway_provider_profiles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_provider_profiles_management_v1_askpepio_organizations__org_id__gateway_provider_profiles_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderProfileEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_providers_management_v1_askpepio_organizations__org_id__gateway_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    platform_readiness_management_v1_askpepio_organizations__org_id__gateway_readiness_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    requests_page_management_v1_askpepio_organizations__org_id__gateway_requests_get: {
+        parameters: {
+            query: {
+                limit?: number;
+                offset?: number;
+                order?: "time" | "duration_ms" | "input_tokens" | "output_tokens";
+                ascending?: boolean;
+                from: string;
+                to: string;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+                run_id?: string | null;
+                q?: string;
+                status?: string | null;
+                matching_members?: string[];
+                matching_instances?: string[];
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    request_detail_management_v1_askpepio_organizations__org_id__gateway_requests__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    workspace_setup_management_v1_askpepio_organizations__org_id__gateway_setup_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    finish_management_v1_askpepio_organizations__org_id__gateway_task_runs__run_id__close_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloseRun"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_member_management_v1_askpepio_organizations__org_id__members__member_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemberProvisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberProvisionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_instance_key_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                org_id: string;
+                member_id: string;
+                instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceKeyInspectResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_instance_key_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                member_id: string;
+                instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstanceKeyProvisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceKeyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_instance_key_status_management_v1_askpepio_organizations__org_id__members__member_id__instances__instance_id__key_status_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                member_id: string;
+                instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstanceKeyStatusPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstanceKeyStatusPatchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_member_status_management_v1_askpepio_organizations__org_id__members__member_id__status_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                member_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemberStatusPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberStatusPatchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    task_batch_management_v1_askpepio_organizations__org_id__task_runs_usage_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    task_usage_management_v1_askpepio_organizations__org_id__task_runs__run_id__usage_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_team_management_v1_askpepio_organizations__org_id__teams__team_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                org_id: string;
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TeamPutRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TeamPutResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_usage_management_v1_askpepio_organizations__org_id__usage_get: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+                alignment?: "utc" | "rolling";
+                as_of?: string | null;
+                member_id?: string | null;
+                instance_id?: string | null;
+                bucket?: "2h" | "24h" | "window";
+                group_by?: "member" | "instance" | "organization";
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reporting_settings_management_v1_askpepio_organizations__org_id__usage_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_reporting_settings_management_v1_askpepio_organizations__org_id__usage_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Edit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    usage_summary_management_v1_askpepio_organizations__org_id__usage_summary_get: {
+        parameters: {
+            query?: {
+                range?: ("today" | "7d" | "30d" | "90d" | "month" | "1y" | "all" | "custom") | null;
+                from?: string | null;
+                to?: string | null;
+                member_id?: string | null;
+                instance_id?: string | null;
+                model?: string | null;
+            };
+            header?: never;
+            path: {
+                org_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_platform_admin_management_v1_askpepio_platform_admins__admin_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "Idempotency-Key"?: string | null;
+                "X-Request-ID"?: string | null;
+            };
+            path: {
+                admin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlatformAdminPutRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlatformAdminPutResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_session_management_v1_askpepio_sessions_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": components["schemas"]["Body_revoke_session_management_v1_askpepio_sessions_revoke_post"];
+            };
+        };
+        responses: {
+            /** @description Management session revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_token_management_v1_askpepio_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": components["schemas"]["Body_exchange_token_management_v1_askpepio_token_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_billing_quarantine_adjustments_management_v1_billing_quarantine_adjustments_get: {
+        parameters: {
+            query?: {
+                scope_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdjustmentsListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_billing_quarantine_alerts_management_v1_billing_quarantine_alerts_get: {
+        parameters: {
+            query?: {
+                scope_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertsListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reconcile_billing_quarantine_attempt_management_v1_billing_quarantine_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileAttemptRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconciliationReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_billing_quarantine_scope_management_v1_billing_quarantine_scopes_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScopeConfigUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeStateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_billing_quarantine_scope_management_v1_billing_quarantine_scopes__scope_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scope_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeStateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    write_off_billing_quarantine_attempt_management_v1_billing_quarantine_write_off_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlatformWriteOffRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountingAdjustmentEntry"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_budgets_management_v1_budgets_get: {
         parameters: {
             query?: never;
@@ -77786,6 +85089,596 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListResponse_BudgetListItem_"];
+                };
+            };
+        };
+    };
+    list_byok_audit_endpoint_management_v1_byok_audit_get: {
+        parameters: {
+            query?: {
+                workspace_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokAuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_byok_binding_endpoint_management_v1_byok_bindings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ByokBindingUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokBindingRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_byok_bindings_endpoint_management_v1_byok_bindings__workspace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokBindingListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_byok_credentials_endpoint_management_v1_byok_credentials_get: {
+        parameters: {
+            query: {
+                workspace_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_byok_credential_endpoint_management_v1_byok_credentials_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ByokCredentialUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialPublicView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialPublicView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ByokCredentialRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialPublicView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_byok_credential_endpoint_management_v1_byok_credentials__workspace_id___credential_name__rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ByokCredentialRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokCredentialPublicView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_byok_ledger_endpoint_management_v1_byok_ledger__workspace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ByokWorkspaceLedgerSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_cost_attribution_attempt_management_v1_cost_attribution_attempts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttemptRecordCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttemptAttributionRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    settle_cost_attribution_attempt_management_v1_cost_attribution_attempts_settle_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttemptSettleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttemptSettlementReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_cost_attribution_generation_management_v1_cost_attribution_generations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogicalGenerationCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogicalGenerationRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_cost_attribution_generation_outcome_management_v1_cost_attribution_generations__generation_id__outcome_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                generation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GenerationOutcomeUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogicalGenerationRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cost_attribution_generation_receipt_management_v1_cost_attribution_generations__generation_id__receipt_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                generation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalObservabilityReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_cost_attribution_inspection_budget_management_v1_cost_attribution_inspection_budgets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlatformInspectionBudgetConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlatformInspectionBudgetState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_cost_attribution_internal_inspection_management_v1_cost_attribution_internal_inspections_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InternalInspectionRecordRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InternalInspectionCostRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_cost_attribution_pre_admission_rejection_management_v1_cost_attribution_pre_admission_rejections_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreAdmissionRejectionCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreAdmissionRejectionRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -78883,6 +86776,720 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Team"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_governance_audit_management_v1_governance_audit_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceAuditListResponse"];
+                };
+            };
+        };
+    };
+    rollback_governance_config_management_v1_governance_config_rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigRollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceConfigVersionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_governance_health_management_v1_governance_health_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceHealthResponse"];
+                };
+            };
+        };
+    };
+    issue_governance_key_management_v1_governance_keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GovernanceKeyIssueRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceKeyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_governance_key_management_v1_governance_keys_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GovernanceKeyRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceKeyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rotate_governance_key_management_v1_governance_keys_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GovernanceKeyRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GovernanceKeyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_governance_resource_management_v1_governance_resources_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoricalResourceRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoricalResourceRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_governance_resource_access_management_v1_governance_resources_access_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoricalAccessCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoricalAccessCheckResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_governance_workspace_management_v1_governance_workspaces_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_governance_workspace_policies_management_v1_governance_workspaces_policies_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspacePolicyUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectivePolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_governance_workspace_management_v1_governance_workspaces__workspace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_governance_effective_policy_management_v1_governance_workspaces__workspace_id__effective_policy_get: {
+        parameters: {
+            query?: {
+                key_id?: string | null;
+            };
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectivePolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_iam_audit_events_management_v1_iam_audit_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnterpriseIamAuditListResponse"];
+                };
+            };
+        };
+    };
+    issue_iam_scim_personal_key_management_v1_iam_personal_keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScimPersonalKeyIssueRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederatedCredentialIssueResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_iam_federated_resource_access_management_v1_iam_resources_access_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FederatedResourceAccessRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederatedResourceAccessResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_iam_scim_user_management_v1_iam_scim_v2_users_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScimUserUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScimUserRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_iam_scim_user_management_v1_iam_scim_v2_users__subject_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScimUserRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_iam_scim_user_management_v1_iam_scim_v2_users__subject_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScimUserSyncRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScimSyncResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_iam_security_settings_management_v1_iam_security_settings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountSecuritySettingsUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountSecuritySettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_iam_security_settings_management_v1_iam_security_settings__workspace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountSecuritySettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_iam_sso_session_management_v1_iam_sso_sessions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoSessionCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederatedCredentialIssueResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_iam_workload_trust_management_v1_iam_workload_trust_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkloadTrustPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadTrustPolicyView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_iam_workload_trust_management_v1_iam_workload_trust__trust_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trust_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadTrustPolicyView"];
                 };
             };
             /** @description Validation Error */
@@ -80892,6 +89499,7 @@ export interface operations {
                 scope?: string | null;
                 healthy_only?: boolean | null;
                 client_version?: string | null;
+                include_catalog?: boolean | null;
             };
             header?: never;
             path?: never;
@@ -85602,6 +94210,26 @@ export interface operations {
             };
         };
     };
+    public_catalog_models_public_v1_catalog_models_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogModelsResponse"];
+                };
+            };
+        };
+    };
     public_model_hub_list_public_v1_model_hub_get: {
         parameters: {
             query?: never;
@@ -88809,6 +97437,98 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LiteLLM_SpendLogs"][];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_view_image_comparison_spend_logs_image_comparison__comparison_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                comparison_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_view_original_text_spend_logs_original_text__original_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                original_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ui_delete_pii_preview_spend_logs_pii_preview__kind___identifier__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "text" | "images";
+                identifier: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -95050,6 +103770,38 @@ export interface operations {
             };
         };
     };
+    catalog_models_v1_catalog_models_get: {
+        parameters: {
+            query?: {
+                view?: "callable" | "public";
+                team_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogModelsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_agent_changes_v1_change_requests_get: {
         parameters: {
             query?: {
@@ -97022,6 +105774,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_federated_workload_token_v1_iam_oauth_token_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FederatedTokenExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FederatedTokenExchangeResponse"];
                 };
             };
             /** @description Validation Error */
@@ -99127,6 +107912,7 @@ export interface operations {
                 scope?: string | null;
                 healthy_only?: boolean | null;
                 client_version?: string | null;
+                include_catalog?: boolean | null;
             };
             header?: never;
             path?: never;
