@@ -133,8 +133,9 @@ def _seed(database: str, device: str, admin: str) -> None:
             (list(MODELS),),
         )
         conn.execute(
-            """INSERT INTO "LiteLLM_UserTable" (user_id,user_role,models)
-                        VALUES ('member','internal_user',%s),('admin/auditor','internal_user','{}')""",
+            """INSERT INTO "LiteLLM_UserTable" (user_id,user_role,organization_id,models)
+                        VALUES ('member','internal_user','lab',%s),
+                               ('admin/auditor','internal_user','lab','{}')""",
             (list(MODELS),),
         )
         conn.execute("""INSERT INTO "LiteLLM_OrganizationMembership" (user_id,organization_id,user_role)
@@ -148,7 +149,8 @@ def _seed(database: str, device: str, admin: str) -> None:
         conn.execute(
             """INSERT INTO "AskPepio_MgmtSession"
                         (token_hash,jti,client_id,issuer,subject,litellm_user_id,sid,org_id,scopes,expires_at)
-                        VALUES (%s,'session',%s,'lab','auditor','admin/auditor','session','lab',%s,now()+interval '1 hour')""",
+                        VALUES (%s,'session',%s,'lab','auditor','admin/auditor','session','lab',%s,
+                                (now() AT TIME ZONE 'UTC')+interval '1 hour')""",
             (sha256(admin.encode()).hexdigest(), DEFAULT_CONSOLE_CLIENT_ID, list(SCOPES)),
         )
         conn.execute(
@@ -308,7 +310,8 @@ def _context(lab: Lab, trace: str) -> None:
         conn.execute(
             """INSERT INTO "AskPepio_GatewayContext"
             (context_id,source,org_id,member_id,instance_id,agent_id,request_id,run_id,expires_at)
-            VALUES (%s,%s,'lab','member','device','report',%s,%s,now()+interval '5 minutes')""",
+            VALUES (%s,%s,'lab','member','device','report',%s,%s,
+                    (now() AT TIME ZONE 'UTC')+interval '5 minutes')""",
             (trace, json.dumps(source), trace, trace),
         )
 
@@ -525,7 +528,7 @@ def test_expired_context_cannot_replay_a_task(lab: Lab) -> None:
     trace: Final = _exercise(lab, MONTH.records[0], "internal", "allowed")
     with psycopg.connect(lab.database) as conn:
         conn.execute(
-            """UPDATE "AskPepio_GatewayContext" SET expires_at=now()-interval '1 minute'
+            """UPDATE "AskPepio_GatewayContext" SET expires_at=(now() AT TIME ZONE 'UTC')-interval '1 minute'
                        WHERE context_id=%s""",
             (trace,),
         )
