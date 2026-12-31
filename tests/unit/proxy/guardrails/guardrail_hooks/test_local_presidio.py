@@ -196,6 +196,14 @@ def test_guardrail_auto_discovery_and_bidirectional_mode_promotion() -> None:
         litellm.logging_callback_manager.remove_callback_from_all_lists(callback)
 
 
+@pytest.mark.parametrize("phrase", ("购物路径在复盘", "支付路径在优化"))
+def test_checkout_labels_preserve_real_street_detection(phrase: str) -> None:
+    detector: Final = PiiDetector(LocalPresidioConfig(), analyzer=_StubAnalyzer())
+    sample: Final = f"{phrase}，请送到文园路406号。"
+    spans: Final = detector.detect_pii_spans(sample)[1]
+    assert [sample[start:end] for start, end, kind, _ in spans if kind == "STREET_ADDRESS"] == ["文园路406号"]
+
+
 def test_chinese_identifiers_names_addresses_and_false_positive_exclusions(tmp_path: Path) -> None:
     public_file: Final = tmp_path / "public_persons.txt"
     public_file.write_text("苏轼|苏东坡\n", encoding="utf-8")

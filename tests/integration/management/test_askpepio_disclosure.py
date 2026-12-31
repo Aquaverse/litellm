@@ -418,7 +418,8 @@ def _messages(record: Record, purpose: str, trace: str, failover: bool, *, appro
     fields: Final = {
         "period": MONTH.period,
         "purpose": purpose,
-        "case": trace,
+        # Keep the random correlation tag out of the phone and payment card detectors.
+        "case": trace.translate(str.maketrans("0123456789", "ghijklmnop")),
         "failover": "yes" if failover else "no",
         "metric": "[REDACTED]" if hidden else record.alias or record.metric,
         "expression": "[REDACTED]" if hidden else record.expression,
