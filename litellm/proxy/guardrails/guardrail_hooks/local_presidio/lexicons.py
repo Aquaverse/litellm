@@ -304,6 +304,8 @@ BASE_ZH_ADDRESS_EXCLUDED_WORDS: Final[frozenset[str]] = frozenset(
         "套路",
         "路面",
         "路线",
+        "购物路径",
+        "支付路径",
         "路段",
         "路灯",
         "上路",
