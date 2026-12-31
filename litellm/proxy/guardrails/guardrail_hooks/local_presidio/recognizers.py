@@ -166,20 +166,20 @@ PHONE_PATTERN: Final = PatternSpec(
     ),
     score=1.0,
 )
-# A copied address can wrap once after @. Never join blank lines or separate input fields.
+# A copied address may have horizontal padding around @ and a single line break after it.
 HSPACE: Final = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-_EMAIL_FOLD: Final = rf"{HSPACE}*{LINE_BREAK_RE.pattern}{HSPACE}*"
-# A dotted mailbox on the next line would otherwise be retained as the previous address's domain.
-_NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}@(?:{_EMAIL_FOLD})?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
-EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
+_EMAIL_LAYOUT_RE: Final = re.compile(rf"{LINE_BREAK_RE.pattern}|{HSPACE}@|@{HSPACE}")
+_EMAIL_GAP: Final = rf"(?:{HSPACE}*{LINE_BREAK_RE.pattern}{HSPACE}*|{HSPACE}+)"
+# After a gap, a dotted mailbox must not be consumed as the preceding address's domain.
+_NEXT_MAILBOX: Final = rf"[a-zA-Z0-9._%+-]{{1,64}}{HSPACE}*@{_EMAIL_GAP}?[\w.-]{{1,253}}\.[a-zA-Z]{{2,}}"
+EMAIL_AT: Final = rf"{HSPACE}*@(?:{_EMAIL_GAP}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:
-    has_wrap: Final = LINE_BREAK_RE.search(value)
-    if has_wrap and not re.fullmatch(EMAIL_PATTERN.regex, value):
+    if not _EMAIL_LAYOUT_RE.search(value) or not re.fullmatch(EMAIL_PATTERN.regex, value):
         return value
-    folded: Final = re.sub(EMAIL_AT, "@", value) if has_wrap else value
-    return folded.replace("\t", "").replace("\n", "")
+    local, _, domain = value.partition("@")
+    return f"{local.rstrip()}@{domain.lstrip()}"
 
 
 EMAIL_PATTERN: Final = PatternSpec(
@@ -2197,7 +2197,7 @@ def _structured_candidates(
 
 
 def _email_candidates(text: str, *, qwen: bool) -> Iterator[DetectedEntity]:
-    if qwen or LINE_BREAK_RE.search(text) or CJK_CHAR_RE.search(text):
+    if qwen or _EMAIL_LAYOUT_RE.search(text) or CJK_CHAR_RE.search(text):
         for match in re.finditer(EMAIL_PATTERN.regex, text):
             yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
 

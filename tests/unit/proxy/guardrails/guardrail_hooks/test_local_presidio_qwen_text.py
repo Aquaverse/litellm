@@ -577,6 +577,31 @@ async def test_short_onnx_fields_and_explicit_review_keep_their_own_checks() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["qwen-miss", "qwen-normalized", "onnx-miss"])
+@pytest.mark.parametrize("separator", [" @", "@ ", " @ "])
+async def test_spaced_mailbox_survives_detector_misses_with_one_alias(backend: str, separator: str) -> None:
+    cfg: Final = _config(qwen_text_enabled=backend != "onnx-miss", qwen_text_min_chars=1, pii_replace_enable=True)
+    guard: Final = LocalPresidioGuardrail(config=cfg)
+    plain: Final = "first.last+qa@example.org"
+    spaced: Final = plain.replace("@", separator)
+    text: Final = f"Send to {spaced} or {plain} for 8 items."
+    data: Final = {"metadata": {"turn_off_message_logging": True}}
+    with respx.mock as provider:
+        if backend == "onnx-miss":
+            route = provider.post(_ONNX + "/analyze").respond(json=[])
+        else:
+            response = _reply(("EMAIL", plain)) if backend == "qwen-normalized" else _reply()
+            route = provider.post(_QWEN + "/chat/completions").mock(return_value=response)
+        hidden: Final = await guard.apply_guardrail(GenericGuardrailAPIInputs(texts=[text]), data, "request")
+        assert route.call_count == 1
+        masked: Final = hidden["texts"][0]
+        alias: Final = masked.removeprefix("Send to ").partition(" or ")[0]
+        assert "first.last" not in masked and masked == f"Send to {alias} or {alias} for 8 items."
+        restored: Final = await guard.apply_guardrail(hidden, data, "response")
+        assert restored["texts"] == [f"Send to {plain} or {plain} for 8 items."]
+
+
+@pytest.mark.asyncio
 async def test_one_mailbox_can_have_multiple_original_layouts_and_restore_each() -> None:
     cfg: Final = _config(qwen_text_min_chars=1, pii_replace_enable=True)
     guard: Final = LocalPresidioGuardrail(config=cfg)

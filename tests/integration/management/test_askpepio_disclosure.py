@@ -43,6 +43,7 @@ SCOPES: Final = (
     "gateway.providers.read",
     "gateway.privacy.write",
     "gateway.privacy.read",
+    "gateway.privacy.test",
     "gateway.audit.read",
     "cost.read",
     "cost.export",
@@ -596,6 +597,65 @@ def test_manifest_has_all_draft_branches() -> None:
 )
 def test_disclosure(lab: Lab, record: Record, purpose: str, access: str) -> None:
     assert exercise(lab, record, purpose, access, failover=record.failover and access == "allowed")
+
+
+@pytest.mark.parametrize("separator", ["@\n", " @", "@ ", " @ "], ids=["wrap", "before", "after", "both"])
+@pytest.mark.parametrize("swap", [False, True], ids=["body", "attachment"])
+def test_mailbox_preview_and_replay_reach_the_receiver_with_one_alias(lab: Lab, separator: str, swap: bool) -> None:
+    policy: Final = lab.publish("privacy", "privacy", {"scope": "all", "rules": {"EMAIL": "replace"}})
+    assert policy.status_code == 200
+    version: Final = policy.json()["version"]
+    plain: Final = "shift08@example.invalid"
+    variant: Final = plain.replace("@", separator)
+    first, second = (plain, variant) if swap else (variant, plain)
+    prefix: Final = "转入 19 件，完成 11 件。只写剩余数量。\nexpression=19 - 11\nunit= 件\n交班联系 "
+    body: Final = prefix + first
+    encoded: Final = base64.b64encode(second.encode()).decode()
+    file: Final[JsonValue] = {"filename": "note.txt", "file_data": encoded}
+    preview: Final = lab.gateway.request(
+        "POST", ADMIN + "/gateway/privacy/test", {"body": body, "file": file}, key=lab.admin
+    )
+    assert preview.status_code == 200 and preview.json()["version"] == version
+    shown, document = preview.json()["texts"]
+    assert "shift08" not in preview.text and shown == prefix + document.removeprefix("note.txt\n")
+    assert not lab.receipts()
+
+    session: Final = uuid4().hex
+    user: Final[JsonValue] = {
+        "role": "user",
+        "content": [{"type": "text", "text": body}, {"type": "file", "file": file}],
+    }
+
+    def send(messages: list[JsonValue]) -> tuple[str, ...]:
+        trace: Final = uuid4().hex
+        _context(lab, trace)
+        response: Final = lab.gateway.request(
+            "POST",
+            CHAT,
+            {"model": "primary", "metadata": {"session_id": session}, "messages": messages},
+            key=lab.device,
+            headers={"x-askpepio-context": trace},
+        )
+        ((name, request),) = lab.receipts()
+        reply: Final = lab.responses.get_nowait()
+        assert name == "primary" and response.status_code == reply.status == 200
+        assert response.json()["choices"][0]["message"]["content"] == "8 件"
+        raw: Final = json.loads(request.body)
+        wire: Final = json.dumps(raw)
+        assert "shift08" not in wire and encoded not in wire
+        detail: Final = lab.gateway.request("GET", ADMIN + "/gateway/requests/" + trace, key=lab.admin)
+        audit: Final = detail.json()["audit"]
+        assert audit["version"] == version
+        (attempt,) = audit["outbound_attempts"]
+        assert attempt["provider_request_id_sha256"] == sha256(reply.headers["x-request-id"].encode()).hexdigest()
+        return tuple(m["content"] for m in MESSAGE_LIST.validate_python(raw["messages"]))
+
+    text, attachment = send([user])
+    alias: Final = attachment.removeprefix("note.txt\n")
+    assert "@" in alias and text == prefix + alias
+    again: Final[JsonValue] = {"role": "user", "content": f"复核 {variant} 和 {plain}"}
+    replay: Final = send([user, {"role": "assistant", "content": "8 件"}, again])
+    assert replay == (text, attachment, "8 件", f"复核 {alias} 和 {alias}")
 
 
 def test_directory_is_versioned_and_does_not_change_the_live_catalog(lab: Lab) -> None:

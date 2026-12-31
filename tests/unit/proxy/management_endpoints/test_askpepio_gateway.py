@@ -2506,8 +2506,18 @@ def _text_file(text: str) -> Mapping[str, object]:
 @pytest.mark.parametrize("fold", ["\n", " \r\n\t", "\u00a0\n\t", "\u202f\r\n\u3000", "\r", "\u2028"])
 @pytest.mark.parametrize("swap", [True, False])
 def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap: bool) -> None:
+    _assert_email_replay("@" + fold, swap)
+
+
+@pytest.mark.parametrize("separator", [" @", "@ ", " @ ", "\t@\u00a0", "\u202f@\u3000", " @ \r\n\t"])
+@pytest.mark.parametrize("swap", [True, False])
+def test_spaced_email_keeps_one_alias_in_files_body_and_history(separator: str, swap: bool) -> None:
+    _assert_email_replay(separator, swap)
+
+
+def _assert_email_replay(separator: str, swap: bool) -> None:
     email: Final = "shift08@example.invalid"
-    folded: Final = email.replace("@", "@" + fold)
+    folded: Final = email.replace("@", separator)
     first, second = (email, folded) if swap else (folded, email)
     quantities: Final = "甲班开工 82 件，转乙班 19 件。乙班完成 11 件。"
     content: Final = [
@@ -2526,6 +2536,26 @@ def test_folded_email_keeps_one_alias_in_files_body_and_history(fold: str, swap:
         assert outbound.count(alias) == (2 if len(turns) == 1 else 4)
         assert {h.source for h in result.hits} == {"body", "attachment"}
         assert not result.privacy_notice
+
+
+@pytest.mark.parametrize("gap", [" ", " \n\t"])
+def test_spaced_email_never_joins_fields_or_consumes_the_next_mailbox(gap: str) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import gateway_detector, mask_spend_texts
+
+    prefix: Final = "order @" + gap
+    suffix: Final = " / 8 件"
+    text: Final = prefix + "first.last+qa @ example.invalid" + suffix
+    parts: Final[tuple[tuple[Source, str], ...]] = (
+        ("body", text),
+        ("attachment", "order @ "),
+        ("body", "example.invalid"),
+    )
+    result: Final = protect(parts, Privacy(scope="all"), Preferences())
+    assert tuple(result.restore.values()) == ("first.last+qa@example.invalid",)
+    assert result.texts == (prefix + next(iter(result.restore)) + suffix, "order @ ", "example.invalid")
+    assert mask_spend_texts((text,), Privacy(), gateway_detector()) == (prefix + "[REDACTED]" + suffix,)
+    blocked: Final = protect(parts, Privacy(rules={"EMAIL": "block"}), Preferences())
+    assert blocked.blocked and not blocked.restore
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\u2028"])
