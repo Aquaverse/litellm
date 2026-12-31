@@ -21,6 +21,7 @@ from .detector_metrics import DetectorTrace, cache_hit, detector_call, detector_
 from .errors import DetectorExecutionError
 from .models import DetectedEntity
 from .qwen_scheduling import DetectorSlots, qwen_slots, share_detection
+from .structured_fields import aligned_number, folded_mailboxes
 
 _BIRTH: Final = re.compile(
     r"(?<![发产学先男女考医])生于|出生(?:日期|时间|年月|在)|(?<![发产])生日(?!志|期)|生辰|"
@@ -103,16 +104,36 @@ def _client(endpoint: str) -> DefaultHttpxClient:
     return DefaultHttpxClient(verify=get_ssl_configuration(True), follow_redirects=False, trust_env=False)
 
 
+def _locations(text: str, value: str, kind: str, detector: str) -> Iterator[tuple[int, int]]:
+    cursor = 0  # rebind-ok: advance past each literal without caching PII in compiled patterns
+    while (start := text.find(value, cursor)) != -1:
+        cursor = start + len(value)
+        yield start, cursor
+    if detector != "qwen_text":
+        return
+    if kind == "EMAIL_ADDRESS":
+        if cursor and "＠" not in text and text.count("@") == 1:
+            return
+        for left, right in folded_mailboxes(text, value):
+            if text[left:right] != value:
+                yield left, right
+    elif not cursor and kind in {"PHONE_NUMBER", "CN_ID_CARD"}:
+        yield from aligned_number(text, value, kind)
+
+
 def _align(text: str, result: DetectorResult, tags: Mapping[str, str], detector: str) -> tuple[DetectedEntity, ...]:
     content: Final = _Content.model_validate_json(result.content)
     rows: Final[list[DetectedEntity]] = []  # mutable-ok: bound repeated matches before allocating further spans
     for tag, value in dict.fromkeys(content.items):
-        if tag not in tags or not value.strip() or value not in text:
+        if tag not in tags or not value.strip():
             raise DetectorExecutionError("Unaligned text entity", detector=detector)
-        for match in re.finditer(re.escape(value), text):
+        previous = len(rows)
+        for start, end in _locations(text, value, tags[tag], detector):
             if len(rows) >= 2048:
                 raise DetectorExecutionError("Too many text matches", detector=detector)
-            rows.append(DetectedEntity(match.start(), match.end(), tags[tag], 1.0, context_validated=True))
+            rows.append(DetectedEntity(start, end, tags[tag], 1.0, context_validated=True))
+        if len(rows) == previous:
+            raise DetectorExecutionError("Unaligned text entity", detector=detector)
     return tuple(sorted(rows, key=lambda row: row.start))
 
 
@@ -199,7 +220,8 @@ def analyze_text(
         return ()
     remaining()
     model: Final = endpoint.model if legacy else ""
-    key: Final = history.llm_key(text, endpoint.base_url, endpoint.model, detector) if history else ""
+    adapter: Final = "qwen_text:v2" if legacy else detector
+    key: Final = history.llm_key(text, endpoint.base_url, endpoint.model, adapter) if history else ""
 
     def resolve() -> tuple[DetectedEntity, ...]:
         if history:

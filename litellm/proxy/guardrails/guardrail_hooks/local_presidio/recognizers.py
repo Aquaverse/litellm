@@ -99,6 +99,7 @@ from .person_rules import (
     supplemental_chinese_names,
 )
 from .qwen_text import analyze_text, labeled_birthdates, needs_qwen
+from .structured_fields import formatted_numbers
 
 _REDACTION_RE: Final = re.compile(r"\[REDACTED(?::[A-Z_]+)?\]")
 _OAUTH_RE: Final = re.compile(r"(?<![a-z0-9_])oauth(?:2(?:\.0)?)?(?![a-z0-9_])", re.IGNORECASE | re.ASCII)
@@ -174,7 +175,10 @@ EMAIL_AT: Final = rf"@(?:{_EMAIL_FOLD}(?!{_NEXT_MAILBOX}))?"
 
 
 def canonical_email(value: str) -> str:
-    folded: Final = re.sub(EMAIL_AT, "@", value) if LINE_BREAK_RE.search(value) else value
+    has_wrap: Final = LINE_BREAK_RE.search(value)
+    if has_wrap and not re.fullmatch(EMAIL_PATTERN.regex, value):
+        return value
+    folded: Final = re.sub(EMAIL_AT, "@", value) if has_wrap else value
     return folded.replace("\t", "").replace("\n", "")
 
 
@@ -1281,18 +1285,28 @@ class TextLLMAdapter:
     deadline: float
     cancelled: threading.Event
 
-    def analyze(self, text: str, entities: Sequence[str], analysis: OnnxAnalysis | None) -> tuple[DetectedEntity, ...]:
+    def analyze(
+        self,
+        text: str,
+        entities: Sequence[str],
+        analysis: OnnxAnalysis | None,
+        *,
+        credentials: tuple[DetectedEntity, ...] | None = None,
+    ) -> tuple[DetectedEntity, ...]:
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
         model: Final = self.endpoint.model if isinstance(self.endpoint, AttachmentVision) else ""
         with detector_phase("llm", model, "preprocess"):
             excluded: Final = analysis.excluded if analysis else ()
-            secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
+            protected: Final = credentials if credentials is not None else find_execution_secrets(text)
+            secrets: Final = tuple((hit.start, hit.end) for hit in protected)
             intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
             sample: Final = _masked_intervals(text, intervals)
         rows: Final = analyze_text(
             sample, self.endpoint, entities, analysis.chunks if analysis else None, self.deadline, self.cancelled
         )
+        if model and sample is not text and any(text[r.start : r.end] != sample[r.start : r.end] for r in rows):
+            raise DetectorExecutionError("Text entity crosses excluded data", detector="qwen_text")
         if analysis is not None:
             analysis.record(rows)
         return rows
@@ -2140,30 +2154,82 @@ def _phone_candidates(text: str, *, is_remote: bool) -> Iterator[DetectedEntity]
             yield DetectedEntity(*match.span(1), "PHONE_NUMBER", PHONE_PATTERN.score)
 
 
-def _local_contact_candidates(
-    text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool, signals: frozenset[_Signal]
+def _in_reference(text: str, start: int, end: int) -> bool:
+    return bool(
+        re.match(r"-[A-Za-z0-9_]", text[end : end + 2]) or re.search(r"[A-Za-z0-9_]-$", text[max(0, start - 2) : start])
+    )
+
+
+def _qwen_numbers(text: str, *, phone: bool, identity: bool) -> Iterator[DetectedEntity]:
+    if phone:
+        for match in _LABELED_MOBILE_RE.finditer(text):
+            yield DetectedEntity(*match.span(1), "PHONE_NUMBER", 1.0)
+        for match in re.finditer(PHONE_PATTERN.regex, text):
+            if not _in_reference(text, *match.span()):
+                yield DetectedEntity(*match.span(), "PHONE_NUMBER", PHONE_PATTERN.score)
+    for row in formatted_numbers(text, mobile=phone, identity=identity):
+        if row.entity_type != "PHONE_NUMBER" or not _in_reference(text, row.start, row.end):
+            yield row
+
+
+def _structured_candidates(
+    text: str, cfg: LocalPresidioConfig, *, signals: frozenset[_Signal], is_remote: bool, qwen: bool
 ) -> Iterator[DetectedEntity]:
     if (cfg.qwen_text_enabled or cfg.text_llm) and "DATE_OF_BIRTH" in cfg.entities:
         yield from labeled_birthdates(text)
     if _Signal.IDENTIFIER in signals:
         yield from _local_identifier_candidates(text, cfg, is_remote=is_remote)
+    phone: Final = "PHONE_NUMBER" in cfg.entities
+    identity: Final = cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities
+    if _Signal.PHONE in signals:
+        if qwen:
+            yield from _qwen_numbers(text, phone=phone, identity=identity)
+        elif phone:
+            yield from _phone_candidates(text, is_remote=is_remote)
+    if not is_remote:
+        return
+    check_email: Final = "EMAIL_ADDRESS" in cfg.entities and "@" in text
+    if check_email:
+        yield from _email_candidates(text, qwen=qwen)
+    if _Signal.CN_ID in signals and identity:
+        for match in re.finditer(CN_ID_PATTERN.regex, text):
+            yield DetectedEntity(*match.span(), "CN_ID_CARD", CN_ID_PATTERN.score)
+
+
+def _email_candidates(text: str, *, qwen: bool) -> Iterator[DetectedEntity]:
+    if qwen or LINE_BREAK_RE.search(text) or CJK_CHAR_RE.search(text):
+        for match in re.finditer(EMAIL_PATTERN.regex, text):
+            yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
+
+
+def _local_contact_candidates(
+    text: str, cfg: LocalPresidioConfig, *, name_lines: bool, is_remote: bool, signals: frozenset[_Signal]
+) -> Iterator[DetectedEntity]:
+    yield from _structured_candidates(text, cfg, signals=signals, is_remote=is_remote, qwen=False)
     if "PERSON" in cfg.entities:
         if _Signal.CHINESE_NAME in signals:
             yield from find_contextual_chinese_names(text)
         if name_lines and _Signal.NAME_LINE in signals:
             for match in _NAME_LINE.finditer(text):
                 yield DetectedEntity(*match.span(1), "PERSON", 0.85)
-    if _Signal.PHONE in signals and "PHONE_NUMBER" in cfg.entities:
-        yield from _phone_candidates(text, is_remote=is_remote)
-    if not is_remote:
-        return
-    check_email: Final = "EMAIL_ADDRESS" in cfg.entities and "@" in text
-    if check_email and (LINE_BREAK_RE.search(text) or CJK_CHAR_RE.search(text)):
-        for match in re.finditer(EMAIL_PATTERN.regex, text):
-            yield DetectedEntity(*match.span(), "EMAIL_ADDRESS", EMAIL_PATTERN.score)
-    if _Signal.CN_ID in signals and cfg.detect_cn_id and "CN_ID_CARD" in cfg.entities:
-        for match in re.finditer(CN_ID_PATTERN.regex, text):
-            yield DetectedEntity(*match.span(), "CN_ID_CARD", CN_ID_PATTERN.score)
+
+
+def _local_safeguards(text: str, cfg: LocalPresidioConfig) -> Iterator[DetectedEntity]:
+    yield from find_labeled_us_ssn(text, cfg.entities)
+    for match in _WECHAT_ID_RE.finditer(text):
+        yield DetectedEntity(*match.span(1), "WECHAT_ID", 1.0)
+
+
+@contextmanager
+def _analysis_errors(detector: str) -> Generator[None, None, None]:
+    try:
+        yield
+    except DetectorExecutionError:
+        raise
+    except (httpx.TimeoutException, LiteLLMTimeout) as exc:
+        raise DetectorExecutionError(str(exc), code="detector_timeout", detector=detector) from exc
+    except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
+        raise DetectorExecutionError(str(exc), code="detector_unavailable", detector=detector) from exc
 
 
 def _analyze_pass(
@@ -2174,7 +2240,7 @@ def _analyze_pass(
     analysis: OnnxAnalysis | None,
     fallback: Sequence[int],
 ) -> Sequence[RecognizerResultProtocol]:
-    try:
+    with _analysis_errors("presidio"):
         if isinstance(engine, TextLLMAdapter):
             return engine.analyze(text, entities, analysis)
         if type(engine) is RegexFallbackAnalyzer:
@@ -2184,12 +2250,6 @@ def _analyze_pass(
                 text=text, language=language, score_threshold=0.35, entities=entities, analysis=analysis
             )
         return engine.analyze(text=text, language=language, score_threshold=0.35, entities=entities)
-    except DetectorExecutionError:
-        raise
-    except (httpx.TimeoutException, LiteLLMTimeout) as exc:
-        raise DetectorExecutionError(str(exc), code="detector_timeout", detector="presidio") from exc
-    except (RuntimeError, ValueError, TypeError, OSError, httpx.HTTPError, ValidationError) as exc:
-        raise DetectorExecutionError(str(exc), code="detector_unavailable", detector="presidio") from exc
 
 
 class PiiDetector:
@@ -2531,11 +2591,66 @@ class PiiDetector:
         _, spans = self._detect(text, analysis, managed=True)
         return spans
 
+    def _qwen_entity_allowed(self, text: str, row: DetectedEntity, german: bool, excluded: AbstractSet[str]) -> bool:
+        cfg: Final = self._config
+        kind: Final = row.entity_type
+        value: Final = text[row.start : row.end].strip()
+        if kind == "PERSON":
+            return (
+                (not german or cfg.detect_de_person)
+                and value not in BASE_ZH_PERSON_EXCLUDED_WORDS
+                and value not in cfg.extra_zh_person_excluded_words
+                and value.lower() not in excluded
+                and normalize_name(value) not in self._public_persons
+            )
+        if kind == "STREET_ADDRESS":
+            return (
+                cfg.detect_address
+                and value not in cfg.extra_zh_address_excluded_words
+                and value.lower() not in excluded
+            )
+        if kind == "ORGANIZATION":
+            return value.lower() not in excluded
+        return (
+            self._filter_entity(
+                row,
+                text,
+                german_document=german,
+                german_person=False,
+                excluded_words=excluded,
+                remote=None,
+                managed=False,
+            )
+            is not None
+        )
+
+    def _detect_qwen(
+        self, text: str, engine: TextLLMAdapter, analysis: OnnxAnalysis | None
+    ) -> tuple[str, tuple[SpanTuple, ...]]:
+        cfg: Final = self._config
+        language, german, _, credentials, signal_ids, _ = _scanner().scan(text, None, False)
+        signals: Final = frozenset(_SIGNALS[i] for i in signal_ids)
+        secrets: Final = _execution_secrets(text, credentials)
+        with _analysis_errors("qwen_text"):
+            rows: Final = engine.analyze(text, _analyzer_entities(cfg, is_remote=True), analysis, credentials=secrets)
+        excluded: Final = BASE_EXCLUDED_WORDS | cfg.extra_excluded_words
+        candidates: Final = chain(
+            rows,
+            _structured_candidates(text, cfg, signals=signals, is_remote=True, qwen=True),
+            _local_safeguards(text, cfg),
+            secrets,
+        )
+        allowed: Final = tuple(row for row in candidates if self._qwen_entity_allowed(text, row, german, excluded))
+        return "de" if german and language == "en" else language, normalize_spans(text, allowed)
+
     def _detect(
         self, text: str, analysis: OnnxAnalysis | None, *, managed: bool = False
     ) -> tuple[str, tuple[SpanTuple, ...]]:
         cfg: Final = self._config
         engine: Final = text_route(text) or self._get_analyzer()
+        inference: Final = analysis is None or analysis.cached is None
+        if inference and isinstance(engine, TextLLMAdapter) and isinstance(engine.endpoint, AttachmentVision):
+            return self._detect_qwen(text, engine, analysis)
         detected_lang, german_doc, addresses, credentials, signal_ids, fallback = _scanner().scan(
             text, address_index() if cfg.detect_address else None, type(engine) is RegexFallbackAnalyzer
         )
@@ -2617,14 +2732,10 @@ class PiiDetector:
         person_ranges: Final = tuple(
             (r.start, r.end) for r in adjusted_persons if r.entity_type == "PERSON" and r.start < r.end
         )
-        wechat_hits: Final = tuple(
-            DetectedEntity(m.start(1), m.end(1), "WECHAT_ID", 1.0) for m in _WECHAT_ID_RE.finditer(text)
-        )
         combined: Final = (
             *adjusted_persons,
             *iter_address_matches(text, addresses),
-            *find_labeled_us_ssn(text, cfg.entities),
-            *wechat_hits,
+            *_local_safeguards(text, cfg),
             *_execution_secrets(text, credentials),
         )
 

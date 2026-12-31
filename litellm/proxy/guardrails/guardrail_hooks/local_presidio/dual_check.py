@@ -20,7 +20,7 @@ from litellm.proxy.guardrails.gateway_placeholders import analysis_parts
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
 from .chat_analysis import SHORT_DIALOGUE_CHARS, pack_short_dialogue
-from .config import LocalPresidioConfig, TextEndpoint
+from .config import AttachmentVision, LocalPresidioConfig, TextEndpoint
 from .errors import (
     DetectorExecutionError,
     DetectorTimeoutFailure,
@@ -34,6 +34,7 @@ from .errors import (
 )
 from .lexicons import IRREVERSIBLE_ENTITY_TYPES
 from .models import SemanticCheckResult, SemanticClassifierProtocol, SemanticSpan, SpanDecision, SpanTuple, TextSegment
+from .qwen_text import needs_qwen
 from .recognizers import (
     CN_ID_PATTERN,
     EMAIL_PATTERN,
@@ -670,6 +671,9 @@ class DualCheckEngine:
         self._config: Final = config
         self._detector: Final = detector
         self._classifier: Final = classifier or build_semantic_classifier(config)
+        self._builtin_local: Final = classifier is None and isinstance(
+            self._classifier, LocalContextualSemanticClassifier
+        )
         self._history_locks: Final[WeakValueDictionary[str, asyncio.Lock]] = WeakValueDictionary()
 
     async def _detect_unique_texts(
@@ -794,7 +798,12 @@ class DualCheckEngine:
             rule_span_count += len(rule_spans)
 
             semantic_spans: tuple[SemanticSpan, ...] = ()
-            if cfg.dual_check_enabled and not is_internal_call:
+            covered = (
+                self._builtin_local
+                and isinstance(endpoint, AttachmentVision)
+                and needs_qwen(seg.text, cfg.qwen_text_min_chars)
+            )
+            if cfg.dual_check_enabled and not is_internal_call and not covered:
                 try:
                     sem_result = await asyncio.wait_for(
                         self._classifier.classify(

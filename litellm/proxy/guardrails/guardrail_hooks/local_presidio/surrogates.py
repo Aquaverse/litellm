@@ -63,6 +63,7 @@ from .recognizers import (
     redaction_ranges,
     resolve_overlaps,
 )
+from .structured_fields import cn_check_digit
 
 _DOC_IP_BLOCKS: Final[tuple[str, ...]] = ("192.0.2", "198.51.100", "203.0.113")
 _LEGACY_GMAIL_TOKEN: Final = re.compile(r"\[GMAIL_[0-9a-f]{20}_\d+\]")
@@ -536,9 +537,7 @@ def fake_cn_id(n: int) -> str:
     day_index, sequence = divmod(n // len(areas), 1000)
     birthday: Final = date(1950, 1, 1) + timedelta(days=day_index % 36525)
     body: Final = f"{area}{birthday:%Y%m%d}{sequence:03d}"
-    weights: Final = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
-    check_codes: Final = "10X98765432"
-    return body + check_codes[sum(int(d) * w for d, w in zip(body, weights)) % 11]
+    return body + cn_check_digit(body)
 
 
 def fake_ip(n: int, original: str = "") -> str:
@@ -644,13 +643,14 @@ def _fake_email_local(n: int, original: str, hmac_key: bytes = _DEFAULT_HMAC_KEY
 
 
 def fake_email(n: int, original: str = "", domain: str = "", hmac_key: bytes = _DEFAULT_HMAC_KEY) -> str:
-    target_domain: Final = original.rpartition("@")[2] if "@" in original else domain or "example.com"
+    mailbox: Final = re.sub(r"[\s\u200b]", "", original.replace("＠", "@").replace("．", "."))
+    target_domain: Final = mailbox.rpartition("@")[2] if "@" in mailbox else domain or "example.com"
     if not original:
         base_word: Final = EMAIL_FAKE_WORDS[n % len(EMAIL_FAKE_WORDS)]
         round_no: Final = n // len(EMAIL_FAKE_WORDS)
         local: Final = f"{base_word}-{en_number_word(round_no).replace(' ', '-')}" if round_no else base_word
         return f"{local}@{target_domain}"
-    return f"{_fake_email_local(n, original, hmac_key)}@{target_domain}"
+    return f"{_fake_email_local(n, mailbox, hmac_key)}@{target_domain}"
 
 
 def _international_calling_code(digits: str) -> str:

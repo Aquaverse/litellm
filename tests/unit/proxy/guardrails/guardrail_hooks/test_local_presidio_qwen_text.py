@@ -20,7 +20,10 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio import _extract_con
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession, ScanContext
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.detector_metrics import collect_metrics
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import DualCheckEngine
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import (
+    DualCheckEngine,
+    LocalContextualSemanticClassifier,
+)
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import LocalPresidioGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import TextSegment
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
@@ -30,6 +33,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     protect,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import PiiDetector
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import TextRestorer
 from litellm.proxy.spend_tracking.spend_tracking_utils import _get_spend_logs_metadata
 from litellm.types.guardrails import LitellmParams
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -433,3 +437,151 @@ async def test_new_fields_start_before_a_slow_peer_finishes_and_results_stay_in_
         assert matches == tuple((f"1990年5月{i}日",) for i in range(1, 7))
         assert route.call_count == metrics._usage["llm_calls"] == len(texts)
         assert {"llm_preprocess_ms", "llm_queue_ms", "llm_http_ms", "llm_parse_ms"} <= metrics._usage.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "items", "kind"),
+    (
+        ("night.ops ＠\r\n  example .org", (("EMAIL", "night.ops＠example.org"),), "EMAIL_ADDRESS"),
+        ("office@branch.exa\nmple.net", (("EMAIL", "office@branch.example.net"),), "EMAIL_ADDRESS"),
+        ("backup\n@staff.example.com", (("EMAIL", "backup@staff.example.com"),), "EMAIL_ADDRESS"),
+        ("990000\n   199203050199", (("ID", "199203050199"),), "CN_ID_CARD"),
+        ("990000\r\n19920305\r\n005X", (), "CN_ID_CARD"),
+        ("139\n  0000-0126", (), "PHONE_NUMBER"),
+        ("010-00000073", (), "PHONE_NUMBER"),
+        ("post@exa\nmple.org", (("EMAIL", "post@exa mple.org"),), "EMAIL_ADDRESS"),
+        ("138-0000\r\n  0347", (("PHONE", "138-0000 0347"),), "PHONE_NUMBER"),
+        ("9900001992\n0305005X", (("ID", "9900001992 0305005X"),), "CN_ID_CARD"),
+    ),
+)
+async def test_qwen_covers_whole_formatted_fields_and_restores_original(
+    value: str, items: tuple[tuple[str, str], ...], kind: str
+) -> None:
+    cfg: Final = _config(qwen_text_min_chars=1, pii_replace_enable=True)
+    guard: Final = LocalPresidioGuardrail(config=cfg)
+    text: Final = "前缀 <" + value + "> 后缀"
+    segment: Final = TextSegment("user", text, None, True)
+    source: Final = GenericGuardrailAPIInputs(texts=[text])
+    data: Final = {"metadata": {"turn_off_message_logging": True}}
+    with respx.mock as provider:
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(*items))
+        await DualCheckEngine(cfg, PiiDetector(cfg)).inspect_segments(
+            segments=(segment,), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+        )
+        assert tuple((text[a:b], k) for a, b, k, _ in segment.spans) == ((value, kind),)
+        hidden: Final = await guard.apply_guardrail(source, data, "request")
+        assert hidden["texts"][0].startswith("前缀 <")
+        assert hidden["texts"][0].endswith("> 后缀")
+        assert value not in hidden["texts"][0]
+        assert await guard.apply_guardrail(hidden, data, "response") == source
+        policy: Final = Privacy(scope="all", rules={"EMAIL": "replace", "ID": "replace", "PHONE": "replace"})
+        managed: Final = protect((("body", text),), policy, Preferences(), detector=PiiDetector(cfg))
+        assert tuple(text[start:end] for start, end, _ in managed.edits[0]) == (value,)
+        assert TextRestorer(managed.restore).restore(managed.texts[0]) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "item"),
+    (
+        ("值班：ops@\n\nexample.org", ("EMAIL", "ops@example.org")),
+        ("值班：ops@\n串行字段: example.org", ("EMAIL", "ops@example.org")),
+        ("值班：ops @ example.org", ("EMAIL", "ops@example.net")),
+        ("值班：ops @ example.org", ("EMAIL", "ps@example.org")),
+        ("姓名：林\n知远", ("PERSON", "林知远")),
+        ("号码：139\n 0000-1234", ("PHONE", "13900001235")),
+        ("号码：139\n\n 0000-1234", ("PHONE", "13900001234")),
+        ("登记：990000\n 199203050198", ("ID", "990000199203050198")),
+    ),
+)
+def test_qwen_rejects_changed_values_and_cross_field_alignment(text: str, item: tuple[str, str]) -> None:
+    cfg: Final = _config(qwen_text_min_chars=1)
+    with respx.mock as provider:
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(item))
+        with pytest.raises(HTTPException, match="privacy_detector_unavailable"):
+            protect((("body", text),), _POLICY, Preferences(), detector=PiiDetector(cfg))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    (
+        "请研发中心在周三下午开会，会议室编号为 A-302。",
+        "工单 1800-000-0412-A 需要复核，库位为 R-210。",
+        "批号 990000\n   199203050198。",
+        "分区 990000\n\n19920305\n005X。",
+        "分区 990000\n1992\n0305005X。",
+        "分区 990000\n19920305\n005Y。",
+        "数量 139\n\n 0000-0888。",
+    ),
+)
+async def test_qwen_does_not_invent_business_entities(text: str) -> None:
+    cfg: Final = _config(qwen_text_min_chars=1)
+    segment: Final = TextSegment("user", text, None, True)
+    with respx.mock as provider:
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply())
+        await DualCheckEngine(cfg, PiiDetector(cfg)).inspect_segments(
+            segments=(segment,), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+        )
+        assert not segment.spans
+
+
+@pytest.mark.asyncio
+async def test_short_onnx_fields_and_explicit_review_keep_their_own_checks() -> None:
+    cfg: Final = _config(qwen_text_min_chars=30)
+    short: Final = TextSegment("user", "name: Alexis Quinn", None, True)
+    long: Final = TextSegment("user", "name: Quality Assurance (department).", None, True)
+    with respx.mock as provider:
+        provider.post(_ONNX + "/analyze").respond(json=[])
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply())
+        await DualCheckEngine(cfg, PiiDetector(cfg)).inspect_segments(
+            segments=(short, long), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+        )
+        assert tuple(short.text[a:b] for a, b, _, _ in short.spans) == ("Alexis Quinn",)
+        assert not long.spans
+        reviewed: Final = DualCheckEngine(cfg, PiiDetector(cfg), classifier=LocalContextualSemanticClassifier())
+        await reviewed.inspect_segments(
+            segments=(long,), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+        )
+        assert tuple(long.text[a:b] for a, b, _, _ in long.spans) == ("Quality Assurance",)
+
+
+@pytest.mark.asyncio
+async def test_one_mailbox_can_have_multiple_original_layouts_and_restore_each() -> None:
+    cfg: Final = _config(qwen_text_min_chars=1, pii_replace_enable=True)
+    guard: Final = LocalPresidioGuardrail(config=cfg)
+    plain: Final = "queue@example.org"
+    wrapped: Final = "queue\n＠example.org"
+    source: Final = GenericGuardrailAPIInputs(texts=[f"{plain} / {wrapped} / {plain}"])
+    data: Final = {"metadata": {"turn_off_message_logging": True}}
+    with respx.mock as provider:
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(("EMAIL", plain)))
+        hidden: Final = await guard.apply_guardrail(source, data, "request")
+        assert "queue" not in hidden["texts"][0]
+        assert await guard.apply_guardrail(hidden, data, "response") == source
+
+
+@pytest.mark.asyncio
+async def test_explicit_exclusions_still_apply_to_qwen() -> None:
+    cfg: Final = replace(
+        _config(qwen_text_min_chars=1),
+        extra_zh_person_excluded_words=frozenset({"测试组"}),
+        extra_zh_address_excluded_words=frozenset({"展示中心"}),
+        extra_excluded_words=frozenset({"sample team"}),
+        detect_cn_id=False,
+    )
+    items: Final = (
+        ("PERSON", "测试组"),
+        ("ADDRESS", "展示中心"),
+        ("ORGANIZATION", "Sample Team"),
+        ("ID", "990000199203050199"),
+        ("PERSON", "姚知澜"),
+    )
+    text: Final = " / ".join(value for _, value in items)
+    segment: Final = TextSegment("user", text, None, True)
+    with respx.mock as provider:
+        provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(*items))
+        await DualCheckEngine(cfg, PiiDetector(cfg)).inspect_segments(
+            segments=(segment,), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+        )
+        assert tuple(text[a:b] for a, b, _, _ in segment.spans) == ("姚知澜",)
