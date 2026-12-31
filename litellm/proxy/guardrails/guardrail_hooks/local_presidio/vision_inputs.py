@@ -219,7 +219,7 @@ def prepare(
     constraints: RequestPrivacyConstraints,
     history: AnalysisCache | None,
 ) -> PreparedInputs | None:
-    from .privacy import vision_categories
+    from .privacy import SEMANTIC_ENTITIES, vision_categories
 
     vision: Final = cfg.attachment_vision
     if not vision:
@@ -236,6 +236,7 @@ def prepare(
         *(("STREET_ADDRESS",) if cfg.detect_address else ()),
     )
     categories: Final = vision_categories(kinds)
+    reviewed: Final = SEMANTIC_ENTITIES.intersection(categories.values())
 
     def check(text: str) -> tuple[SpanTuple, ...]:
         _, spans, _ = local.detect_pii_spans(text, use_local_cache=False)
@@ -247,7 +248,7 @@ def prepare(
                 == PolicyAction.PAUSE
             ):
                 raise HTTPException(403, "attachment_blocked")
-        return spans
+        return tuple(span for span in spans if span[2] not in reviewed)
 
     try:
         groups: Final = tuple(c.decode(cfg) for c in carriers)

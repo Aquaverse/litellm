@@ -1308,7 +1308,8 @@ class TextLLMAdapter:
         if model and sample is not text and any(text[r.start : r.end] != sample[r.start : r.end] for r in rows):
             raise DetectorExecutionError("Text entity crosses excluded data", detector="qwen_text")
         if analysis is not None:
-            analysis.record(rows)
+            # A successful empty response also covers its input, including on cache hits.
+            analysis.record(rows, qwen_ranges=intervals if isinstance(self.endpoint, AttachmentVision) else ())
         return rows
 
 

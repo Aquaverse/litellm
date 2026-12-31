@@ -174,14 +174,24 @@ _EMAIL_CONNECTOR: Final = re.compile(
     rf"(?:(?P<domain>(?<=[\w.%+-]){EMAIL_AT}{_EMAIL_DOMAIN})|(?<=[\dXx]))[ \t]*(?P<join>{_CONTACT_JOIN})"
     rf"(?={_ASCII_LOCAL}{EMAIL_AT}{_EMAIL_DOMAIN})"
 )
-_PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
+_TEAM_FIELD: Final = re.compile(
+    r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
+)
+_SEMANTIC_PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
     {
-        "EMAIL": re.compile(rf"(?P<local>[\w.%+-]{{1,64}}){EMAIL_AT}{_EMAIL_DOMAIN}"),
-        "PHONE": CN_MOBILE_RE,
         "PERSON": re.compile(
             r"(?:(?:姓名|联系人|收件人|负责人)[ \t]*[：:是为]|联系)[ \t]*"
             r"(?P<name>[\u4e00-\u9fff]{2,4}?)(?=先生|女士|老师|经理|确认|核实|处理|跟进|[，,。；;！？!?\s]|$)"
         ),
+        "ADDRESS": re.compile(rf"地址[ \t]*[：:][ \t]*(?P<address>(?:(?!{_NEXT_FIELD})[^\r\n，,；;。]){{3,100}})"),
+        "ORGANIZATION": _TEAM_FIELD,
+    }
+)
+SEMANTIC_ENTITIES: Final = frozenset(_ENTITIES[kind] for kind in _SEMANTIC_PATTERNS)
+_PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
+    {
+        "EMAIL": re.compile(rf"(?P<local>[\w.%+-]{{1,64}}){EMAIL_AT}{_EMAIL_DOMAIN}"),
+        "PHONE": CN_MOBILE_RE,
         "ID": re.compile(CN_ID_PATTERN.regex),
         "CARD": re.compile(
             rf"(?<!\d)(?P<quads>{_CARD_QUADS})"
@@ -189,7 +199,6 @@ _PATTERNS: Final[Mapping[Category, re.Pattern[str]]] = MappingProxyType(
             rf"|(?<!\d)\d{{6}}{_CARD_SEPARATOR}\d{{10}}{_CARD_SEPARATOR}\d{{1,3}}(?!\d)"
             r"|(?<!\d)\d{16,19}(?![\dXx])"
         ),
-        "ADDRESS": re.compile(rf"地址[ \t]*[：:][ \t]*(?P<address>(?:(?!{_NEXT_FIELD})[^\r\n，,；;。]){{3,100}})"),
         "IP": re.compile(
             rf"(?<![\d.])(?:10\.{_OCTET}|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.{_OCTET}){{2}}(?!\d|\.\d)"
         ),
@@ -336,6 +345,12 @@ class Match:
 
 
 @dataclass(frozen=True, slots=True)
+class _FieldDetection:
+    matches: tuple[Match, ...]
+    qwen_ranges: InputRanges
+
+
+@dataclass(frozen=True, slots=True)
 class Protection:
     texts: tuple[str, ...] = field(repr=False)
     hits: tuple[Hit, ...]
@@ -442,6 +457,10 @@ def _bounds(cat: Category, m: re.Match[str]) -> tuple[int, int] | None:
         if not value or _EMPTY_FIELD.fullmatch(value):
             return None
         return m.start("address"), m.start("address") + len(value)
+    if cat == "ORGANIZATION":
+        if not (_RECORD_STATUS.match(m.string, m.end()) or _TEAM_VALUE.match(m.string, m.end())):
+            return None
+        return m.span("team")
     return m.span()
 
 
@@ -535,16 +554,33 @@ def _pattern_matches(text: str, policy: Privacy, enabled: bool, ranges: InputRan
                 for left, right in _card_spans(text, start, end):
                     yield Match(left, right, cat, cat, action)
                 continue
-            if cat == "PERSON":
-                for left, right in find_labeled_chinese_name_ranges(text, start, end):
-                    yield Match(left, right, cat, cat, action)
             for match in pattern.finditer(text, start, end):
                 if bounds := _bounds(cat, match):
-                    if cat == "ADDRESS" and action == "block":
-                        for left, right in split_address_list(text, *bounds):
-                            yield Match(left, right, cat, cat, action)
-                    else:
-                        yield Match(*bounds, cat, cat, action)
+                    yield Match(*bounds, cat, cat, action)
+
+
+def _semantic_matches(text: str, category: Category, action: Action, ranges: InputRanges) -> Iterator[Match]:
+    pattern: Final = _SEMANTIC_PATTERNS[category]
+    if category == "ORGANIZATION":
+        for team in pattern.finditer(text):
+            if (bounds := _bounds(category, team)) and range_is_within_any(*bounds, ranges):
+                yield Match(*bounds, category, category, action)
+        return
+    for start, end in ranges:
+        if category == "PERSON":
+            for left, right in find_labeled_chinese_name_ranges(text, start, end):
+                yield Match(left, right, category, category, action)
+        for match in pattern.finditer(text, start, end):
+            bounds = _bounds(category, match)
+            if not bounds:
+                continue
+            if category == "ADDRESS" and action == "block":
+                for left, right in split_address_list(text, *bounds):
+                    yield Match(left, right, category, category, action)
+            else:
+                hit = Match(*bounds, category, category, action)
+                if not _storage_label(text, hit):
+                    yield hit
 
 
 # Only a structured workflow record qualifies for reversible protection. Keep the
@@ -604,7 +640,10 @@ def _matches(
             if rule.enabled:
                 for start, end in rule.matches(text):
                     yield Match(start, end, "TERM", rule.rule_id, "block")
-        yield from (m for m in _pattern_matches(text, policy, enabled, ranges) if not _storage_label(text, m))
+        yield from _pattern_matches(text, policy, enabled, ranges)
+        for category in _SEMANTIC_PATTERNS:
+            if policy.mode(category) == "block":
+                yield from _semantic_matches(text, category, "block", ((0, len(text)),))
         workflow: Final = _workflow_category(text, login_context)
         yield from _business_fields(text, policy, enabled, ranges, workflow)
         accounts: Final[frozenset[tuple[int, int]]] = (
@@ -838,7 +877,7 @@ def _analyze_fields(
     *,
     optional: bool,
     body_enabled: bool,
-) -> Mapping[str, tuple[Match, ...]]:
+) -> Mapping[str, _FieldDetection]:
     def texts(indexes: frozenset[int] | range, *, exclude: bool = False) -> Iterator[str]:
         for index, slices in enumerate(fields):
             if (index in indexes) != exclude:
@@ -886,7 +925,8 @@ def _analyze_fields(
             )
 
         analyses: Final = {text: analysis_for(text) for text in needed}
-        return _detect_fields(detector, needed, analyses)
+        detected: Final = _detect_fields(detector, needed, analyses)
+        return {text: _FieldDetection(items, analyses[text].qwen_ranges) for text, items in detected.items()}
     except DetectorExecutionError:
         raise HTTPException(503, "privacy_detector_unavailable") from None
 
@@ -923,10 +963,6 @@ _RECORD_FIELD: Final = re.compile(rf"(?:^|[\n,，;；。]){_RECORD_LABEL}\Z")
 _RECORD_LINE: Final = re.compile(rf"{_RECORD_LABEL}{_SHORT_CODE.pattern}(?=[\r\n]|$)")
 _RECORD_END: Final = re.compile(r"(?:$|[\r\n,，;；。]|[ \t]{1,8}(?:仓位|库位|货位|联系人)[ \t:：])")
 _RECORD_STATUS: Final = re.compile(rf"[ \t]+{WORKFLOW_STATUS}")
-_TEAM_FIELD: Final = re.compile(
-    r"(?:^|[\n,，、;；:：|])[ \t]{0,8}(?P<team>[\u4e00-\u9fff]{2,30}(?:组|团队|部门))(?=[\s,，、;；。|]|$)"
-)
-
 
 _BARE_WORKFLOW: Final = re.compile(rf"(?<![A-Za-z0-9_-]){_WORKFLOW_ID.pattern}(?={_RECORD_STATUS.pattern})")
 _TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
@@ -935,24 +971,15 @@ _TEAM_VALUE: Final = re.compile(rf"[ \t]+{_RECORD_QUANTITY}")
 def _business_fields(
     text: str, policy: Privacy, enabled: bool, ranges: InputRanges, category: Category | None
 ) -> Iterator[Match]:
-    if not enabled and "block" not in (policy.mode("TERM"), policy.mode("ORGANIZATION"), policy.mode("ACCOUNT")):
+    if category is None:
         return
-    if category is not None:
-        action: Final = policy.mode(category)
-        if action != "off":
-            for record in _BARE_WORKFLOW.finditer(text):
-                if action == "block" or (enabled and range_is_within_any(*record.span(), ranges)):
-                    rule = "BUSINESS_ACCOUNT" if category == "TERM" else "ACCOUNT"
-                    yield Match(*record.span(), category, rule, action)
-    mode: Final = policy.mode("ORGANIZATION")
-    if mode == "off" or (not enabled and mode != "block"):
+    action: Final = policy.mode(category)
+    if action == "off" or not (enabled or action == "block"):
         return
-    for team in _TEAM_FIELD.finditer(text):
-        start, end = team.span("team")
-        if not (_RECORD_STATUS.match(text, end) or _TEAM_VALUE.match(text, end)):
-            continue
-        if mode == "block" or range_is_within_any(start, end, ranges):
-            yield Match(start, end, "ORGANIZATION", "ORGANIZATION", mode)
+    rule: Final = "BUSINESS_ACCOUNT" if category == "TERM" else "ACCOUNT"
+    for record in _BARE_WORKFLOW.finditer(text):
+        if action == "block" or range_is_within_any(*record.span(), ranges):
+            yield Match(*record.span(), category, rule, action)
 
 
 def _storage_label(text: str, item: Match) -> bool:
@@ -1006,7 +1033,7 @@ def _trim_address_at_record(text: str, item: Match) -> Match:
     return Match(item.start, boundary, item.category, item.rule, item.action, preferred=True)
 
 
-def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None:
+def _organization_field(text: str, item: Match, policy: Privacy, reviewed: InputRanges) -> Match | None:
     if item.category != "ORGANIZATION" or item.action != "replace":
         return item
     before: Final = text[max(0, item.start - 16) : item.start].rstrip(" \t:：")
@@ -1018,6 +1045,8 @@ def _organization_field(text: str, item: Match, policy: Privacy) -> Match | None
         action: Final = policy.mode("TERM")
         if action != "off" and not has_login_context(before):
             return Match(item.start, item.end, "TERM", "BUSINESS_ACCOUNT", action)
+    if range_is_within_any(item.start, item.end, reviewed):
+        return item
     for field_match in _TEAM_FIELD.finditer(text, max(0, item.start - 41), min(len(text), item.end + 33)):
         left, right = field_match.span("team")
         if left <= item.start and item.end <= right:
@@ -1030,11 +1059,13 @@ def _operational_role(text: str, item: Match) -> bool:
     return candidate and item.action == "replace" and is_generic_unit(text, item.start, item.end)
 
 
-def _field_matches(text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None) -> Iterator[Match]:
+def _field_matches(
+    text: str, extra: Iterable[Match], policy: Privacy, ranges: InputRanges | None, reviewed_orgs: InputRanges
+) -> Iterator[Match]:
     for item in extra:
         if _operational_role(text, item):
             continue
-        candidate = _organization_field(text, item, policy)
+        candidate = _organization_field(text, item, policy, reviewed_orgs)
         if candidate is None or _short_record_code(text, candidate):
             continue
         if ranges is not None and not range_is_within_any(candidate.start, candidate.end, ranges):
@@ -1275,6 +1306,40 @@ def _document_credentials(text: str, ranges: InputRanges) -> tuple[DetectedEntit
     return tuple(dict.fromkeys(detected()))
 
 
+def _qwen_coverage(
+    fields: tuple[tuple[int, str], ...], cache: Mapping[str, _FieldDetection], cfg: LocalPresidioConfig
+) -> Mapping[Category, InputRanges]:
+    def absolute_ranges() -> Iterator[tuple[int, int]]:
+        for offset, value in fields:
+            for start, end in cache[value].qwen_ranges:
+                yield offset + start, offset + end
+
+    intervals: Final = tuple(absolute_ranges())
+    if not intervals:
+        return {}
+    return {
+        category: intervals
+        for category in _SEMANTIC_PATTERNS
+        if (cfg.detect_address if category == "ADDRESS" else _ENTITIES[category] in cfg.entities)
+    }
+
+
+def _unreviewed_matches(
+    text: str, policy: Privacy, ranges: InputRanges, covered: Mapping[Category, InputRanges]
+) -> Iterator[Match]:
+    for category in _SEMANTIC_PATTERNS:
+        action = policy.mode(category)
+        if action in ("off", "block"):
+            continue
+        reviewed = covered.get(category, ())
+        if reviewed and all(range_is_within_any(start, end, reviewed) for start, end in ranges):
+            continue
+        # A match straddling a hidden region still needs local protection.
+        for item in _semantic_matches(text, category, action, ranges):
+            if not range_is_within_any(item.start, item.end, reviewed):
+                yield item
+
+
 class PageTextChanged(Exception):
     """Local high-resolution retry changed the field text, invalidating its earlier offsets."""
 
@@ -1283,11 +1348,11 @@ def _inspect_fields(
     context: ScanContext,
     parts: tuple[tuple[Source, str], ...],
     has_text: bool,
-    analyze: Callable[[], Mapping[str, tuple[Match, ...]]],
-) -> tuple[Mapping[int, tuple[SpanTuple, ...]], Mapping[str, tuple[Match, ...]]]:
+    analyze: Callable[[], Mapping[str, _FieldDetection]],
+) -> tuple[Mapping[int, tuple[SpanTuple, ...]], Mapping[str, _FieldDetection]]:
     pending: Final = context.pending_pages
     if pending is None:
-        return {}, analyze()
+        return {}, analyze() if has_text else {}
 
     def classify() -> Mapping[int, tuple[SpanTuple, ...]]:
         pages: Final = dict(zip(context.ocr_fields, pending.classified, strict=True))
@@ -1384,9 +1449,6 @@ def _scan_fields(
         for i, (text, enabled, windows) in enumerate(keys)
         if i in model_ranges and (blocking or (enabled and windows != model_ranges[i])) and text.strip()
     }
-    pending: Final = context.pending_pages
-    if not any(fields) and not local_samples and not pending:
-        return local
     local_hits: Final = {
         text: _detected(text, _sample(text, secrets.get(text, ())), detector, OnnxAnalysis(cached=()))
         for text in dict.fromkeys(local_samples.values())
@@ -1402,12 +1464,14 @@ def _scan_fields(
         ),
     )
 
-    def detected(index: int) -> Iterator[Match]:
+    def detected(index: int, covered: Mapping[Category, InputRanges]) -> Iterator[Match]:
         if index in local_samples:
             for hit in local_hits[local_samples[index]]:
-                yield Match(hit.start, hit.end, hit.category, hit.rule, policy.mode(hit.category))
+                action = policy.mode(hit.category)
+                if action == "block" or not range_is_within_any(hit.start, hit.end, covered.get(hit.category, ())):
+                    yield Match(hit.start, hit.end, hit.category, hit.rule, action)
         for offset, text in fields[index]:
-            for item in cache[text]:
+            for item in cache[text].matches:
                 yield Match(
                     offset + item.start,
                     offset + item.end,
@@ -1417,15 +1481,22 @@ def _scan_fields(
                     preferred=item.preferred,
                 )
 
-    def scan(index: int, src: Source, baseline: tuple[Match, ...]) -> tuple[Match, ...]:
-        enabled: Final = policy.enabled(src, prefs)
+    def scan(index: int, src: Source, preflight: tuple[Match, ...]) -> tuple[Match, ...]:
+        text, enabled, windows = keys[index]
+        # Visual placeholders also mark filenames, which have no page classification.
+        covered: Final[Mapping[Category, InputRanges]] = (
+            dict.fromkeys(_SEMANTIC_PATTERNS, ((0, len(text)),))
+            if index in context.ocr_fields and index in context.visual
+            else _qwen_coverage(fields[index], cache, detector.config)
+        )
+        fallback: Final = _unreviewed_matches(text, policy, windows, covered) if enabled else ()
+        baseline: Final = (*preflight, *fallback)
         contacts: Final = {m.start: m for m in baseline if m.category in _CONTACT_TYPES}
         ends: Final = frozenset(m.end for m in contacts.values())
-        text: Final = parts[index][1]
 
         extra: Final = (
             m
-            for m in detected(index)
+            for m in detected(index, covered)
             if (m.category in active or m.category in _MASK_ONLY)
             and policy.mode(m.category) != "off"
             and (enabled or m.action == "block")
@@ -1446,7 +1517,7 @@ def _scan_fields(
                 and policy.mode(m.category) == "replace"
             )
         )
-        resolved: Final = _field_matches(text, extra, policy, ranges.get(index))
+        resolved: Final = _field_matches(text, extra, policy, ranges.get(index), covered.get("ORGANIZATION", ()))
         return tuple(dict.fromkeys(_address_matches(text, (*baseline, *resolved))))
 
     return tuple(

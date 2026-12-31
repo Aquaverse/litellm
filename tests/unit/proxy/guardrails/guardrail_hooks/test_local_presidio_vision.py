@@ -140,6 +140,22 @@ def test_managed_image_preserves_masked_mobile_but_replaces_clear_number(masked:
     assert result.texts == (f"{masked}\n{entry['surrogate']}",)
 
 
+def test_only_classified_pages_use_qwen_semantic_boundaries() -> None:
+    label: Final = "请联系李强复核。"
+    role: Final = "请联系财务复核。"
+    context: Final = ScanContext(
+        ocr_fields=range(1, 3),
+        visual={0: (), 1: ((3, 5, "PERSON", 1.0),), 2: ()},
+    )
+    result: Final = protect(
+        (("attachment", "联系人：王芳。"), ("attachment", label), ("attachment", role)),
+        Privacy(scope="all", rules={"PERSON": "mask"}),
+        Preferences(),
+        context=context,
+    )
+    assert result.texts == ("联系人：[REDACTED]。", "请联系[REDACTED]复核。", role)
+
+
 def test_visual_email_preserves_chinese_text_outside_the_mailbox() -> None:
     email: Final = "alex@example.org"
     text: Final = f"请转告{email}"
@@ -419,8 +435,8 @@ def _pdf() -> str:
     return "data:application/pdf;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def _reply(value: str = _NUMBER, reason: str = "stop") -> httpx.Response:
-    payload: Final = {"entities": [{"value": value, "category": "PHONE"}]}
+def _reply(value: str = _NUMBER, reason: str = "stop", *, category: str = "PHONE") -> httpx.Response:
+    payload: Final = {"entities": [{"value": value, "category": category}]}
     return httpx.Response(
         200,
         json={
@@ -1928,6 +1944,57 @@ def test_ocr_label_keeps_ambiguous_or_literal_account_values_masked(suffix: str)
     )
     expected: Final = "account： [REDACTED]"
     assert result.texts == (expected, "account： account：[REDACTED]" if suffix == "account：sample" else expected)
+
+
+def test_visual_name_next_to_label_uses_one_provider_call_and_preserves_the_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("rapidocr_onnxruntime")
+    path: Final = find_font_path(True)
+    if not path:
+        pytest.skip("The OCR integration suite needs a CJK font")
+    image: Final = Image.new("RGB", (1040, 180), "white")
+    ImageDraw.Draw(image).text((44, 44), "复核人：王芳", font=ImageFont.truetype(path, 54), fill="black")
+    monkeypatch.setattr(litellm, "callbacks", [_multimodal_guard()])
+    picture: Final = {"type": "image_url", "image_url": {"url": image_url(encode(image))}}
+    data: Final = {"model": "demo", "messages": [{"role": "user", "content": [picture]}]}
+    with respx.mock as provider:
+        route: Final = provider.post(_URL + "/chat/completions").mock(return_value=_reply("王芳", category="PERSON"))
+        result: Final = _checked(data, Privacy(scope="attachments", rules={"PERSON": "mask"}))
+        assert route.call_count == 1
+        assert not result.protected.restore
+    url: Final = result.messages[0].model_dump()["content"][0]["image_url"]["url"]
+    output: Final = base64.b64decode(url.split(",")[1])
+    readback: Final = recognize(output, time.monotonic() + 10)
+    assert "复核人" in readback.text and "王芳" not in readback.text
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_redrawing_a_name_preserves_adjacent_han_characters(compressed: bool) -> None:
+    pytest.importorskip("rapidocr_onnxruntime")
+    path: Final = find_font_path(True)
+    if not path:
+        pytest.skip("The OCR integration suite needs a CJK font")
+    source: Final = Image.new("RGB", (1040, 180), "white")
+    font: Final = ImageFont.truetype(path, 54)
+    draw: Final = ImageDraw.Draw(source)
+    text: Final = "请联系李强复核。"
+    draw.text((44, 44), text, font=font, fill="black")
+    data: Final = io.BytesIO()
+    source.save(data, format="JPEG" if compressed else "PNG", quality=70)
+    png: Final = vision_pixels.normalize(data.getvalue())
+    deadline: Final = time.monotonic() + 30
+    scan: Final = recognize(png, deadline)
+    start: Final = scan.text.index("李强")
+    result: Final = vision_pixels.redraw(png, scan, ((start, start + 2, "[REDACTED]"),), "", deadline)
+    left: Final = 44 + round(draw.textlength("请联系", font=font))
+    right: Final = 44 + round(draw.textlength("请联系李强", font=font))
+    margin: Final = 4 if compressed else 0
+    with Image.open(io.BytesIO(png)) as original, Image.open(io.BytesIO(result)) as output:
+        for box in ((0, 0, left - margin, source.height), (right + margin, 0, source.width, source.height)):
+            assert output.crop(box).tobytes() == original.crop(box).tobytes()
+        erased: Final = output.crop((left + margin, 0, right - margin, source.height))
+        assert erased.getextrema() == ((255, 255),) * 3
 
 
 def test_cjk_image_label_stays_visible_beside_a_narrow_value() -> None:

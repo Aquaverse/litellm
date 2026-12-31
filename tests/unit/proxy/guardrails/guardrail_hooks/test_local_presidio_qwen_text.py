@@ -640,3 +640,116 @@ async def test_explicit_exclusions_still_apply_to_qwen() -> None:
             segments=(segment,), payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
         )
         assert tuple(text[a:b] for a, b, _, _ in segment.spans) == ("姚知澜",)
+
+
+@pytest.mark.parametrize(
+    ("text", "category", "value"),
+    [
+        ("请联系李强复核。", "PERSON", "李强"),
+        ("请联系王芳审核，数量为 82 件。", "PERSON", "王芳"),
+        ("地址：星云路18号请复核。", "ADDRESS", "星云路18号"),
+        ("星云测试公司业务组 待处理", "ORGANIZATION", "星云测试公司"),
+    ],
+)
+def test_managed_qwen_keeps_semantic_boundaries_on_replay(text: str, category: str, value: str) -> None:
+    detector: Final = PiiDetector(_config(qwen_text_min_chars=1))
+    context: Final = ScanContext(session=ManagedSession("semantic", DualCache()))
+    with respx.mock as provider:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(return_value=_reply((category, value)))
+        for _ in range(2):
+            result = protect((("body", text),), _POLICY, Preferences(), detector=detector, context=context)
+            assert tuple(result.restore.values()) == (value,)
+            assert result.texts == (text.replace(value, next(iter(result.restore))),)
+            assert TextRestorer(result.restore).restore(result.texts[0]) == text
+        assert route.call_count == 1
+
+
+def test_empty_qwen_result_keeps_business_text_and_still_protects_structured_contacts() -> None:
+    text: Final = "请联系财务复核。\n业务部门 待处理\n地址：待审核。\n邮箱：ops @ example.org"
+    context: Final = ScanContext(session=ManagedSession("empty", DualCache()))
+    detector: Final = PiiDetector(_config(qwen_text_min_chars=1))
+    with respx.mock as provider:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(return_value=_reply())
+        for _ in range(2):
+            result = protect((("attachment", text),), _POLICY, Preferences(), detector=detector, context=context)
+            assert tuple(text[a:b] for a, b, _ in result.edits[0]) == ("ops @ example.org",)
+            assert "ops" not in result.texts[0]
+        assert route.call_count == 1
+
+
+def test_qwen_owns_only_analyzed_ranges_even_with_identical_local_text() -> None:
+    local: Final = "联系人：王芳。\n"
+    review: Final = "请联系李强复核。"
+    text: Final = local + review
+    context: Final = ScanContext(input_ranges={0: ((len(local), len(text)),)}, local_fields=frozenset({1}))
+    policy: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    with respx.mock as provider:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(("PERSON", "李强")))
+        result: Final = protect(
+            (("body", text), ("body", review)),
+            policy,
+            Preferences(),
+            detector=PiiDetector(_config(qwen_text_min_chars=1)),
+            context=context,
+        )
+        assert result.texts == ("联系人：[REDACTED]。\n请联系[REDACTED]复核。", "请联系[REDACTED]。")
+        assert [json.loads(call.request.content)["messages"][-1]["content"] for call in route.calls] == [review]
+
+
+@pytest.mark.parametrize(
+    ("text", "rule"),
+    [("联系人：李强。", "PERSON"), ("地址：星云路18号。", "ADDRESS"), ("星云测试组 待处理", "ORGANIZATION")],
+)
+def test_mandatory_semantic_block_precedes_any_external_call(text: str, rule: str) -> None:
+    policy: Final = Privacy.model_validate({"scope": "all", "rules": {rule: "block"}})
+    with respx.mock as provider:
+        result: Final = protect(
+            (("body", text),), policy, Preferences(), detector=PiiDetector(_config(qwen_text_min_chars=1))
+        )
+        assert result.blocked
+        assert not provider.calls
+
+
+@pytest.mark.parametrize("route", ["restricted", "short", "unrequested", "other-llm"])
+def test_fields_not_reviewed_by_qwen_keep_local_name_protection(route: str) -> None:
+    text: Final = "联系人：王芳。"
+    cfg: Final = _config(qwen_text_min_chars=50 if route == "short" else 1)
+    options: Final = (
+        _config(qwen_text_enabled=False, text_llm=_external(min_chars=1))
+        if route == "other-llm"
+        else replace(cfg, entities=("EMAIL_ADDRESS",)) if route == "unrequested" else cfg
+    )
+    with respx.mock as provider:
+        if route == "unrequested":
+            provider.post(_QWEN + "/chat/completions").mock(return_value=_reply())
+        elif route == "other-llm":
+            provider.post(_LLM + "/chat/completions").mock(return_value=_reply(model=_MODEL))
+        else:
+            provider.post(_ONNX + "/analyze").respond(json=[])
+        result: Final = protect(
+            (("body", text),),
+            _POLICY,
+            Preferences(),
+            detector=PiiDetector(options),
+            metadata={"no_retention": route == "restricted"},
+        )
+        assert tuple(result.restore.values()) == ("王芳",)
+        assert "王芳" not in result.texts[0]
+
+
+def test_qwen_hidden_catalog_text_retains_local_protection() -> None:
+    hidden: Final = "联系人：王芳。"
+    text: Final = (
+        f"<available_skills><skill><name>demo</name><description>{hidden}</description>"
+        "<location>demo/SKILL.md</location></skill></available_skills>\n请联系李强复核。"
+    )
+    policy: Final = Privacy(scope="all", rules={"PERSON": "mask"})
+    with respx.mock as provider:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(return_value=_reply(("PERSON", "李强")))
+        result: Final = protect(
+            (("body", text),), policy, Preferences(), detector=PiiDetector(_config(qwen_text_min_chars=1))
+        )
+        assert json.loads(route.calls[0].request.content)["messages"][-1]["content"] == text.replace(
+            hidden, " " * len(hidden)
+        )
+        assert result.texts == (text.replace("王芳", "[REDACTED]").replace("李强", "[REDACTED]"),)

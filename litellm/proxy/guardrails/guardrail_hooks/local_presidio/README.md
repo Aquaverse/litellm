@@ -101,6 +101,14 @@ When text routing is enabled and `DATE_OF_BIRTH` is selected, a local rule also 
 birth dates in Chinese and year-first numeric formats, even when the request cannot use Qwen.
 Credentials and excluded content are hidden before the request. Qwen returns verbatim values for local alignment,
 rule checks, and replacement. A timeout, truncated reply, or unaligned result fails the analysis.
+
+For each successfully analyzed text range or image page, Qwen determines the person, organization, and
+address spans for the categories it reviewed. An empty result also counts as reviewed. Local patterns cannot
+widen a returned name into a following verb or supply a missing name in that range. Signed cache hits use
+the same rules. Unsent text and categories outside the model request keep their existing local checks.
+Mandatory blocks, enterprise keywords, credential isolation, and structured contact checks still apply.
+Image redaction also requires aligned OCR boxes and verified output. Ambiguous regions stop the request.
+
 Set `qwen_text_enabled` to false and reload the proxy to restore ONNX routing.
 
 ### Scheduling and timing

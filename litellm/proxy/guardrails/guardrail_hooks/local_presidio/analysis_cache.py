@@ -49,6 +49,7 @@ class OnnxAnalysis:
     window_scope: AnalysisCache | None = None
     prefetched: tuple[str, tuple[DetectedEntity, ...]] | None = None
     supplements: tuple[DetectedEntity, ...] = ()
+    qwen_ranges: tuple[tuple[int, int], ...] = ()
 
     @property
     def pending(self) -> bool:
@@ -59,8 +60,9 @@ class OnnxAnalysis:
         rows: Final = self.cached if self.cached is not None else self.completed or ()
         return {(row.start, row.end, row.entity_type): row for row in (*rows, *self.supplements)}
 
-    def record(self, entities: tuple[DetectedEntity, ...]) -> None:
+    def record(self, entities: tuple[DetectedEntity, ...], *, qwen_ranges: tuple[tuple[int, int], ...] = ()) -> None:
         self.completed = entities
+        self.qwen_ranges = qwen_ranges
 
 
 class AnalysisCache:
@@ -120,7 +122,7 @@ class AnalysisCache:
         # Bind offsets to both the pixels sent to the model and the exact local OCR transcript.
         payload: Final = json.dumps(
             (
-                "vision:v1",
+                "vision:v2",
                 endpoint.base_url,
                 endpoint.endpoint_scope,
                 endpoint.model,

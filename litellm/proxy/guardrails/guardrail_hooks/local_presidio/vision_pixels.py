@@ -12,6 +12,7 @@ import statistics
 import threading
 import time
 import unicodedata
+from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from itertools import chain, groupby
+from itertools import chain, groupby, pairwise
 from queue import Empty, LifoQueue
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, TypeVar
 
@@ -31,6 +32,7 @@ from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from .config import RAPIDOCR_WORKERS
 from .image_redactor import find_font_path
 from .models import ReplacementEdit
+from .person_rules import CJK_CHAR_RE
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -40,6 +42,7 @@ Quad: TypeAlias = tuple[Point, Point, Point, Point]
 Row: TypeAlias = tuple[Quad, str, float, tuple[Quad, ...], tuple[str, ...], tuple[float, ...]]
 Rect: TypeAlias = tuple[int, int, int, int]
 _ROWS: Final = TypeAdapter(tuple[Row, ...])
+_JPEG_NOISE_FLOOR: Final = tuple(0 if value <= 20 else 255 for value in range(256)) * 3
 # Each engine has two intra-op threads and mutable detector state. Lease it to one caller at a time.
 _QUEUE: Final = threading.BoundedSemaphore(8)
 _SLOTS: Final = LifoQueue[int](maxsize=RAPIDOCR_WORKERS)
@@ -297,6 +300,38 @@ def deskew(png: bytes, scan: Scan) -> bytes:
         return encode(im.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor="white"))
 
 
+def reread_overlapping_label(png: bytes, scan: Scan, starts: frozenset[int], deadline: float) -> Scan | None:
+    from PIL import Image, ImageOps
+
+    # OCR can count the first character of a value again at the end of the label's box.
+    def overlaps(label: Glyph, value: Glyph) -> bool:
+        if label.line == value.line or value.offset not in starts:
+            return False
+        xs, ys = zip(*value.quad, strict=True)
+        return _inside(label, (math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))))
+
+    duplicate: Final = next((a.offset for a, b in pairwise(scan.glyphs) if overlaps(a, b)), None)
+    if duplicate is None:
+        return None
+    margin: Final = 32
+    with Image.open(io.BytesIO(png)) as image:
+        width, height = image.size
+        if (width + margin * 2) * (height + margin * 2) > 12_000_000:
+            return None
+        padded: Final = recognize(encode(ImageOps.expand(image, margin, fill="white")), deadline)
+    if compact(padded.text) != compact(scan.text[:duplicate] + scan.text[duplicate + 1 :]):
+        return None
+
+    def translate(glyph: Glyph) -> Glyph:
+        points: Final = tuple((x - margin, y - margin) for x, y in glyph.quad)
+        if any(not (0 <= x <= width and 0 <= y <= height) for x, y in points):
+            raise HTTPException(422, "invalid_character_boxes")
+        a, b, c, d = points
+        return Glyph(glyph.offset, glyph.line, (a, b, c, d), glyph.confidence)
+
+    return Scan(padded.text, tuple(translate(glyph) for glyph in padded.glyphs))
+
+
 def _rect(group: tuple[Glyph, ...], size: tuple[int, int], extra: int) -> Rect:
     points: Final = tuple(chain.from_iterable(glyph.quad for glyph in group))
     xs: Final = tuple(x for x, _ in points)
@@ -308,6 +343,48 @@ def _rect(group: tuple[Glyph, ...], size: tuple[int, int], extra: int) -> Rect:
     if right - left <= pad * 2 or bottom - top <= pad * 2:
         raise HTTPException(422, "invalid_character_boxes")
     return left, top, right, bottom
+
+
+def _text_rect(image: Image.Image, scan: Scan, glyphs: tuple[Glyph, ...], extra: int) -> Rect:
+    from PIL import ImageChops
+
+    left, top, right, bottom = _rect(glyphs, image.size, extra)
+
+    def boundary(glyph: Glyph, step: int, padded: int) -> int:
+        adjacent: Final = glyph.offset + step
+        if not 0 <= adjacent < len(scan.text) or not CJK_CHAR_RE.match(scan.text, adjacent):
+            return padded
+        if not CJK_CHAR_RE.match(scan.text, glyph.offset):
+            return padded
+        index: Final = bisect_left(scan.glyphs, adjacent, key=lambda g: g.offset)
+        if index == len(scan.glyphs) or scan.glyphs[index].offset != adjacent:
+            raise HTTPException(422, "incomplete_character_boxes")
+        # OCR bounds are approximate. Snap only to a blank column close to the shared edge.
+        xs: Final = tuple(x for x, _ in glyph.quad)
+        other: Final = tuple(x for x, _ in scan.glyphs[index].quad)
+        edge: Final = round((min(xs) + max(other) if step < 0 else max(xs) + min(other)) / 2)
+        if (edge - padded) * step >= 0:
+            return padded
+        radius: Final = max(1, round((max(xs) - min(xs)) / 8))
+        start, stop = max(left, edge - radius), min(right, edge + radius)
+        if start >= stop:
+            raise HTTPException(422, "invalid_character_boxes")
+        strip: Final = image.crop((start, top, stop + 1, bottom + 1))
+        background: Final = strip.crop((0, 0, strip.width, 1)).resize(strip.size)
+        contrast: Final = ImageChops.difference(strip, background)
+        exact: Final = contrast.getprojection()[0]
+        # JPEG ringing can leave small channel differences across every background column.
+        ink: Final = contrast.point(_JPEG_NOISE_FLOOR).getprojection()[0] if all(exact) else exact
+        gaps: Final = (start + pos for pos, filled in enumerate(ink) if not filled)
+        gap: Final = min(gaps, key=lambda x: abs(x - edge), default=None)
+        if gap is None:
+            raise HTTPException(422, "attachment_region_conflict")
+        return gap
+
+    first, last = boundary(glyphs[0], -1, left), boundary(glyphs[-1], 1, right)
+    if first >= last:
+        raise HTTPException(422, "invalid_character_boxes")
+    return first, top, last, bottom
 
 
 def _inside(glyph: Glyph, rect: Rect) -> bool:
@@ -358,7 +435,7 @@ def redraw(
                 if not selected or len(selected) != len(compact(scan.text[start:end])):
                     raise HTTPException(422, "incomplete_character_boxes")
                 regions = tuple(
-                    _rect(tuple(group), image.size, extra) for _, group in groupby(selected, key=lambda g: g.line)
+                    _text_rect(image, scan, tuple(group), extra) for _, group in groupby(selected, key=lambda g: g.line)
                 )
                 for rect in regions:
                     if any(_inside(g, rect) for g in scan.glyphs if not start <= g.offset < end):
