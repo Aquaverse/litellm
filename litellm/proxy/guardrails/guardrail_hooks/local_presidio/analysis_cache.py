@@ -112,6 +112,10 @@ class AnalysisCache:
         )
         return "local_presidio:llm:v1:" + hmac.digest(self._key, payload, "sha256").hex()
 
+    @property
+    def vision_ttl(self) -> int:
+        return self._ttl if self.join_scope else 0
+
     def vision_key(self, png: bytes, text: str, endpoint: AttachmentVision, categories: Mapping[str, str]) -> str:
         # Bind offsets to both the pixels sent to the model and the exact local OCR transcript.
         payload: Final = json.dumps(

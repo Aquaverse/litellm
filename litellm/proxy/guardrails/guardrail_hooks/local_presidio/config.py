@@ -134,6 +134,10 @@ def _resolve_env_ref(value: str) -> str:
     return trimmed
 
 
+# Independent model instances are leased per process. Each uses two ONNX intra-op threads.
+RAPIDOCR_WORKERS: Final = min(3, max(1, (os.cpu_count() or 1) // 2), _env_int("PII_RAPIDOCR_WORKERS", 3, 1))
+
+
 class RapidOptions(BaseModel, frozen=True, extra="forbid"):
     intra_op_num_threads: Literal[2] = 2
     inter_op_num_threads: Literal[1] = 1

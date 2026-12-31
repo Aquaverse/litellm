@@ -38,7 +38,18 @@ from .qwen_text import DetectorResult
 from .recipient_policy import RequestPrivacyConstraints
 from .recognizers import find_execution_secrets, iter_execution_secret_candidates
 from .tiered_policy import EffectiveRequestPolicy
-from .vision_pixels import Scan, compact, deskew, encode, normalize, recognize, redraw, remaining
+from .vision_pixels import (
+    PixelScope,
+    Scan,
+    compact,
+    deskew,
+    encode,
+    normalize,
+    pixel_jobs,
+    recognize,
+    redraw,
+    remaining,
+)
 
 LocalCheck: TypeAlias = Callable[[str], tuple[SpanTuple, ...]]
 
@@ -306,21 +317,51 @@ class Page:
     spans: tuple[SpanTuple, ...]
     deadline: float
     original: bytes | None = None
+    scope: PixelScope | None = None
 
     def render(self, edits: tuple[ReplacementEdit, ...], font: str) -> bytes:
         try:
-            with capture_rejection(self.original or self.png):
-                result: Final = redraw(self.png, self.scan, edits, font, self.deadline)
+            return redraw(self.png, self.scan, edits, font, self.deadline, self.scope)
         except HTTPException:
             raise
         except (ImportError, ValueError, OSError, RuntimeError, OverflowError, IndexError, KeyError, TypeError):
             raise HTTPException(503, "attachment_redraw_failed") from None
-        capture_image(self.original or self.png, result, redacted=bool(edits))
-        return result
 
 
-def _scan(png: bytes, check: LocalCheck, deadline: float, record: RecordCredential | None = None) -> Page:
-    scan: Final = recognize(png, deadline)
+_RenderKey: TypeAlias = tuple[int, tuple[ReplacementEdit, ...]]
+
+
+def render_pages(
+    pages: tuple[Page, ...], edits: tuple[tuple[ReplacementEdit, ...], ...], font: str
+) -> tuple[bytes, ...]:
+    """Render once per distinct page and edit plan, preserving every occurrence for the audit."""
+    sources: Final = {id(page): page for page in pages}
+    keys: Final = tuple((id(page), changes) for page, changes in zip(pages, edits, strict=True))
+
+    def render(key: _RenderKey) -> bytes:
+        return sources[key[0]].render(key[1], font)
+
+    results: Final[dict[_RenderKey, bytes]] = {}  # mutable-ok: request-local verified outputs
+    with pixel_jobs(keys, render) as tasks:
+        for key, task in tasks.items():
+            page = sources[key[0]]
+            with capture_rejection(page.original or page.png):
+                results[key] = task()
+                remaining(page.deadline)
+    for page, key in zip(pages, keys, strict=True):
+        capture_image(page.original or page.png, results[key], redacted=bool(key[1]))
+    return tuple(results[key] for key in keys)
+
+
+def _scan(
+    png: bytes,
+    check: LocalCheck,
+    deadline: float,
+    record: RecordCredential | None = None,
+    *,
+    initial: Scan | None = None,
+) -> Page:
+    scan: Final = initial or recognize(png, deadline)
     _check_credentials(scan.text, record)
     spans: Final = check(scan.text)
     aligned: Final = deskew(png, scan)
@@ -515,22 +556,29 @@ def prepare_pages(
                 _check_credentials(layer, record, method="attachment_text")
                 check(layer)
 
-        seen: Final[dict[bytes, Page]] = {}  # mutable-ok: discard page bytes after this request
-
-        def read(raw: bytes) -> Page:
-            png: Final = normalize(raw)
-            if png not in seen:
-                with capture_rejection(png):
-                    seen[png] = _scan(png, check, deadline, record)
-            return seen[png]
-
-        scans: Final = (
-            scan_readable((raw for raw, _ in inputs), read)
-            if before_classify
-            else tuple(read(raw) for raw, _ in inputs)
+        originals: Final = tuple(raw for raw, _ in inputs)
+        normalized: Final = {raw: normalize(raw) for raw in dict.fromkeys(originals)}
+        unique: Final = tuple(dict.fromkeys(normalized.values()))
+        scopes: Final[Mapping[bytes, PixelScope]] = (
+            {png: PixelScope(history.vision_key(png, "", cfg, categories), history.vision_ttl) for png in unique}
+            if history and history.vision_ttl
+            else {}
         )
+
+        def inspect(png: bytes) -> Scan:
+            return recognize(png, deadline, scopes[png]) if png in scopes else recognize(png, deadline)
+
+        with pixel_jobs(unique, inspect) as tasks:
+
+            def read(png: bytes) -> Page:
+                with capture_rejection(png):
+                    page: Final = _scan(png, check, deadline, record, initial=tasks[png]())
+                    return replace(page, scope=scopes[png]) if png in scopes and page.png is png else page
+
+            scans: Final = scan_readable(unique, read) if before_classify else tuple(map(read, unique))
         verify()
-        pages: Final = require_readable(scans)
+        by_png: Final = dict(zip(unique, require_readable(scans), strict=True))
+        pages: Final = tuple(by_png[normalized[raw]] for raw in originals)
 
         def check_retry(text: str) -> tuple[SpanTuple, ...]:
             spans: Final = check(text)

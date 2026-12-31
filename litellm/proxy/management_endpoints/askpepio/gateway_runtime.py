@@ -33,6 +33,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio import response as 
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import (
     check_target,
     image_url,
+    render_pages,
     require_readable,
     scan_readable,
 )
@@ -642,15 +643,14 @@ def _check(
         return _Checked(protected, messages, tools)
     pages: Final = pending.classified if pending else initial
     scans: Final = require_readable(local)
+    rendered: Final = render_pages(pages, protected.edits[-len(pages) :], cfg.image_font) if pages else ()
     pictures: Final = (
         {
             i: Picture(
                 type="image_url",
-                image_url=ImageURL(
-                    url=image_url(page.render(edits, cfg.image_font)), detail=images[i].picture.image_url.detail
-                ),
+                image_url=ImageURL(url=image_url(png), detail=images[i].picture.image_url.detail),
             )
-            for i, page, edits in zip(images, pages, protected.edits[-len(pages) :], strict=True)
+            for i, png in zip(images, rendered, strict=True)
         }
         if pages
         else {

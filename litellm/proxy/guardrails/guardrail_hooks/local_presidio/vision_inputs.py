@@ -15,7 +15,7 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 from .analysis_cache import AnalysisCache
-from .attachment_vision import Page, PageBatch, check_target, image_url, prepare_pages, restrict_external
+from .attachment_vision import Page, PageBatch, check_target, image_url, prepare_pages, render_pages, restrict_external
 from .config import LocalPresidioConfig
 from .models import ReplacementEdit, SpanTuple, TextSegment
 from .page_renderer import render_pdf
@@ -117,12 +117,9 @@ class Job:
     pages: tuple[Page, ...]
     segments: tuple[TextSegment, ...]
 
-    def render(
-        self,
-        anonymizer: ConversationAnonymizer,
-        policy: EffectiveRequestPolicy,
-        font: str,
-    ) -> tuple[tuple[bytes, tuple[ReplacementEdit, ...]], ...]:
+    def plan(
+        self, anonymizer: ConversationAnonymizer, policy: EffectiveRequestPolicy
+    ) -> tuple[tuple[ReplacementEdit, ...], ...]:
         def edits(seg: TextSegment) -> tuple[ReplacementEdit, ...]:
             if policy.enabled:
                 planned: Final[list[ReplacementEdit]] = []  # mutable-ok: collect tiered policy decisions
@@ -133,24 +130,23 @@ class Job:
                 raise HTTPException(422, "unresolved_attachment_value")
             return replacements
 
-        def render_one(page: Page, seg: TextSegment) -> tuple[bytes, tuple[ReplacementEdit, ...]]:
-            changes: Final = edits(seg)
-            return page.render(changes, font), changes
-
-        return tuple(render_one(page, seg) for page, seg in zip(self.pages, self.segments, strict=True))
+        return tuple(map(edits, self.segments))
 
 
 def finalize(
     jobs: tuple[Job, ...], anon: ConversationAnonymizer, policy: EffectiveRequestPolicy, font: str
 ) -> Mapping[str, tuple[ReplacementEdit, ...]]:
-    verified: Final = tuple(job.render(anon, policy, font) for job in jobs)
-    for job, results in zip(jobs, verified, strict=True):
+    # Assign aliases serially in source order before starting any pixel workers.
+    pages: Final = tuple(chain.from_iterable(job.pages for job in jobs))
+    edits: Final = tuple(chain.from_iterable(job.plan(anon, policy) for job in jobs))
+    verified: Final = iter(render_pages(pages, edits, font))
+    for job in jobs:
         carrier = job.carrier
         index = next(i for i, item in enumerate(carrier.parts) if item is carrier.part)
-        images = tuple(image for image, _ in results)
+        images = tuple(next(verified) for _ in job.pages)
         carrier.parts[index : index + 1] = tuple(carrier.blocks(images))
-    pages: Final = chain.from_iterable(job.segments for job in jobs)
-    return {seg.field_path: edits for seg, (_, edits) in zip(pages, chain.from_iterable(verified), strict=True)}
+    segments: Final = chain.from_iterable(job.segments for job in jobs)
+    return {seg.field_path: changes for seg, changes in zip(segments, edits, strict=True)}
 
 
 def restoration(

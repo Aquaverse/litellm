@@ -1,25 +1,34 @@
-"""Worker-local RapidOCR and verified raster edits. No image or recognition cache."""
+"""Bounded RapidOCR workers and verified raster edits. Never retain image bytes or OCR text."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib
 import io
+import json
 import math
 import statistics
 import threading
 import time
 import unicodedata
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Generator, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
+from queue import Empty, LifoQueue
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, TypeVar
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
+from .config import RAPIDOCR_WORKERS
 from .image_redactor import find_font_path
 from .models import ReplacementEdit
 
@@ -31,20 +40,50 @@ Quad: TypeAlias = tuple[Point, Point, Point, Point]
 Row: TypeAlias = tuple[Quad, str, float, tuple[Quad, ...], tuple[str, ...], tuple[float, ...]]
 Rect: TypeAlias = tuple[int, int, int, int]
 _ROWS: Final = TypeAdapter(tuple[Row, ...])
-_LOCK: Final = threading.Lock()
+# Each engine has two intra-op threads and mutable detector state. Lease it to one caller at a time.
 _QUEUE: Final = threading.BoundedSemaphore(8)
+_SLOTS: Final = LifoQueue[int](maxsize=RAPIDOCR_WORKERS)
+for _index in range(RAPIDOCR_WORKERS):
+    _SLOTS.put_nowait(_index)
+
+_Key = TypeVar("_Key")
+_Result = TypeVar("_Result")
+
+
+@contextmanager
+def pixel_jobs(
+    keys: tuple[_Key, ...], run: Callable[[_Key], _Result]
+) -> Generator[Mapping[_Key, Callable[[], _Result]], None, None]:
+    """Keep one admission per batch. Read results in source order before mutating policy or audit state."""
+    if not _QUEUE.acquire(blocking=False):
+        raise HTTPException(503, "attachment_busy")
+    try:
+        unique: Final = tuple(dict.fromkeys(keys))
+        workers: Final = min(RAPIDOCR_WORKERS, len(unique))
+        if workers < 2:
+            yield {key: partial(run, key) for key in unique}
+            return
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="presidio-pixels") as pool:
+            tasks: Final = {key: pool.submit(copy_context().run, run, key) for key in unique}
+            try:
+                yield {key: task.result for key, task in tasks.items()}
+            finally:
+                for future in tasks.values():
+                    future.cancel()
+    finally:
+        _QUEUE.release()
 
 
 class Engine(Protocol):
-    def __call__(self, img: object, *, return_word_box: bool) -> tuple[object, object]: ...
+    def __call__(self, img: object, *, return_word_box: bool, use_det: bool = True) -> tuple[object, object]: ...
 
 
 class _Runtime(Protocol):
     def RapidOCR(self, *, intra_op_num_threads: int, inter_op_num_threads: int) -> Engine: ...
 
 
-@lru_cache(maxsize=1)
-def _engine() -> Engine:
+@lru_cache(maxsize=RAPIDOCR_WORKERS)
+def _engine(_slot: int) -> Engine:
     runtime: Final = require_attributes(importlib.import_module("rapidocr_onnxruntime"), _Runtime, "RapidOCR")
     return runtime.RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
 
@@ -86,24 +125,130 @@ class Glyph:
 class Scan:
     text: str
     glyphs: tuple[Glyph, ...]
+    regions: tuple[Rect, ...] = ()
 
 
-def recognize(png: bytes, deadline: float) -> Scan:
+@dataclass(frozen=True, slots=True, repr=False)
+class _Verified:
+    expires: float
+    transcript: bytes
+    output: bytes | None
+    regions: tuple[Rect, ...]
+    glyphs: tuple[Glyph, ...]
+
+
+_VERIFIED: Final[OrderedDict[str, _Verified]] = OrderedDict()  # mutable-ok: bounded geometry and digests only
+_VERIFIED_LOCK: Final = threading.Lock()
+_LINE: Final = TypeAdapter(tuple[tuple[str, float], ...])
+
+
+def _regions(rows: tuple[Row, ...]) -> tuple[Rect, ...]:
+    # Limit both retained geometry and the cost of recognition without text detection.
+    if len(rows) > 16 or sum(len(row[1]) for row in rows) > 256:
+        return ()
+    boxes: Final[list[Rect]] = []  # mutable-ok: collect bounded horizontal crops
+    for quad, *_ in rows:
+        xs, ys = zip(*quad, strict=True)
+        left, top, right, bottom = math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))
+        if not (8 <= bottom - top <= 256 and 8 <= right - left <= 1920):
+            return ()
+        if right - left < bottom - top:
+            return ()
+        boxes.append((left, top, right, bottom))
+    return tuple(boxes)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PixelScope:
+    # Keyed by authenticated session, policy, detector and exact normalized input pixels.
+    key: str
+    ttl: int
+
+    def _tag(self, text: str) -> bytes:
+        return hmac.digest(self.key.encode(), text.encode(), "sha256")
+
+    def _previous(self) -> _Verified | None:
+        with _VERIFIED_LOCK:
+            entry: Final = _VERIFIED.get(self.key)
+            if entry and entry.expires <= time.monotonic():
+                del _VERIFIED[self.key]
+                return None
+            return entry
+
+    def reread(self, page: Image.Image, engine: Engine, deadline: float) -> Scan | None:
+        import numpy as np
+
+        old: Final = self._previous()
+        if not old or not old.regions:
+            return None
+        lines: Final[list[str]] = []  # mutable-ok: transient OCR text, never stored in the cache
+        for box in old.regions:
+            remaining(deadline)
+            try:
+                result, _ = engine(np.asarray(page.crop(box)), use_det=False, return_word_box=False)
+                line = _LINE.validate_python(result)
+            except (ValueError, TypeError, RuntimeError, IndexError):
+                return None
+            if len(line) != 1 or not line[0][0]:
+                return None
+            lines.append(line[0][0])
+        text: Final = "\n".join(lines)
+        if not hmac.compare_digest(old.transcript, self._tag(text)):
+            return None
+        return Scan(text, old.glyphs, old.regions)
+
+    def proof(
+        self, output: bytes, text: str, edits: tuple[ReplacementEdit, ...], plans: tuple[tuple[Rect, str], ...]
+    ) -> bytes:
+        checks: Final = json.dumps((text, edits, plans)).encode()
+        return hmac.digest(self.key.encode(), hashlib.sha256(output).digest() + checks, "sha256")
+
+    def verified(self, proof: bytes) -> bool:
+        old: Final = self._previous()
+        return old is not None and old.output is not None and hmac.compare_digest(old.output, proof)
+
+    def record(self, scan: Scan, proof: bytes | None) -> None:
+        now: Final = time.monotonic()
+        entry: Final = _Verified(
+            now + min(300, self.ttl),
+            self._tag(scan.text),
+            proof,
+            scan.regions,
+            scan.glyphs if scan.regions else (),
+        )
+        with _VERIFIED_LOCK:
+            for expired in tuple(key for key, item in _VERIFIED.items() if item.expires <= now):
+                del _VERIFIED[expired]
+            previous: Final = _VERIFIED.get(self.key)
+            if previous and previous.transcript == entry.transcript and previous.output == proof:
+                return
+            _VERIFIED[self.key] = entry
+            _VERIFIED.move_to_end(self.key)
+            if len(_VERIFIED) > 128:
+                _VERIFIED.popitem(last=False)
+
+
+def recognize(png: bytes, deadline: float, scope: PixelScope | None = None) -> Scan:
     import numpy as np
     from PIL import Image
 
-    if not _QUEUE.acquire(blocking=False):
-        raise HTTPException(503, "attachment_busy")
     try:
-        if not _LOCK.acquire(timeout=remaining(deadline)):
-            raise HTTPException(504, "attachment_timeout")
-        try:
-            with Image.open(io.BytesIO(png)) as page:
-                result, _ = _engine()(np.array(page.convert("RGB")), return_word_box=True)
-        finally:
-            _LOCK.release()
+        slot: Final = _SLOTS.get(timeout=remaining(deadline))
+    except Empty:
+        raise HTTPException(504, "attachment_timeout") from None
+    try:
+        remaining(deadline)
+        engine: Final = _engine(slot)
+        with Image.open(io.BytesIO(png)) as page:
+            rgb: Final = page if page.mode == "RGB" else page.convert("RGB")
+            previous: Final = scope.reread(rgb, engine, deadline) if scope else None
+            remaining(deadline)
+            if previous:
+                return previous
+            result, _ = engine(np.asarray(rgb), return_word_box=True)
     finally:
-        _QUEUE.release()
+        _SLOTS.task_done()
+        _SLOTS.put_nowait(slot)
     remaining(deadline)
     rows: Final = _ROWS.validate_python(() if result is None else result)
     text: Final = "\n".join(row[1] for row in rows)
@@ -128,7 +273,7 @@ def recognize(png: bytes, deadline: float) -> Scan:
                 offset += 1
             offset += len(line) - len(line.rstrip(" ")) + 1
 
-    return Scan(text, tuple(glyphs()))
+    return Scan(text, tuple(glyphs()), _regions(rows))
 
 
 def compact(text: str) -> str:
@@ -188,9 +333,22 @@ def _write(image: Image.Image, box: Rect, alias: str, font_path: str, extra: int
     raise HTTPException(422, "attachment_alias_too_long")
 
 
-def redraw(png: bytes, scan: Scan, edits: tuple[ReplacementEdit, ...], font: str, deadline: float) -> bytes:
+def redraw(
+    png: bytes,
+    scan: Scan,
+    edits: tuple[ReplacementEdit, ...],
+    font: str,
+    deadline: float,
+    scope: PixelScope | None = None,
+) -> bytes:
     from PIL import Image, ImageDraw
 
+    remaining(deadline)
+    # The normalized page has already passed OCR. An unmodified page needs no second encoding or readback.
+    if not edits:
+        if scope and scan.regions:
+            scope.record(scan, None)
+        return png
     for extra in (0, 2):
         with Image.open(io.BytesIO(png)) as image:
             draw = ImageDraw.Draw(image)
@@ -211,6 +369,10 @@ def redraw(png: bytes, scan: Scan, edits: tuple[ReplacementEdit, ...], font: str
             for box, value in plans:
                 _write(image, box, value, font, extra)
             output = encode(image)
+        remaining(deadline)
+        proof = scope.proof(output, scan.text, edits, tuple(plans)) if scope else None
+        if scope and proof and scope.verified(proof):
+            return output
         check = recognize(output, deadline)
         actual = compact(check.text)
         if any(compact(scan.text[a:b]) in actual for a, b, _ in edits):
@@ -219,5 +381,7 @@ def redraw(png: bytes, scan: Scan, edits: tuple[ReplacementEdit, ...], font: str
             compact(alias) in compact("".join(check.text[g.offset] for g in check.glyphs if _inside(g, region)))
             for region, alias in plans
         ):
+            if scope and proof:
+                scope.record(scan, proof)
             return output
     raise HTTPException(422, "attachment_verification_failed")

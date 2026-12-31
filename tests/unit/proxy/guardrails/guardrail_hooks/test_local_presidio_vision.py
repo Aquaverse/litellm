@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.served_output_texts import (
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
-from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, rejected_images
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, rejected_images, vision_pixels
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.analysis_cache import AnalysisCache
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
@@ -638,6 +638,176 @@ def test_visual_cache_checks_pixels_ocr_policy_and_signature(monkeypatch: pytest
         assert route.call_count == 2
 
 
+def test_page_workers_lease_distinct_rapidocr_engines_and_preserve_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg: Final = _config()
+    vision: Final = cfg.attachment_vision
+    assert vision
+    parallel: Final = min(2, vision_pixels.RAPIDOCR_WORKERS)
+    barrier: Final = Barrier(parallel, timeout=8)
+    slots: Final[list[int]] = []  # mutable-ok: collect engine slots used while the calls overlap
+    quad: Final = ((0, 0), (1, 0), (1, 1), (0, 1))
+
+    def engine(slot: int) -> object:
+        def run(image: object, **_kwargs: bool) -> object:
+            from numpy import asarray
+
+            slots.append(slot)
+            barrier.wait()
+            char: Final = "A" if asarray(image)[0, 0, 1] == 0 else "B"
+            return ((quad, char, 1.0, (quad,), (char,), (1.0,)),), None
+
+        return run
+
+    monkeypatch.setattr(vision_pixels, "_engine", engine)
+    pages: Final = tuple((encode(Image.new("RGB", (128, 64), shade)), "") for shade in ("red", "white", "red"))
+    batch: Final = attachment_vision.prepare_pages(
+        vision, pages, {}, lambda _: (), restricted=False, deadline=time.monotonic() + 30
+    )
+    assert len(slots) == 2 and len(set(slots)) == parallel
+    assert tuple(page.scan.text for page in batch.pages) == ("A", "B", "A")
+    assert batch.pages[0] is batch.pages[2]
+
+
+@pytest.mark.parametrize("session, private", [("", False), ("active", True)])
+def test_pixel_reuse_needs_a_retained_session(session: str, private: bool) -> None:
+    cfg: Final = replace(_config(), default_no_retention=private)
+    vision: Final = cfg.attachment_vision
+    assert vision
+    history: Final = AnalysisCache(DualCache(), cfg, session)
+    batch: Final = attachment_vision.prepare_pages(
+        vision,
+        ((encode(_image(1)), ""),),
+        {},
+        lambda _: (),
+        restricted=private,
+        deadline=time.monotonic() + 30,
+        history=history,
+    )
+    assert batch.pages[0].scope is None
+
+
+def test_unchanged_page_does_not_reencode_and_expired_deadlines_still_fail() -> None:
+    png: Final = encode(_image(1))
+    scan: Final = recognize(png, time.monotonic() + 30)
+    assert vision_pixels.redraw(png, scan, (), "", time.monotonic() + 30) is png
+    with pytest.raises(HTTPException, match="attachment_timeout"):
+        vision_pixels.redraw(png, scan, (), "", 0)
+
+
+def test_repeated_pages_render_once_per_edit_plan_and_preserve_order() -> None:
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+    scan: Final = recognize(png, deadline)
+    start: Final = scan.text.index(_NUMBER)
+    edits: Final = ((start, start + len(_NUMBER), _NUMBER[:-2] + "85"),)
+    page: Final = attachment_vision.Page(png, scan, (), deadline)
+    first, plain, last = attachment_vision.render_pages((page, page, page), (edits, (), edits), "")
+    assert first is last
+    assert plain is png
+    reread: Final = recognize(first, deadline)
+    assert _NUMBER not in reread.text and edits[0][2] in reread.text
+
+
+def test_pixel_cache_rereads_text_and_only_reuses_matching_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    rapid: Final = pytest.importorskip("rapidocr_onnxruntime")
+    real: Final = rapid.RapidOCR.__call__
+    detection: Final[list[bool]] = []  # mutable-ok: count full page reads and region reads at the OCR boundary
+
+    def count(instance: object, pixels: object, **options: bool) -> object:
+        detection.append(options.get("use_det", True))
+        return real(instance, pixels, **options)
+
+    monkeypatch.setattr(rapid.RapidOCR, "__call__", count)
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+    scope: Final = vision_pixels.PixelScope(uuid4().hex, 60)
+    original: Final = recognize(png, deadline, scope)
+    start: Final = original.text.index(_NUMBER)
+    edits: Final = ((start, start + len(_NUMBER), _NUMBER[:-2] + "85"),)
+    first: Final = vision_pixels.redraw(png, original, edits, "", deadline, scope)
+    assert detection == [True, True]
+    detection.clear()
+    repeated: Final = recognize(png, deadline, scope)
+    assert repeated == original
+    assert vision_pixels.redraw(png, repeated, edits, "", deadline, scope) == first
+    assert detection and not any(detection)
+    detection.clear()
+    masked: Final = ((start, start + len(_NUMBER), "[REDACTED]"),)
+    assert vision_pixels.redraw(png, repeated, masked, "", deadline, scope) != first
+    assert detection == [True]
+
+
+def test_region_mismatch_falls_back_to_full_ocr_and_rechecks_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg: Final = _config()
+    vision: Final = cfg.attachment_vision
+    assert vision
+    history: Final = AnalysisCache(DualCache(), cfg, uuid4().hex)
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+    categories: Final = {"PHONE": "PHONE_NUMBER"}
+    scope: Final = vision_pixels.PixelScope(history.vision_key(png, "", vision, categories), 60)
+    scan: Final = recognize(png, deadline)
+    scope.record(scan, None)
+    calls: Final[list[bool]] = []  # mutable-ok: verify the fallback uses full-page detection
+
+    def read(_img: object, *, use_det: bool = True, return_word_box: bool) -> object:
+        calls.append(use_det)
+        if not use_det:
+            return [["different", 1.0]], None
+        quad: Final = ((0, 0), (120, 0), (120, 20), (0, 20))
+        text: Final = "password=" + "sample"
+        return ((quad, text, 1.0, (quad,) * len(text), tuple(text), (1.0,) * len(text)),), None
+
+    monkeypatch.setattr(vision_pixels, "_engine", lambda _slot: read)
+    with respx.mock as provider, pytest.raises(HTTPException, match="attachment_credential"):
+        attachment_vision.prepare_pages(
+            vision, ((png, ""),), categories, lambda _: (), restricted=False, deadline=deadline, history=history
+        )
+    assert scan.regions and calls == [False] * len(scan.regions) + [True]
+    assert not provider.calls
+
+
+def test_verified_output_is_bound_to_session_pixels_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg: Final = _config()
+    vision: Final = cfg.attachment_vision
+    assert vision
+    png: Final = encode(_image(1))
+    scan: Final = recognize(png, time.monotonic() + 30)
+    session: Final = uuid4().hex
+    cache: Final = DualCache()
+
+    def scope(data: bytes, identity: str) -> vision_pixels.PixelScope:
+        history: Final = AnalysisCache(cache, cfg, identity)
+        return vision_pixels.PixelScope(history.vision_key(data, "", vision, {"PHONE": "PHONE_NUMBER"}), 60)
+
+    current: Final = scope(png, session)
+    clock: Final = MagicMock()
+    monkeypatch.setattr(vision_pixels, "time", clock)
+    clock.monotonic.return_value = 100.0
+    proof: Final = current.proof(png, scan.text, (), ())
+    current.record(scan, proof)
+    assert current.verified(proof)
+    assert not scope(png, uuid4().hex).verified(proof)
+    assert not scope(encode(_image(2)), session).verified(proof)
+    assert not current.verified(current.proof(png + b"x", scan.text, (), ()))
+    assert not current.verified(current.proof(png, scan.text + " ", (), ()))
+    clock.monotonic.return_value = 160.0
+    assert not current.verified(proof)
+
+
+def test_failed_readback_cannot_authorize_future_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    png: Final = encode(_image(1))
+    deadline: Final = time.monotonic() + 30
+    scan: Final = recognize(png, deadline)
+    scope: Final = vision_pixels.PixelScope(uuid4().hex, 60)
+    start: Final = scan.text.index(_NUMBER)
+    edits: Final = ((start, start + len(_NUMBER), "[REDACTED]"),)
+    monkeypatch.setattr(vision_pixels, "recognize", lambda *_: scan)
+    for _ in range(2):
+        with pytest.raises(HTTPException, match="attachment_verification_failed"):
+            vision_pixels.redraw(png, scan, edits, "", deadline, scope)
+
+
 def test_vision_failure_does_not_seed_cache_and_empty_results_are_reusable() -> None:
     cfg: Final = _config()
     vision: Final = cfg.attachment_vision
@@ -677,8 +847,12 @@ def test_pending_pages_keep_local_denials_ahead_of_both_providers(monkeypatch: p
         *({"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2)),
     ]
     request: Final = {"model": "demo", "messages": [{"role": "user", "content": parts}]}
-    scans: Final = iter(("Invoice 82", "password=" + "sample"))
-    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: Scan(next(scans), ()))
+    sensitive: Final = encode(_image(2))
+    monkeypatch.setattr(
+        attachment_vision,
+        "recognize",
+        lambda png, *_: Scan("password=" + "sample" if png == sensitive else "Invoice 82", ()),
+    )
     with respx.mock as provider:
         with pytest.raises(HTTPException, match="privacy_blocked"):
             _checked(request, Privacy(scope="all"))
@@ -973,11 +1147,10 @@ async def test_notice_tracks_current_image_and_body_separately(
 
 
 def test_managed_ocr_credentials_stop_all_pages_even_with_masking(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
-
     monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
-    scans: Final = iter(("登录账号：demo_reader", "passwo rd=" + "sample", "password=" + "sample"))
-    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: vision_pixels.Scan(next(scans), ()))
+    texts: Final = ("登录账号：demo_reader", "passwo rd=" + "sample", "password=" + "sample")
+    scans: Final = {encode(_image(i)): Scan(t, ()) for i, t in enumerate(texts, 1)}
+    monkeypatch.setattr(attachment_vision, "recognize", lambda png, *_: scans[png])
     parts: Final = [
         {"type": "text", "text": "demo@example.org"},
         *({"type": "image_url", "image_url": {"url": image_url(encode(_image(i)))}} for i in (1, 2, 3)),
@@ -1000,8 +1173,6 @@ def test_managed_ocr_credentials_stop_all_pages_even_with_masking(monkeypatch: p
 
 @pytest.mark.asyncio
 async def test_split_password_fails_closed_outside_managed_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
-
     scan: Final = vision_pixels.Scan("passwo rd=" + "sample\nPIN: 1234\npasswo rd=" + "sample", ())
     monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
     page: Final = image_url(encode(_image(1)))
@@ -1080,8 +1251,6 @@ async def test_original_text_is_scoped_encrypted_and_admin_only(
 async def test_original_text_never_unblocks_a_rejected_attachment(
     preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch, available: bool
 ) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
-
     monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
     scan: Final = vision_pixels.Scan("passwo rd=" + "sample", ())
     monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
@@ -1382,16 +1551,15 @@ async def test_permanent_text_requires_the_same_fips_salt(monkeypatch: pytest.Mo
 async def test_blocked_image_is_private_binary_and_only_the_rejected_page_is_saved(
     rejected_dir: Path, preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
-
     quad: Final = ((0, 0), (1, 0), (1, 1), (0, 1))
-    texts: Final = iter(("Sample", "passwo rd=" + "sample"))
 
-    def ocr(*_args: object, **_kwargs: object) -> object:
-        text: Final = next(texts)
+    def ocr(img: object, **_kwargs: object) -> object:
+        from numpy import asarray
+
+        text: Final = "passwo rd=" + "sample" if asarray(img)[0, 0, 1] == 0 else "Sample"
         return ((quad, text, 1.0, (quad,) * len(text), tuple(text), (1.0,) * len(text)),), None
 
-    monkeypatch.setattr(vision_pixels, "_engine", lambda: ocr)
+    monkeypatch.setattr(vision_pixels, "_engine", lambda _slot: ocr)
     pages: Final = tuple(encode(Image.new("RGB", (100, 80), shade)) for shade in ("white", "red"))
     inputs: Final = [{"type": "input_image", "image_url": image_url(png)} for png in pages]
     data: Final[dict[str, object]] = {"input": inputs, "metadata": {"pii_compare_images": True}}
@@ -1435,8 +1603,6 @@ async def test_blocked_image_is_private_binary_and_only_the_rejected_page_is_sav
 async def test_archive_failure_never_unblocks_or_logs_an_image(
     rejected_dir: Path, preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
-
     rejected_dir.mkdir(mode=0o700)
     if failure == "archive_off":
         monkeypatch.setenv("LITELLM_ARCHIVE_REJECTED_UPLOADS", "0")
@@ -1446,7 +1612,7 @@ async def test_archive_failure_never_unblocks_or_logs_an_image(
         rejected_dir.chmod(0o755)
     else:
         preview_cache.set.side_effect = OSError()
-    monkeypatch.setattr(vision_pixels, "_engine", lambda: lambda *_args, **_kwargs: ((), None))
+    monkeypatch.setattr(vision_pixels, "_engine", lambda _slot: lambda *_args, **_kwargs: ((), None))
     page: Final = image_url(encode(Image.new("RGB", (64, 64), "white")))
     data: Final[dict[str, object]] = {
         "input": [{"type": "input_image", "image_url": page}],
@@ -1498,11 +1664,9 @@ def test_comparison_requires_opt_in_and_respects_privacy_controls(monkeypatch: p
 
 @pytest.mark.parametrize(("text", "reason"), [("   ", "no_image_text"), ("bad\x00text", "invalid_image_text")])
 def test_empty_ocr_is_distinct_from_invalid_output(monkeypatch: pytest.MonkeyPatch, text: str, reason: str) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
-
     quad: Final = ((0, 0), (1, 0), (1, 1), (0, 1))
     rows: Final = ((quad, text, 1.0, (), (), ()),)
-    monkeypatch.setattr(vision_pixels, "_engine", lambda: lambda *_args, **_kwargs: (rows, None))
+    monkeypatch.setattr(vision_pixels, "_engine", lambda _slot: lambda *_args, **_kwargs: (rows, None))
     with pytest.raises(HTTPException, match=reason) as denial:
         recognize(encode(_image(1)), time.monotonic() + 30)
     assert denial.value.status_code == 422
@@ -1591,13 +1755,11 @@ def test_ocr_code_labels_preserve_ordinary_fields_and_counts(text: str) -> None:
     "field", ["pass\nword=" + "sample", "验 证 码：\n" + str(123456), "Access_To ken:\n" + "sample"]
 )
 def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
-
     monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
-    texts: Final = iter(("", field, "登录账 号：" + "reader"))
+    texts: Final = {encode(_image(i)): t for i, t in enumerate(("", field, "登录账 号：" + "reader"), 1)}
 
-    def recognize(*_args: object) -> vision_pixels.Scan:
-        text: Final = next(texts)
+    def recognize(png: bytes, *_args: object) -> vision_pixels.Scan:
+        text: Final = texts[png]
         if not text:
             raise HTTPException(422, "no_image_text")
         return vision_pixels.Scan(text, ())
@@ -1623,8 +1785,6 @@ def test_mixed_ocr_never_sends_readable_credentials_to_vision(monkeypatch: pytes
 def test_mixed_ocr_preserves_body_denial_and_image_errors(
     monkeypatch: pytest.MonkeyPatch, reason: str, secret: bool
 ) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
-
     monkeypatch.setattr(litellm, "callbacks", [_guard(_config(), _TextAnalyzer())])
     status: Final = 503 if reason == "attachment_busy" else 422
 
