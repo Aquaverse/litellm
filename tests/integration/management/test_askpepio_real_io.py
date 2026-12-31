@@ -1214,7 +1214,17 @@ async def _set_device_lifetime(db: Prisma, state: str) -> None:
 
 
 @pytest.mark.parametrize("include_metadata", (False, True))
-@pytest.mark.parametrize("state", ["blocked", "expired", "future", "unbounded"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        # Keep the original metadata-only case IDs for revocation without changing the key's expiry.
+        pytest.param("revoked_before_expiry", id=pytest.HIDDEN_PARAM),
+        "blocked",
+        "expired",
+        "future",
+        "unbounded",
+    ],
+)
 async def test_device_catalog_filters_key_aliases_and_rechecks_a_cached_identity_after_revocation(
     db: Prisma, monkeypatch: pytest.MonkeyPatch, include_metadata: bool, state: str
 ) -> None:
@@ -1240,10 +1250,15 @@ async def test_device_catalog_filters_key_aliases_and_rechecks_a_cached_identity
     device: Final = key.model_copy(update={"token": "bound", "metadata": {"askpepio_instance_id": "device"}})
     ordinary: Final = await proxy_server.model_list(user_api_key_dict=key, include_metadata=include_metadata)
     assert {row["id"] for row in ordinary["data"]} == {"demo", "private", "shortcut"}
+    if state == "revoked_before_expiry":
+        await _set_device_lifetime(db, "future")
     managed: Final = await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
     assert [row["id"] for row in managed["data"]] == ["demo"]
 
-    await _set_device_lifetime(db, state)
+    if state == "revoked_before_expiry":
+        await db.litellm_verificationtoken.update(where={"token": "bound"}, data={"blocked": True})
+    else:
+        await _set_device_lifetime(db, state)
     if state in ("unbounded", "future"):
         again: Final = await proxy_server.model_list(user_api_key_dict=device, include_metadata=include_metadata)
         assert [row["id"] for row in again["data"]] == ["demo"]
