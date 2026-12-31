@@ -25917,6 +25917,112 @@
           "title": "PiiEntityType",
           "type": "string"
         },
+        "QwenUsageReport": {
+          "properties": {
+            "rows": {
+              "items": {
+                "$ref": "#/components/schemas/QwenUsageRow"
+              },
+              "title": "Rows",
+              "type": "array"
+            }
+          },
+          "required": [
+            "rows"
+          ],
+          "title": "QwenUsageReport",
+          "type": "object"
+        },
+        "QwenUsageRow": {
+          "properties": {
+            "cache_hits": {
+              "title": "Cache Hits",
+              "type": "integer"
+            },
+            "calls": {
+              "title": "Calls",
+              "type": "integer"
+            },
+            "channel": {
+              "enum": [
+                "llm",
+                "vision"
+              ],
+              "title": "Channel",
+              "type": "string"
+            },
+            "coalesced": {
+              "title": "Coalesced",
+              "type": "integer"
+            },
+            "completion_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Completion Tokens"
+            },
+            "day": {
+              "title": "Day",
+              "type": "string"
+            },
+            "failures": {
+              "title": "Failures",
+              "type": "integer"
+            },
+            "latency_ms": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Latency Ms"
+            },
+            "prompt_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Prompt Tokens"
+            },
+            "total_tokens": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Total Tokens"
+            }
+          },
+          "required": [
+            "day",
+            "channel",
+            "calls",
+            "failures",
+            "cache_hits",
+            "coalesced",
+            "latency_ms",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens"
+          ],
+          "title": "QwenUsageRow",
+          "type": "object"
+        },
         "RegisterGuardrailRequest": {
           "description": "Request body for POST /guardrails/register. Follows Generic Guardrail API config.",
           "properties": {
@@ -27753,6 +27859,65 @@
             }
           ],
           "summary": "Guardrails Usage Overview",
+          "tags": [
+            "guardrails"
+          ]
+        }
+      },
+      "/guardrails/usage/qwen": {
+        "get": {
+          "description": "Aggregate Qwen PII detector counters by channel and Beijing calendar day, inclusive, up to 31 days.",
+          "operationId": "qwen_usage_guardrails_usage_qwen_get",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "start_date",
+              "required": true,
+              "schema": {
+                "format": "date",
+                "title": "Start Date",
+                "type": "string"
+              }
+            },
+            {
+              "in": "query",
+              "name": "end_date",
+              "required": true,
+              "schema": {
+                "format": "date",
+                "title": "End Date",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/QwenUsageReport"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Qwen Usage",
           "tags": [
             "guardrails"
           ]

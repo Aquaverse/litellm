@@ -7992,6 +7992,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/guardrails/usage/qwen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Qwen Usage
+         * @description Aggregate Qwen PII detector counters by channel and Beijing calendar day, inclusive, up to 31 days.
+         */
+        get: operations["qwen_usage_guardrails_usage_qwen_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/guardrails/validate_blocked_words_file": {
         parameters: {
             query?: never;
@@ -54787,6 +54807,37 @@ export interface components {
             /** Timestamp Epoch */
             timestamp_epoch: number;
         };
+        /** QwenUsageReport */
+        QwenUsageReport: {
+            /** Rows */
+            rows: components["schemas"]["QwenUsageRow"][];
+        };
+        /** QwenUsageRow */
+        QwenUsageRow: {
+            /** Cache Hits */
+            cache_hits: number;
+            /** Calls */
+            calls: number;
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "llm" | "vision";
+            /** Coalesced */
+            coalesced: number;
+            /** Completion Tokens */
+            completion_tokens: number | null;
+            /** Day */
+            day: string;
+            /** Failures */
+            failures: number;
+            /** Latency Ms */
+            latency_ms: number | null;
+            /** Prompt Tokens */
+            prompt_tokens: number | null;
+            /** Total Tokens */
+            total_tokens: number | null;
+        };
         /**
          * RankingOptions
          * @description Ranking options for search.
@@ -79193,6 +79244,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UsageOverviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    qwen_usage_guardrails_usage_qwen_get: {
+        parameters: {
+            query: {
+                start_date: string;
+                end_date: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QwenUsageReport"];
                 };
             };
             /** @description Validation Error */

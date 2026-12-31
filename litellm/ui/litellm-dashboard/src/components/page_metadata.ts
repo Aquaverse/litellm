@@ -29,6 +29,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   lens: "shell.pageDescriptions.lens",
   "lens-settings": "shell.pageDescriptions.lensSettings",
   "guardrails-monitor": "shell.pageDescriptions.guardrailsMonitor",
+  "qwen-usage": "shell.pageDescriptions.qwenUsage",
   users: "shell.pageDescriptions.users",
   teams: "shell.pageDescriptions.teams",
   organizations: "shell.pageDescriptions.organizations",

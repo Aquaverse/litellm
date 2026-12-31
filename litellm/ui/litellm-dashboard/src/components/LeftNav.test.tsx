@@ -644,6 +644,7 @@ describe("Sidebar (leftnav)", () => {
       renderWithProviders(<Sidebar {...defaultProps} />);
 
       expect(screen.queryByText("Guardrails Monitor")).not.toBeInTheDocument();
+      expect(screen.queryByText("Qwen PII usage")).not.toBeInTheDocument();
       expect(screen.getByText("Usage")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Lens Spend Insights" })).toHaveAttribute("href", "/ui/lens");
       expect(screen.getByText("Cost Optimization")).toBeInTheDocument();
@@ -681,6 +682,7 @@ describe("Sidebar (leftnav)", () => {
       renderWithProviders(<Sidebar {...defaultProps} />);
 
       expect(screen.getByText("Guardrails Monitor")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Qwen PII usage" })).toHaveAttribute("href", "/ui/qwen-usage");
     });
   });
 
