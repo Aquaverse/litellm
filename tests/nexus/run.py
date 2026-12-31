@@ -209,7 +209,7 @@ def check_baseline(suite: str, current: Mapping[str, str]) -> bool:
 
 def summarize(report: Path, baseline: Path | None) -> bool:
     current: Final = outcomes(report)
-    fixed_ok: Final = report.stem == "smoke" or check_baseline(report.stem, current)
+    fixed_ok: Final = report.stem in ("smoke", "disclosure") or check_baseline(report.stem, current)
     prior: Final = outcomes(baseline / report.name) if baseline else {}
     missing: Final = prior.keys() - current.keys()
     passed: Final = sum(value == "passed" for value in current.values())
@@ -226,7 +226,7 @@ def summarize(report: Path, baseline: Path | None) -> bool:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser: Final = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("smoke", *SUITES, "all"), default="unit", nargs="?")
+    parser.add_argument("suite", choices=("smoke", "disclosure", *SUITES, "all"), default="unit", nargs="?")
     parser.add_argument("--out", type=Path, help="New directory for JUnit reports")
     parser.add_argument("--compare", type=Path, help="Also compare against a previous report directory")
     args: Final = parser.parse_args()

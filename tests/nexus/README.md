@@ -10,6 +10,7 @@
 | 命令参数 | 检查范围 | 清单 |
 | --- | --- | --- |
 | `smoke` | 快速检查企业生命周期、跨组织隔离、设备 Key、预算、隐私、日志、订阅与路由表 | [smoke.txt](smoke.txt) |
+| `disclosure` | [合成月报、模拟供应商、网关撤权和导出](../integration/management/fixtures/askpepio/README.md)，独立预验收，单独运行 | [disclosure.txt](disclosure.txt) |
 | `unit`（默认） | 企业后端单测及与上游共享的路由、协议、模型元数据和运行时检查 | [unit.txt](unit.txt) |
 | `integration` | 真实 PostgreSQL 和 Redis 上的事务、并发、审计与跨进程共享状态 | [integration.txt](integration.txt) |
 | `ui` | 模型分组、定价、Codex 账号、日志正文与 Playground 的 Vitest 组件与交互测试 | [ui.txt](ui.txt) |
