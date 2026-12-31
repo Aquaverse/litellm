@@ -13,7 +13,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Final
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -67,6 +69,22 @@ class Route(BaseModel):
     receivers: tuple[str, ...]
 
 
+class AccessProbe(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    id: str
+    path: str
+    search: bool
+    scope: str
+
+
+class Lifecycle(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    id: str
+    classification: str
+    access: tuple[AccessProbe, ...]
+    retention_review: Mapping[str, JsonValue]
+
+
 class Monthly(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: str
@@ -77,6 +95,7 @@ class Monthly(BaseModel):
     records: tuple[Record, ...]
 
 
+LIFECYCLE: Final = Lifecycle.model_validate_json((DATA / "lifecycle.json").read_bytes())
 MONTH: Final = Monthly.model_validate_json((DATA / "monthly.json").read_bytes())
 PROVIDERS: Final = object_value(json.loads((DATA / "providers.json").read_text()))
 
@@ -93,10 +112,6 @@ def _answer(content: str) -> str:
     return f"{result.normalize():f}{fields['unit']}"
 
 
-def _receipt(request: Request) -> str:
-    return sha256(request.body).hexdigest()
-
-
 def _respond(request: Request) -> Reply:
     if request.method != "POST" or request.target != CHAT:
         return Reply(status=404)
@@ -105,7 +120,7 @@ def _respond(request: Request) -> Reply:
     if "failover=yes" in content and body["model"] == "primary":
         return Reply(
             status=504,
-            headers={"x-request-id": _receipt(request)},
+            headers={"x-request-id": uuid4().hex},
             body=b'{"error":{"message":"temporary timeout","type":"timeout"}}',
         )
     result: Final = {
@@ -118,7 +133,7 @@ def _respond(request: Request) -> Reply:
         ],
         "usage": {"prompt_tokens": 52, "completion_tokens": 8, "total_tokens": 60},
     }
-    return Reply(body=json.dumps(result).encode(), headers={"x-request-id": _receipt(request)})
+    return Reply(body=json.dumps(result).encode(), headers={"x-request-id": uuid4().hex})
 
 
 def _seed(database: str, device: str, admin: str) -> None:
@@ -189,6 +204,7 @@ class Lab:
     peers: Mapping[str, Wire]
     log: Path
     cache: Redis = field(repr=False)
+    responses: SimpleQueue[Reply] = field(repr=False)
     database: str = field(repr=False)
 
     def publish(self, resource: str, key: str, payload: JsonValue) -> httpx.Response:
@@ -237,7 +253,14 @@ def lab(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Lab]:
     config: Final = directory / "gateway.yaml"
     device: Final = "sk-" + secrets.token_hex(24)
     admin: Final = secrets.token_urlsafe(32)
-    with wire_server(_respond) as primary, wire_server(_respond) as third:
+    responses: Final[SimpleQueue[Reply]] = SimpleQueue()
+
+    def receive(request: Request) -> Reply:
+        reply: Final = _respond(request)
+        responses.put(reply)
+        return reply
+
+    with wire_server(receive) as primary, wire_server(receive) as third:
         peers: Final = {"primary": primary, "restricted": third}
         redis: Final = {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"}
         config.write_text(
@@ -293,9 +316,9 @@ def lab(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Lab]:
         ):
             database: Final = services["DATABASE_URL"]
             _seed(database, device, admin)
-            value: Final = Lab(proxy.gateway, admin, device, peers, proxy.log, cache, database)
+            value: Final = Lab(proxy.gateway, admin, device, peers, proxy.log, cache, responses, database)
             yield value
-            assert not value.receipts(), "Unexpected requests after the final observation"
+            assert not value.receipts() and responses.empty(), "Unexpected requests after the final observation"
 
 
 def _context(lab: Lab, trace: str) -> None:
@@ -325,7 +348,7 @@ def _message(record: Record, purpose: str, trace: str, failover: bool) -> str:
             f"failover={'yes' if failover else 'no'}",
             f"metric={record.alias or record.metric}",
             f"expression={record.expression}",
-            f"unit={record.unit}",
+            f"unit={record.unit if purpose == 'internal' else 'none'}",
             f"private={record.private}",
             f"public={record.public}",
         )
@@ -383,9 +406,14 @@ def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: 
     detail: Final = lab.gateway.request("GET", ADMIN + "/gateway/requests/" + trace, key=lab.admin)
     assert detail.status_code == 200, detail.text
     assert record.private not in detail.text and record.private not in lab.log.read_text(errors="replace")
+    assert record.private not in response.text
     audit: Final = detail.json()["audit"]
     assert audit["version"] == policy.json()["version"]
-    origin: Final = sha256(lab.peers["primary"].url.replace("://", "|").replace(":", "|").encode()).hexdigest()
+    peer: Final = urlsplit(lab.peers["primary"].url)
+    origin: Final = sha256(f"{peer.scheme}|{peer.hostname}|{peer.port}".encode()).hexdigest()
+    replies: Final = tuple(lab.responses.get_nowait() for _ in receipts)
+    assert lab.responses.empty()
+    assert tuple(reply.status for reply in replies) == ((504, 200) if failover else (200,) if expected else ())
     case: Final = Case(
         request_id=trace,
         primary=route.model,
@@ -405,13 +433,13 @@ def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: 
         receipts=tuple(
             Receipt(
                 source="provider",
-                receipt_sha256=sha256(_receipt(req).encode()).hexdigest(),
+                receipt_sha256=sha256(reply.headers["x-request-id"].encode()).hexdigest(),
                 model_group=json.loads(req.body)["model"],
-                http_status=504 if failover and i == 0 else 200,
+                http_status=reply.status,
                 origin_sha256=origin,
                 restricted_marker_seen=record.private in json.dumps(json.loads(req.body), ensure_ascii=False),
             )
-            for i, (_, req) in enumerate(receipts)
+            for (_, req), reply in zip(receipts, replies, strict=True)
         ),
     )
     checked: Final = reconcile((case,), (evidence,), (receiver,), require_provider=True)
@@ -425,7 +453,9 @@ def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: 
 
 
 def test_manifest_has_all_draft_branches() -> None:
-    assert MONTH.classification == PROVIDERS["classification"] == "synthetic-draft"
+    assert MONTH.classification == PROVIDERS["classification"] == LIFECYCLE.classification == "synthetic-draft"
+    assert {probe.id for probe in LIFECYCLE.access} == {"history", "search", "task", "export"}
+    assert LIFECYCLE.retention_review["status"] == "unverified"
     assert len(MONTH.records) == 7 and {r.id for r in MONTH.records} == {
         "FIN",
         "HR",
@@ -443,7 +473,7 @@ def test_manifest_has_all_draft_branches() -> None:
     )
     live: Final = tuple(object_value(item) for item in list_value(PROVIDERS["production_evidence"]))
     assert {item["role"] for item in live} == {"primary", "fallback", "third_party"}
-    assert all(item["status"] == "unverified" for item in live)
+    assert len(live) == 3 and all(item["status"] == "unverified" for item in live)
     profiles: Final = list_value(object_value(PROVIDERS["profiles"])["items"])
     terms: Final = tuple(object_value(item) for item in list_value(PROVIDERS["simulated_terms"]))
     assert len(terms) == len(profiles) == 3
@@ -482,13 +512,13 @@ def test_receiver_and_cache_markers(lab: Lab, failover: bool) -> None:
     marker: Final = "Canary" + secrets.token_hex(8)
     record: Final = MONTH.records[2].model_copy(update={"private": marker})
     trace: Final = _exercise(lab, record, "partner", "allowed", failover=failover)
-    assert marker not in lab.log.read_text(errors="replace")
+    log: Final = lab.log.read_text(errors="replace")
+    assert marker not in log and trace in log
     assert lab.cache.ping()
     for key in lab.cache.scan_iter():
         assert marker.encode() not in key
         if lab.cache.type(key) == b"string":
             assert marker.encode() not in (lab.cache.get(key) or b"")
-    assert trace
 
 
 def test_revoked_auditor_loses_history_search_task_and_export_but_record_survives(lab: Lab) -> None:
@@ -499,12 +529,7 @@ def test_revoked_auditor_loses_history_search_task_and_export_but_record_survive
         "to": (now + timedelta(hours=1)).isoformat(),
         "q": trace,
     }
-    paths: Final = (
-        ("/gateway/requests/" + trace, {}),
-        ("/gateway/requests", window),
-        ("/task-runs/" + trace + "/usage", {}),
-        ("/costs/export", window),
-    )
+    paths: Final = tuple((probe.path.format(trace=trace), window if probe.search else {}) for probe in LIFECYCLE.access)
     for path, params in paths:
         allowed: Final = lab.gateway.request("GET", ADMIN + path, key=lab.admin, params=params)
         assert allowed.status_code == 200 and trace in allowed.text, allowed.text

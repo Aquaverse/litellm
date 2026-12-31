@@ -1,0 +1,23 @@
+{
+  "id": "P0-72-v1",
+  "classification": "synthetic-draft",
+  "access": [
+    {"id":"history", "path":"/gateway/requests/{trace}", "search":false, "scope":"网关审计详情"},
+    {"id":"search", "path":"/gateway/requests", "search":true, "scope":"网关审计检索"},
+    {"id":"task", "path":"/task-runs/{trace}/usage", "search":false, "scope":"任务用量记录"},
+    {"id":"export", "path":"/costs/export", "search":true, "scope":"费用 CSV 导出"}
+  ],
+  "retention_review": {
+    "id":"LC-02",
+    "status":"unverified",
+    "policy_ref":null,
+    "retention_days":null,
+    "purge_interval":null,
+    "cases":[
+      {"id":"within","age":"T-1s","check":"记录仍在，授权人可按范围读取和导出，撤权人无权读取。"},
+      {"id":"boundary","age":"T","check":"按批准的到期语义核对查询和导出，分别记录存储状态。"},
+      {"id":"after","age":"T+purge_interval","check":"核对主存储和索引清理回执，再查后台任务与备份清理计划。"},
+      {"id":"hold","age":"T+purge_interval","check":"有保留例外时，核验授权依据和访问限制，单列仍在存储的记录。"}
+    ]
+  }
+}
