@@ -126,7 +126,8 @@ def isolated_database() -> Iterator[Mapping[str, str]]:
 def run_suite(suite: str, report: Path) -> int:
     logging.info(f"\nRunning {suite}")
     directory: Final = DASHBOARD if suite == "ui" else ROOT
-    selections: Final = (HERE / f"{suite}.txt").read_text().splitlines()
+    selection: Final = "disclosure" if suite == "disclosure-full" else suite
+    selections: Final = (HERE / f"{selection}.txt").read_text().splitlines()
     if not selections:
         raise SystemExit(f"Empty selection in {suite}.txt")
     for item in selections:
@@ -149,7 +150,8 @@ def run_suite(suite: str, report: Path) -> int:
         )
     )
     with isolated_database() if suite == "integration" else nullcontext(ENV) as env:
-        return subprocess.run([*command, *selections], cwd=directory, env=env, check=False).returncode
+        options: Final = {"NEXUS_DISCLOSURE_FULL": "1"} if suite == "disclosure-full" else {}
+        return subprocess.run([*command, *selections], cwd=directory, env={**env, **options}, check=False).returncode
 
 
 def outcomes(path: Path) -> Mapping[str, str]:
@@ -209,7 +211,7 @@ def check_baseline(suite: str, current: Mapping[str, str]) -> bool:
 
 def summarize(report: Path, baseline: Path | None) -> bool:
     current: Final = outcomes(report)
-    fixed_ok: Final = report.stem in ("smoke", "disclosure") or check_baseline(report.stem, current)
+    fixed_ok: Final = report.stem in ("smoke", "disclosure", "disclosure-full") or check_baseline(report.stem, current)
     prior: Final = outcomes(baseline / report.name) if baseline else {}
     missing: Final = prior.keys() - current.keys()
     passed: Final = sum(value == "passed" for value in current.values())
@@ -226,10 +228,22 @@ def summarize(report: Path, baseline: Path | None) -> bool:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser: Final = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("smoke", "disclosure", *SUITES, "all"), default="unit", nargs="?")
+    parser.add_argument(
+        "suite",
+        choices=("smoke", "disclosure", "disclosure-full", "disclosure-live", *SUITES, "all"),
+        default="unit",
+        nargs="?",
+    )
     parser.add_argument("--out", type=Path, help="New directory for JUnit reports")
     parser.add_argument("--compare", type=Path, help="Also compare against a previous report directory")
+    parser.add_argument("--regression", type=Path, help="Passed disclosure-full directory for live inference")
+    parser.add_argument("--model", help="Live model on the local proxy at port 4000")
     args: Final = parser.parse_args()
+    if args.suite == "disclosure-live":
+        if not args.regression or not args.model or args.compare:
+            parser.error("Live inference requires --regression and --model, without --compare.")
+    elif args.regression or args.model:
+        parser.error("Only disclosure-live accepts --regression and --model.")
     suites: Final = SUITES if args.suite == "all" else (args.suite,)
     if args.compare and not all((args.compare / f"{suite}.xml").is_file() for suite in suites):
         parser.error("The comparison directory must contain a JUnit report for every selected suite.")
@@ -244,6 +258,20 @@ def main() -> int:
     changes: Final = subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True)
     (output / "revision.txt").write_text(f"{commit}\n{changes}")
     logging.info(f"Reports in {output}")
+    if args.suite == "disclosure-live":
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tests.e2e.management.disclosure",
+                str(args.regression.resolve()),
+                str(output),
+                args.model,
+            ],
+            cwd=ROOT,
+            env=ENV,
+            check=False,
+        ).returncode
     results: Final = tuple((suite, run_suite(suite, output / f"{suite}.xml")) for suite in suites)
     summaries: Final = tuple(summarize(output / f"{suite}.xml", args.compare) for suite in suites)
     return 0 if all(summaries) and all(code == 0 for _, code in results) else 1

@@ -1,6 +1,6 @@
 # Nexus 企业功能合并回归
 
-在 LiteLLM 仓库根目录运行。平时先跑 `smoke`，合并上游 `main` 前后各跑一次 `all`。脚本只在本机运行测试，不要求线上地址、企业账号或真实模型凭据。
+在 LiteLLM 仓库根目录运行。平时先跑 `smoke`，合并上游 `main` 前后各跑一次 `all`。除显式指定的 `disclosure-live` 外，脚本只运行本地测试，不要求线上地址、企业账号或真实模型凭据。
 
 ```bash
 .venv/bin/python tests/nexus/run.py smoke
@@ -11,6 +11,8 @@
 | --- | --- | --- |
 | `smoke` | 快速检查企业生命周期、跨组织隔离、设备 Key、预算、隐私、日志、订阅与路由表 | [smoke.txt](smoke.txt) |
 | `disclosure` | [合成月报、模拟供应商、网关撤权和导出](../integration/management/fixtures/askpepio/README.md)，独立预验收，单独运行 | [disclosure.txt](disclosure.txt) |
+| `disclosure-full` | 在临时网关上运行 2,100 个披露用例及 6 项配套检查 | [合成样本](../integration/management/fixtures/askpepio/scenarios.jsonl) |
+| `disclosure-live` | 对已通过完整本地回归的版本，选择 100 个高风险用例调用真实模型，产生推理费用 | [运行方法](../integration/management/fixtures/askpepio/README.md) |
 | `unit`（默认） | 企业后端单测及与上游共享的路由、协议、模型元数据和运行时检查 | [unit.txt](unit.txt) |
 | `integration` | 真实 PostgreSQL 和 Redis 上的事务、并发、审计与跨进程共享状态 | [integration.txt](integration.txt) |
 | `ui` | 模型分组、定价、Codex 账号、日志正文与 Playground 的 Vitest 组件与交互测试 | [ui.txt](ui.txt) |

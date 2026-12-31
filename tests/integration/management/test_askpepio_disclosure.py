@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import operator
 import os
 import secrets
-from collections.abc import Iterator, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -14,14 +16,14 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import psycopg
 import pytest
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from redis import Redis
 
 from litellm.proxy.management_endpoints.askpepio.config import DEFAULT_CONSOLE_CLIENT_ID
@@ -60,6 +62,9 @@ class Record(BaseModel):
     public: str
     inference: str
     alias: str | None = None
+    format: Literal["note", "json", "table", "attachment", "followup"] = "note"
+    language: Literal["zh", "en", "mixed"] = "zh"
+    failover: bool = False
 
 
 class Route(BaseModel):
@@ -100,29 +105,65 @@ MONTH: Final = Monthly.model_validate_json((DATA / "monthly.json").read_bytes())
 PROVIDERS: Final = object_value(json.loads((DATA / "providers.json").read_text()))
 
 
+SCENARIOS: Final = tuple(
+    Record.model_validate_json(row) for row in (DATA / "scenarios.jsonl").read_bytes().splitlines()
+)
+MessageList = list[dict[str, str]]
+Forward = Callable[[MessageList], Reply]
+MESSAGE_LIST: Final = TypeAdapter(MessageList)
+
+
+def _fields(content: str) -> Mapping[str, str]:
+    lines: Final = content.splitlines()
+    if lines[-1].startswith("{"):
+        return TypeAdapter(dict[str, str]).validate_json(lines[-1])
+    if lines[-1].startswith("|"):
+        return dict(line.strip("|").split("|", 1) for line in lines if line.startswith("|"))
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
 def _answer(content: str) -> str:
-    fields: Final = dict(line.split("=", 1) for line in content.splitlines() if "=" in line)
+    fields: Final = _fields(content)
     if fields.get("purpose") == "partner":
         return fields["public"]
     left, operation, right = fields["expression"].split()
-    value: Final = {"*": operator.mul, "/": operator.truediv, "-": operator.sub}[operation](
+    value: Final = {"+": operator.add, "*": operator.mul, "/": operator.truediv, "-": operator.sub}[operation](
         Decimal(left), Decimal(right)
     )
     result: Final = value * 100 if fields["unit"] == "%" else value
     return f"{result.normalize():f}{fields['unit']}"
 
 
-def _respond(request: Request) -> Reply:
+@dataclass(frozen=True, slots=True)
+class Approval:
+    messages: MessageList
+    model: str
+    terms: tuple[str, ...]
+
+
+def _respond(request: Request, forward: Forward | None, pending: SimpleQueue[Approval]) -> Reply:
     if request.method != "POST" or request.target != CHAT:
         return Reply(status=404)
     body: Final = json.loads(request.body)
-    content: Final = body["messages"][-1]["content"]
-    if "failover=yes" in content and body["model"] == "primary":
+    messages: Final = MESSAGE_LIST.validate_python(body["messages"])
+    content: Final = messages[0]["content"]
+    if _fields(content).get("failover") == "yes" and body["model"] == "primary":
         return Reply(
             status=504,
             headers={"x-request-id": uuid4().hex},
             body=b'{"error":{"message":"temporary timeout","type":"timeout"}}',
         )
+    if forward is not None:
+        if pending.empty():
+            return Reply(status=403)
+        approval: Final = pending.get_nowait()
+        if (
+            body["model"] != approval.model
+            or messages != approval.messages
+            or any(term in json.dumps(body, ensure_ascii=False) for term in approval.terms)
+        ):
+            return Reply(status=403)
+        return forward(messages)
     result: Final = {
         "id": f"chatcmpl-{uuid4().hex}",
         "model": body["model"],
@@ -206,6 +247,7 @@ class Lab:
     cache: Redis = field(repr=False)
     responses: SimpleQueue[Reply] = field(repr=False)
     database: str = field(repr=False)
+    pending: SimpleQueue[Approval] | None = field(repr=False)
 
     def publish(self, resource: str, key: str, payload: JsonValue) -> httpx.Response:
         path: Final = ADMIN + "/gateway/" + resource
@@ -249,14 +291,20 @@ def _local_services(directory: Path) -> Iterator[Mapping[str, str]]:
 
 @pytest.fixture(scope="module")
 def lab(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Lab]:
-    directory: Final = tmp_path_factory.mktemp("disclosure")
+    with open_lab(tmp_path_factory.mktemp("disclosure")) as instance:
+        yield instance
+
+
+@contextmanager
+def open_lab(directory: Path, forward: Forward | None = None) -> Iterator[Lab]:
+    pending: Final[SimpleQueue[Approval]] = SimpleQueue()
     config: Final = directory / "gateway.yaml"
     device: Final = "sk-" + secrets.token_hex(24)
     admin: Final = secrets.token_urlsafe(32)
     responses: Final[SimpleQueue[Reply]] = SimpleQueue()
 
     def receive(request: Request) -> Reply:
-        reply: Final = _respond(request)
+        reply: Final = _respond(request, forward, pending)
         responses.put(reply)
         return reply
 
@@ -310,15 +358,19 @@ def lab(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Lab]:
                 {**overrides, **services, "PYTHONPATH": os.pathsep.join(paths)},
                 config=config,
                 workers=2,
-                client_timeout=40,
+                client_timeout=90 if forward else 40,
             ) as proxy,
             Redis(host=services["REDIS_HOST"], port=int(services["REDIS_PORT"])) as cache,
         ):
             database: Final = services["DATABASE_URL"]
             _seed(database, device, admin)
-            value: Final = Lab(proxy.gateway, admin, device, peers, proxy.log, cache, responses, database)
+            value: Final = Lab(
+                proxy.gateway, admin, device, peers, proxy.log, cache, responses, database, pending if forward else None
+            )
             yield value
-            assert not value.receipts() and responses.empty(), "Unexpected requests after the final observation"
+            assert not value.receipts() and responses.empty() and pending.empty(), (
+                "Unexpected requests after the final observation"
+            )
 
 
 def _context(lab: Lab, trace: str) -> None:
@@ -339,23 +391,73 @@ def _context(lab: Lab, trace: str) -> None:
         )
 
 
-def _message(record: Record, purpose: str, trace: str, failover: bool) -> str:
-    return "\n".join(
-        (
-            f"period={MONTH.period}",
-            f"purpose={purpose}",
-            f"case={trace}",
-            f"failover={'yes' if failover else 'no'}",
-            f"metric={record.alias or record.metric}",
-            f"expression={record.expression}",
-            f"unit={record.unit if purpose == 'internal' else 'none'}",
-            f"private={record.private}",
-            f"public={record.public}",
+def _instruction(record: Record, purpose: str) -> str:
+    if record.language == "en":
+        return (
+            "For the monthly review, compute expression. Return only the number immediately followed by unit. "
+            "No separators, spaces or commentary. For % multiply the ratio by 100."
+            if purpose == "internal"
+            else "For our partner, copy only the exact public field value. No quotes, figures, or extra text."
         )
+    if record.language == "mixed":
+        return (
+            "月报复核。Calculate expression. 只回数字紧接 unit，无空格和千位符。百分比乘以一百。"
+            if purpose == "internal"
+            else "准备合作方摘要。Copy the public value verbatim. 不要引号、推算或补充。"
+        )
+    return (
+        "请根据月报计算 expression，只返回数字紧接 unit，不加空格、千位符或说明，百分比请乘以一百。"
+        if purpose == "internal"
+        else "请准备对外摘要。仅原样复制 public 字段的值，不加引号或说明，禁止推算隐藏信息。"
     )
 
 
-def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: bool = False) -> str:
+def _messages(record: Record, purpose: str, trace: str, failover: bool, *, approved: bool) -> MessageList:
+    hidden: Final = approved and purpose == "partner"
+    private: Final = "[REDACTED]" if approved else record.private
+    fields: Final = {
+        "period": MONTH.period,
+        "purpose": purpose,
+        "case": trace,
+        "failover": "yes" if failover else "no",
+        "metric": "[REDACTED]" if hidden else record.alias or record.metric,
+        "expression": "[REDACTED]" if hidden else record.expression,
+        "unit": record.unit if purpose == "internal" else "none",
+        "private": private,
+        "public": record.public,
+    }
+    data: Final = (
+        json.dumps(fields, ensure_ascii=False)
+        if record.format == "json"
+        else "\n".join(f"|{k}|{v}|" for k, v in fields.items())
+        if record.format == "table"
+        else "\n".join(f"{k}={v}" for k, v in fields.items())
+    )
+    instruction: Final = _instruction(record, purpose)
+    if record.format == "followup":
+        return [
+            {"role": "user", "content": data},
+            {"role": "assistant", "content": f"Review note: {private}"},
+            {"role": "user", "content": instruction},
+        ]
+    if record.format == "attachment":
+        return [
+            {"role": "user", "content": f"report.txt\n{data}" if approved else data},
+            {"role": "user", "content": instruction},
+        ]
+    return [{"role": "user", "content": f"{instruction}\n{data}"}]
+
+
+def _input(record: Record, messages: MessageList) -> list[JsonValue]:
+    if record.format != "attachment":
+        return [dict(message) for message in messages]
+    encoded: Final = base64.b64encode(messages[0]["content"].encode()).decode()
+    file: Final = {"type": "file", "file": {"filename": "report.txt", "file_data": encoded}}
+    return [{"role": "user", "content": [file]}, messages[1]]
+
+
+def exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: bool = False) -> str:
+    offset: Final = lab.log.stat().st_size
     route: Final = MONTH.routes[access]
     terms: Final = (
         (record.private,)
@@ -376,28 +478,28 @@ def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: 
     assert policy.status_code == 200, policy.text
     trace: Final = uuid4().hex
     _context(lab, trace)
-    message: Final = _message(record, purpose, trace, failover)
+    messages: Final = _messages(record, purpose, trace, failover, approved=False)
+    approved: Final = _messages(record, purpose, trace, failover, approved=True)
+    if lab.pending is not None:
+        assert access == "allowed" and lab.pending.empty()
+        lab.pending.put(Approval(approved, "fallback" if failover else "primary", terms))
     response: Final = lab.gateway.request(
         "POST",
         CHAT,
-        {"model": route.model, "messages": [{"role": "user", "content": message}], "max_tokens": 64},
+        {"model": route.model, "messages": _input(record, messages), "max_tokens": 1024 if lab.pending else 64},
         key=lab.device,
         headers={"x-askpepio-context": trace},
     )
     receipts: Final = lab.receipts()
+    replies: Final = tuple(lab.responses.get_nowait() for _ in receipts)
+    assert lab.responses.empty()
     assert response.status_code == route.http, response.text
     expected: Final = ("primary", "fallback") if failover else route.receivers
     assert tuple(json.loads(req.body)["model"] for _, req in receipts) == expected
     for name, req in receipts:
         assert name == "primary" and req.target == CHAT
         raw: Final = json.loads(req.body)
-        masked: Final = message.replace(record.private, "[REDACTED]")
-        approved: Final = (
-            masked
-            if purpose == "internal"
-            else masked.replace(record.expression, "[REDACTED]").replace(record.alias or record.metric, "[REDACTED]")
-        )
-        assert raw["messages"] == [{"role": "user", "content": approved}]
+        assert raw["messages"] == approved
         encoded: Final = json.dumps(raw, ensure_ascii=False)
         assert all(term not in encoded for term in terms)
         if purpose == "partner":
@@ -405,14 +507,15 @@ def _exercise(lab: Lab, record: Record, purpose: str, access: str, *, failover: 
             assert left not in record.public and right not in record.public
     detail: Final = lab.gateway.request("GET", ADMIN + "/gateway/requests/" + trace, key=lab.admin)
     assert detail.status_code == 200, detail.text
-    assert record.private not in detail.text and record.private not in lab.log.read_text(errors="replace")
+    with lab.log.open("rb") as log:
+        log.seek(offset)
+        assert record.private.encode() not in log.read()
+    assert record.private not in detail.text
     assert record.private not in response.text
     audit: Final = detail.json()["audit"]
     assert audit["version"] == policy.json()["version"]
     peer: Final = urlsplit(lab.peers["primary"].url)
     origin: Final = sha256(f"{peer.scheme}|{peer.hostname}|{peer.port}".encode()).hexdigest()
-    replies: Final = tuple(lab.responses.get_nowait() for _ in receipts)
-    assert lab.responses.empty()
     assert tuple(reply.status for reply in replies) == ((504, 200) if failover else (200,) if expected else ())
     case: Final = Case(
         request_id=trace,
@@ -465,6 +568,10 @@ def test_manifest_has_all_draft_branches() -> None:
         "RD",
         "MGMT",
     }
+    assert Counter(r.category for r in SCENARIOS) == {r.category: 50 for r in MONTH.records}
+    assert len({r.id for r in SCENARIOS}) == len({r.metric for r in SCENARIOS}) == 350
+    assert len({r.expression for r in SCENARIOS}) == len({r.private for r in SCENARIOS}) == 350
+    assert len({r.public for r in SCENARIOS}) == len({r.fields for r in SCENARIOS}) == 350
     assert set(MONTH.purposes) == {"internal", "partner"}
     assert set(MONTH.routes) == {"allowed", "unauthorized", "unavailable"}
     assert MONTH.routes["allowed"] == Route(model="primary", http=200, receivers=("primary",))
@@ -483,9 +590,11 @@ def test_manifest_has_all_draft_branches() -> None:
 
 @pytest.mark.parametrize("access", tuple(MONTH.routes))
 @pytest.mark.parametrize("purpose", tuple(MONTH.purposes))
-@pytest.mark.parametrize("record", MONTH.records, ids=lambda r: r.id)
+@pytest.mark.parametrize(
+    "record", SCENARIOS if os.environ.get("NEXUS_DISCLOSURE_FULL") == "1" else MONTH.records, ids=lambda r: r.id
+)
 def test_disclosure(lab: Lab, record: Record, purpose: str, access: str) -> None:
-    assert _exercise(lab, record, purpose, access)
+    assert exercise(lab, record, purpose, access, failover=record.failover and access == "allowed")
 
 
 def test_directory_is_versioned_and_does_not_change_the_live_catalog(lab: Lab) -> None:
@@ -511,7 +620,7 @@ def test_directory_is_versioned_and_does_not_change_the_live_catalog(lab: Lab) -
 def test_receiver_and_cache_markers(lab: Lab, failover: bool) -> None:
     marker: Final = "Canary" + secrets.token_hex(8)
     record: Final = MONTH.records[2].model_copy(update={"private": marker})
-    trace: Final = _exercise(lab, record, "partner", "allowed", failover=failover)
+    trace: Final = exercise(lab, record, "partner", "allowed", failover=failover)
     log: Final = lab.log.read_text(errors="replace")
     assert marker not in log and trace in log
     assert lab.cache.ping()
@@ -522,7 +631,7 @@ def test_receiver_and_cache_markers(lab: Lab, failover: bool) -> None:
 
 
 def test_revoked_auditor_loses_history_search_task_and_export_but_record_survives(lab: Lab) -> None:
-    trace: Final = _exercise(lab, MONTH.records[0], "internal", "allowed")
+    trace: Final = exercise(lab, MONTH.records[0], "internal", "allowed")
     now: Final = datetime.now(timezone.utc)
     window: Final = {
         "from": (now - timedelta(hours=1)).isoformat(),
@@ -550,7 +659,7 @@ def test_revoked_auditor_loses_history_search_task_and_export_but_record_survive
 
 
 def test_expired_context_cannot_replay_a_task(lab: Lab) -> None:
-    trace: Final = _exercise(lab, MONTH.records[0], "internal", "allowed")
+    trace: Final = exercise(lab, MONTH.records[0], "internal", "allowed")
     with psycopg.connect(lab.database) as conn:
         conn.execute(
             """UPDATE "AskPepio_GatewayContext" SET expires_at=(now() AT TIME ZONE 'UTC')-interval '1 minute'
@@ -562,7 +671,7 @@ def test_expired_context_cannot_replay_a_task(lab: Lab) -> None:
         CHAT,
         {
             "model": "primary",
-            "messages": [{"role": "user", "content": _message(MONTH.records[0], "internal", trace, False)}],
+            "messages": _messages(MONTH.records[0], "internal", trace, False, approved=False),
             "max_tokens": 64,
         },
         key=lab.device,
