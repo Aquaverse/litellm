@@ -95,6 +95,9 @@ Set `qwen_text_enabled` to false and reload the proxy to restore ONNX routing.
 Within a worker, eligible text and pages share the configured Qwen concurrency limit. Either can use all
 idle slots. When both queues have work, the next free slot alternates between them in arrival order within
 each queue. Active pages run to completion. Field workers take another field as soon as they finish one.
+For eligible text of any length, set `qwen_text_min_chars: 1` and keep the existing guardrail activation policy.
+Set `attachment_vision.concurrency: 4` to allow four concurrent Qwen calls per proxy worker, shared with pages.
+Managed batches routed entirely to Qwen use this limit independently of `remote_analyzer_concurrency`.
 The gateway still requires every mandatory check before forwarding a request.
 
 Concurrent requests for exactly the same detector input can share a single in-flight Qwen lookup within

@@ -772,16 +772,25 @@ def _remote_history(
     return AnalysisCache(cache, config, f"managed-chunks:v1:{digest}:{tier.policy_version}")
 
 
+def _field_workers(cfg: LocalPresidioConfig, needed: Mapping[str, str], pending: tuple[str, ...]) -> int:
+    if len(pending) < 2 or not cfg.remote_analyzer_url:
+        return 1
+    if cfg.qwen_text_enabled and cfg.attachment_vision and all(text_route(needed[text]) for text in pending):
+        return min(len(pending), cfg.attachment_vision.concurrency)
+    if cfg.remote_analyzer_concurrency >= 2 and not cfg.remote_analyzer_fallback_to_local:
+        return 2
+    return 1
+
+
 def _detect_fields(
     detector: PiiDetector, needed: Mapping[str, str], analyses: Mapping[str, OnnxAnalysis]
 ) -> Mapping[str, tuple[Match, ...]]:
     def detect(fields: tuple[str, ...]) -> Mapping[str, tuple[Match, ...]]:
         return {text: _detected(text, needed[text], detector, analyses[text]) for text in fields}
 
-    cfg: Final = detector.config
     pending: Final = tuple(text for text, analysis in analyses.items() if analysis.pending)
-    parallel: Final = cfg.remote_analyzer_concurrency >= 2 and not cfg.remote_analyzer_fallback_to_local
-    if len(pending) < 2 or not cfg.remote_analyzer_url or not parallel:
+    width: Final = _field_workers(detector.config, needed, pending)
+    if width == 1:
         return detect(tuple(needed))
 
     queue: Final = SimpleQueue[str]()
@@ -804,10 +813,13 @@ def _detect_fields(
             raise
 
     cached: Final = tuple(text for text, analysis in analyses.items() if not analysis.pending)
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="presidio-fields") as worker:
-        other: Final = worker.submit(copy_context().run, drain)
-        first: Final = drain()
-        return {**first, **other.result(), **detect(cached)}
+    with ThreadPoolExecutor(max_workers=width - 1, thread_name_prefix="presidio-fields") as worker:
+        others: Final = tuple(worker.submit(copy_context().run, drain) for _ in range(width - 1))
+        completed: Final = dict(drain())
+        for task in others:
+            completed.update(task.result())
+        completed.update(detect(cached))
+        return completed
 
 
 def _analyze_fields(

@@ -5,7 +5,7 @@ import json
 import secrets
 from collections.abc import Mapping
 from dataclasses import replace
-from threading import Event
+from threading import Barrier, Event
 from typing import Final
 
 import httpx
@@ -405,6 +405,36 @@ async def test_proxy_route_replaces_birthdates_but_keeps_the_system_prompt_local
         assert route.call_count == 1
         assert _DATE not in data["messages"][1]["content"]
         assert json.loads(route.calls[0].request.content)["messages"][-1]["content"] == _TEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [True, False])
+async def test_qwen_can_run_four_short_fields_with_an_independent_onnx_limit(managed: bool) -> None:
+    base: Final = _config(qwen_text_min_chars=1, remote_analyzer_concurrency=1)
+    assert base.attachment_vision is not None
+    cfg: Final = replace(base, attachment_vision=base.attachment_vision.model_copy(update={"concurrency": 4}))
+    detector: Final = PiiDetector(cfg)
+    fields: Final = ("A", "OK", "继续", "短文本")
+    ready: Final = Barrier(4)
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["messages"][-1]["content"] in fields
+        ready.wait(timeout=5)
+        return _reply()
+
+    with respx.mock as provider, collect_metrics() as counts:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(side_effect=reply)
+        if managed:
+            result: Final = protect(tuple(("body", text) for text in fields), _POLICY, Preferences(), detector=detector)
+            assert result.texts == fields
+        else:
+            segments: Final = tuple(TextSegment("user", text, None, True) for text in fields)
+            await DualCheckEngine(cfg, detector).inspect_segments(
+                segments=segments, payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+            )
+            assert all(not segment.spans for segment in segments)
+        assert route.call_count == counts._usage["llm_calls"] == len(fields)
+        assert counts._usage["onnx_calls"] == 0
 
 
 @pytest.mark.asyncio
