@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 import io
 import json
+import ssl
 import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Final
+from unittest.mock import MagicMock
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -19,6 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import ValidationError
 
 import litellm
+from litellm.integrations.custom_guardrail import guardrail_log_entries
 from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
 from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
@@ -26,8 +31,9 @@ from litellm.litellm_core_utils.served_output_texts import (
     served_stream_output_texts,
 )
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio import rejected_images
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.attachment_vision import Candidate, align, image_url
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ScanContext
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
@@ -35,6 +41,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import (
     LocalPresidioDependencies,
     LocalPresidioGuardrail,
 )
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_comparison import comparison_for
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_redactor import find_font_path
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RecognizerResultProtocol
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
@@ -44,6 +51,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     mask_spend_texts,
     protect,
 )
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.private_preview import OriginalText
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.recognizers import RegexFallbackAnalyzer
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import configure_proxy_spend_masking
@@ -52,6 +60,11 @@ from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_bo
 from litellm.proxy.management_endpoints.askpepio import gateway_runtime
 from litellm.proxy.management_endpoints.askpepio.gateway_files import expand
 from litellm.proxy.management_endpoints.askpepio.gateway_ledger import Identity, Settings
+from litellm.proxy.spend_tracking.spend_management_endpoints import (
+    ui_delete_pii_preview,
+    ui_view_image_comparison,
+    ui_view_original_text,
+)
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
 _URL: Final = "http://127.0.0.1:8093/v1"
@@ -768,14 +781,498 @@ def test_managed_ocr_credentials_stop_all_pages_even_with_masking(monkeypatch: p
 async def test_split_password_fails_closed_outside_managed_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
 
-    scan: Final = vision_pixels.Scan("passwo rd=" + "sample", ())
+    scan: Final = vision_pixels.Scan("passwo rd=" + "sample\nPIN: 1234\npasswo rd=" + "sample", ())
     monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
     page: Final = image_url(encode(_image(1)))
+    inputs: Final = [{"type": "input_image", "image_url": page}]
+    data: Final[dict[str, object]] = {"input": inputs, "proxy_server_request": {"body": {"input": inputs}}}
+    with respx.mock as provider, pytest.raises(HTTPException, match="attachment_credential"):
+        await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(data=data, call_type="responses")
+    assert not provider.calls
+    assert page not in str(data)
+    (entry,) = guardrail_log_entries(data)
+    assert entry["guardrail_status"] == "guardrail_intervened"
+    assert entry["guardrail_usage"] == {"vision_calls": 0}
+    assert entry["guardrail_action"] == "BLOCK"
+    assert entry["detection_method"] == "local_ocr"
+    assert entry["violation_categories"] == ["PASSWORD", "PIN"]
+    assert "sample" not in str(entry) and "PIN: 1234" not in str(entry)
+    assert "image_comparison_id" not in entry
+
+
+@pytest.fixture
+def preview_cache(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    from redis import Redis
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setitem(proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    storage: Final = MagicMock()
+    monkeypatch.setattr(Redis, "from_url", lambda *_args, **_kwargs: storage)
+    return storage.__enter__.return_value
+
+
+@pytest.mark.asyncio
+async def test_original_text_is_scoped_encrypted_and_admin_only(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "request")
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_TTL_SECONDS", "60")
+    original: Final = "Phone " + _NUMBER
+    request: Final = {
+        "metadata": {"pii_retain_originals": True},
+        "messages": [
+            {"role": "system", "content": "private instruction"},
+            {"role": "user", "content": "private history"},
+            {"role": "user", "content": original},
+        ],
+    }
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(data=request, user_api_key_dict=admin)
+    (entry,) = guardrail_log_entries(request)
+    identifier: Final = UUID(entry["original_text_id"])
+    assert _NUMBER not in str(request) and _NUMBER not in str(entry)
+    assert 0 < preview_cache.set.call_args.kwargs["ex"] <= 60
+    cipher: Final = preview_cache.set.call_args.args[1]
+    assert _NUMBER not in cipher
+    preview_cache.get.return_value = cipher.encode()
+    for role in (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER):
+        with pytest.raises(HTTPException) as denied:
+            await ui_view_original_text(identifier, UserAPIKeyAuth(user_role=role))
+        assert denied.value.status_code == 403
+    preview_cache.get.assert_not_called()
+    response: Final = await ui_view_original_text(identifier, admin)
+    assert json.loads(response.body) == {"parts": [original]}
+    assert response.headers["cache-control"] == "private, no-store"
+    with pytest.raises(HTTPException) as wrong_reference:
+        await ui_view_original_text(uuid4(), admin)
+    assert wrong_reference.value.status_code == 404
+    future: Final = time.time() + 61
+    monkeypatch.setattr(time, "time", lambda: future)
+    with pytest.raises(HTTPException) as expired:
+        await ui_view_original_text(identifier, admin)
+    assert expired.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False])
+async def test_original_text_never_unblocks_a_rejected_attachment(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import attachment_vision, vision_pixels
+
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
+    scan: Final = vision_pixels.Scan("passwo rd=" + "sample", ())
+    monkeypatch.setattr(attachment_vision, "recognize", lambda *_: scan)
+    if not available:
+        preview_cache.set.side_effect = OSError()
+    original: Final = "Phone " + _NUMBER
+    page: Final = image_url(encode(_image(1)))
+    request: Final = {"input": [{"type": "input_text", "text": original}, {"type": "input_image", "image_url": page}]}
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
     with respx.mock as provider, pytest.raises(HTTPException, match="attachment_credential"):
         await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(
-            data={"input": [{"type": "input_image", "image_url": page}]}, call_type="responses"
+            data=request, user_api_key_dict=admin, call_type="responses"
         )
     assert not provider.calls
+    (entry,) = guardrail_log_entries(request)
+    assert _NUMBER not in str(request) and page not in str(request)
+    assert entry["guardrail_status"] == "guardrail_intervened"
+    assert ("original_text_id" in entry) is available
+    if available:
+        preview_cache.get.return_value = preview_cache.set.call_args.args[1].encode()
+        response: Final = await ui_view_original_text(UUID(entry["original_text_id"]), admin)
+        assert json.loads(response.body) == {"parts": [original]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["detector_unavailable", "detector_timeout", "audit_write_failed"])
+async def test_originals_skip_technical_failures(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import guardrail
+
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
+    failure: Final = HTTPException(400, {"code": code})
+    monkeypatch.setattr(guardrail, "redact_and_verify_l4_secrets", MagicMock(side_effect=failure))
+    request: Final = {"messages": [{"role": "user", "content": _NUMBER}]}
+    with pytest.raises(HTTPException) as error:
+        await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(data=request, user_api_key_dict=UserAPIKeyAuth())
+    assert error.value is failure
+    preview_cache.set.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_originals_skip_unmodified_pages_unless_explicitly_requested(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
+    config: Final = _config(comparison_ttl_seconds=60)
+    auth: Final = UserAPIKeyAuth()
+    automatic: Final = comparison_for(config, {}, auth)
+    assert automatic is not None
+    automatic.add(b"original", b"normalized", redacted=False)
+    assert await automatic.save() is None
+    preview_cache.set.assert_not_called()
+    automatic.add(b"original", b"masked", redacted=True)
+    assert await automatic.save() is not None
+    explicit: Final = comparison_for(config, {"metadata": {"pii_compare_images": True}}, auth)
+    assert explicit is not None
+    explicit.add(b"original", b"normalized", redacted=False)
+    assert await explicit.save() is not None
+    assert comparison_for(config, {"metadata": {"pii_compare_images": False}}, auth) is None
+    opt_out: Final = {"metadata": {"pii_compare_images": True, "pii_retain_originals": False}}
+    assert comparison_for(config, opt_out, auth) is None
+
+
+@pytest.mark.asyncio
+async def test_originals_skip_clean_text_and_respect_opt_out(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
+    auth: Final = UserAPIKeyAuth()
+    guard: Final = _guard(_config(), _TextAnalyzer())
+    await guard.async_pre_call_hook(data={"messages": [{"role": "user", "content": "Hello"}]}, user_api_key_dict=auth)
+    request: Final = {"metadata": {"pii_retain_originals": False}, "messages": [{"role": "user", "content": _NUMBER}]}
+    await guard.async_pre_call_hook(data=request, user_api_key_dict=auth)
+    assert _NUMBER not in str(request)
+    preview_cache.set.assert_not_called()
+
+
+def test_originals_require_server_permission_and_respect_privacy(
+    preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config: Final = _config(comparison_ttl_seconds=60)
+    auth: Final = UserAPIKeyAuth()
+    request: Final = {"input": _NUMBER, "metadata": {"pii_retain_originals": True}}
+    monkeypatch.delenv("LITELLM_PII_RETAIN_ORIGINALS", raising=False)
+    assert OriginalText.capture(request, config, auth) is None
+    assert comparison_for(config, request, auth) is None
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "request")
+    assert OriginalText.capture(request, config, auth) is not None
+    assert comparison_for(config, request, auth) is not None
+    assert OriginalText.capture({"input": _NUMBER}, config, auth) is None
+    assert OriginalText.capture(request, config, None) is None
+    assert OriginalText.capture(request, replace(config, allow_ui_restore=False), auth) is None
+    assert (
+        OriginalText.capture(request, config, UserAPIKeyAuth(metadata={"store_prompts_in_spend_logs": False})) is None
+    )
+    for flag in ("local_only", "no_retention", "turn_off_message_logging"):
+        private: Final = {**request, "metadata": {"pii_retain_originals": True, flag: True}}
+        assert OriginalText.capture(private, config, auth) is None
+        assert comparison_for(config, private, auth) is None
+    headers: Final = {"headers": {"x-litellm-enable-message-redaction": "true"}}
+    assert OriginalText.capture({**request, "proxy_server_request": headers}, config, auth) is None
+    assert OriginalText.capture({**request, "input": "大" * 30000}, config, auth) is None
+    assert OriginalText.capture({**request, "input": "data:image/png;base64,YQ=="}, config, auth) is None
+    for invalid in ("0", "-2", "86401", "bad"):
+        monkeypatch.setenv("LITELLM_PII_ORIGINALS_TTL_SECONDS", invalid)
+        assert OriginalText.capture(request, config, auth) is None
+    preview_cache.set.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_comparison_is_encrypted_expiring_and_admin_only(preview_cache: MagicMock) -> None:
+    cache: Final = preview_cache
+    viewer: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    page: Final = image_url(encode(_image(1)))
+    request: Final = {
+        "model": "demo",
+        "metadata": {"pii_compare_images": True},
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": page}}]}],
+    }
+    guard: Final = _guard(_config(comparison_ttl_seconds=60), _TextAnalyzer())
+    with respx.mock as provider:
+        provider.post(_URL + "/chat/completions").mock(return_value=_reply())
+        await guard.async_pre_call_hook(data=request, user_api_key_dict=admin)
+    (entry,) = guardrail_log_entries(request)
+    identifier: Final = UUID(entry["image_comparison_id"])
+    assert cache.set.call_args.kwargs["ex"] == 60
+    cipher: Final = cache.set.call_args.args[1]
+    cache.get.return_value = cipher.encode()
+    with pytest.raises(HTTPException) as denied:
+        await ui_view_image_comparison(identifier, viewer)
+    assert denied.value.status_code == 403
+    cache.get.assert_not_called()
+    response: Final = await ui_view_image_comparison(identifier, admin)
+    assert "no-store" in response.headers["cache-control"]
+    (pair,) = json.loads(response.body)["pages"]
+    assert pair["original"] != pair["processed"]
+    assert pair["processed"] == request["messages"][0]["content"][0]["image_url"]["url"].split(",")[1]
+    for image in pair.values():
+        assert image not in cipher and image not in str(entry)
+    with pytest.raises(HTTPException) as wrong_reference:
+        await ui_view_image_comparison(uuid4(), admin)
+    assert wrong_reference.value.status_code == 404
+    cache.get.return_value = None
+    with pytest.raises(HTTPException) as missing:
+        await ui_view_image_comparison(identifier, admin)
+    assert missing.value.status_code == 404
+
+
+@pytest.fixture
+def rejected_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory: Final = tmp_path / "rejected"
+    monkeypatch.setenv("LITELLM_ARCHIVE_REJECTED_UPLOADS", "1")
+    monkeypatch.setenv("LITELLM_PII_REJECTED_IMAGE_DIR", str(directory))
+    return directory
+
+
+@pytest.fixture
+def permanent_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory: Final = tmp_path / "originals"
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setitem(proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "1")
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_TTL_SECONDS", "-1")
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_KEY", ssl.RAND_bytes(32).hex())
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_DIR", str(directory))
+    return directory
+
+
+@pytest.mark.asyncio
+async def test_permanent_text_survives_rotation_of_master_key_and_can_be_deleted(
+    permanent_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    viewer: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    request: Final = {"messages": [{"role": "user", "content": _NUMBER}]}
+    await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(data=request, user_api_key_dict=admin)
+    (entry,) = guardrail_log_entries(request)
+    identifier: Final = UUID(entry["original_text_id"])
+    (stored,) = permanent_dir.iterdir()
+    assert permanent_dir.stat().st_mode & 0o777 == 0o700
+    assert stored.stat().st_mode & 0o777 == 0o600
+    assert _NUMBER not in str(request) and _NUMBER.encode() not in stored.read_bytes()
+    monkeypatch.setattr(time, "time", lambda: 9_999_999_999)
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_TTL_SECONDS", "60")
+    with pytest.raises(HTTPException) as denied:
+        await ui_delete_pii_preview("text", identifier, viewer)
+    assert denied.value.status_code == 403
+    response: Final = await ui_view_original_text(identifier, admin)
+    assert json.loads(response.body) == {"parts": [_NUMBER]}
+    assert (await ui_delete_pii_preview("text", identifier, admin)).status_code == 204
+    assert not stored.exists()
+    with pytest.raises(HTTPException) as missing:
+        await ui_view_original_text(identifier, admin)
+    assert missing.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_permanent_comparison_is_bound_to_its_reference_and_key(
+    permanent_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    comparison: Final = comparison_for(_config(comparison_ttl_seconds=1), {}, admin)
+    assert comparison is not None
+    comparison.add(b"private original", b"processed image", redacted=True)
+    reference: Final = await comparison.save()
+    assert reference
+    identifier: Final = UUID(reference)
+    monkeypatch.setattr(time, "time", lambda: 9_999_999_999)
+    (stored,) = permanent_dir.iterdir()
+    response: Final = await ui_view_image_comparison(identifier, admin)
+    (pair,) = json.loads(response.body)["pages"]
+    assert base64.b64decode(pair["original"]) == b"private original"
+    assert base64.b64decode(pair["processed"]) == b"processed image"
+    assert all(value.encode() not in stored.read_bytes() for value in pair.values())
+    other: Final = uuid4()
+    swapped: Final = stored.rename(stored.with_name(stored.name.replace(identifier.hex, other.hex)))
+    with pytest.raises(HTTPException) as invalid:
+        await ui_view_image_comparison(other, admin)
+    assert invalid.value.status_code == 404
+    swapped.rename(stored)
+    monkeypatch.setenv("LITELLM_PII_ORIGINALS_KEY", ssl.RAND_bytes(32).hex())
+    with pytest.raises(HTTPException) as wrong_key:
+        await ui_view_image_comparison(identifier, admin)
+    assert wrong_key.value.status_code == 404
+    assert (await ui_delete_pii_preview("images", identifier, admin)).status_code == 204
+    assert not stored.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("permanent_dir")
+async def test_permanent_blocked_image_is_binary_and_survives_expiration_recovery(
+    rejected_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    comparison: Final = comparison_for(_config(comparison_ttl_seconds=1), {}, admin)
+    assert comparison is not None
+    png: Final = encode(Image.new("RGB", (32, 32), "blue"))
+    comparison.reject(png)
+    reference: Final = await comparison.save(rejected=True)
+    assert reference
+    identifier: Final = UUID(reference)
+    (stored,) = rejected_dir.iterdir()
+    assert png not in stored.read_bytes() and base64.b64encode(png) not in stored.read_bytes()
+    monkeypatch.setattr(time, "time", lambda: 9_999_999_999)
+    rejected_images.recover_expirations()
+    response: Final = await ui_view_image_comparison(identifier, admin)
+    assert response.body == png and response.headers["content-type"] == "image/png"
+    assert (await ui_delete_pii_preview("images", identifier, admin)).status_code == 204
+    assert not stored.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["permissions", "key", "opt_out", "private", "request", "missing_key"])
+async def test_permanent_previews_fail_closed_without_redis_fallback(
+    preview_cache: MagicMock, permanent_dir: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    permanent_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    if failure == "permissions":
+        permanent_dir.chmod(0o755)
+    if failure == "key":
+        monkeypatch.setenv("LITELLM_PII_ORIGINALS_KEY", "invalid")
+    if failure == "missing_key":
+        monkeypatch.delenv("LITELLM_PII_ORIGINALS_KEY")
+    if failure == "request":
+        monkeypatch.setenv("LITELLM_PII_RETAIN_ORIGINALS", "request")
+    metadata: Final = {"no_retention": failure == "private", "pii_retain_originals": failure != "opt_out"}
+    request: Final = {
+        "messages": [{"role": "user", "content": _NUMBER}],
+        "metadata": {} if failure == "request" else metadata,
+    }
+    await _guard(_config(), _TextAnalyzer()).async_pre_call_hook(data=request, user_api_key_dict=UserAPIKeyAuth())
+    assert _NUMBER not in str(request) and "original_text_id" not in str(request)
+    assert not tuple(permanent_dir.iterdir())
+    preview_cache.set.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fips_mode", "permanent_dir")
+async def test_permanent_text_requires_the_same_fips_salt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid4().hex)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    text: Final = OriginalText.capture({"input": _NUMBER}, _config(), admin)
+    assert text is not None
+    assert await text.save({}, blocked=True)
+    assert json.loads((await ui_view_original_text(text.identifier, admin)).body) == {"parts": [_NUMBER]}
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid4().hex)
+    with pytest.raises(HTTPException) as missing:
+        await ui_view_original_text(text.identifier, admin)
+    assert missing.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_blocked_image_is_private_binary_and_only_the_rejected_page_is_saved(
+    rejected_dir: Path, preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
+
+    quad: Final = ((0, 0), (1, 0), (1, 1), (0, 1))
+    texts: Final = iter(("Sample", "passwo rd=" + "sample"))
+
+    def ocr(*_args: object, **_kwargs: object) -> object:
+        text: Final = next(texts)
+        return ((quad, text, 1.0, (quad,) * len(text), tuple(text), (1.0,) * len(text)),), None
+
+    monkeypatch.setattr(vision_pixels, "_engine", lambda: ocr)
+    pages: Final = tuple(encode(Image.new("RGB", (100, 80), shade)) for shade in ("white", "red"))
+    inputs: Final = [{"type": "input_image", "image_url": image_url(png)} for png in pages]
+    data: Final[dict[str, object]] = {"input": inputs, "metadata": {"pii_compare_images": True}}
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    guard: Final = _guard(_config(comparison_ttl_seconds=60), _TextAnalyzer())
+    with respx.mock as provider, pytest.raises(HTTPException, match="attachment_credential"):
+        await guard.async_pre_call_hook(data=data, user_api_key_dict=admin, call_type="responses")
+    assert not provider.calls
+    (entry,) = guardrail_log_entries(data)
+    identifier: Final = UUID(entry["image_comparison_id"])
+    assert entry["guardrail_status"] == "guardrail_intervened"
+    assert entry["violation_categories"] == ["PASSWORD"]
+    assert entry["guardrail_action"] == "BLOCK"
+    assert "data:image" not in str(data) and str(rejected_dir) not in str(data)
+    (stored,) = rejected_dir.iterdir()
+    assert rejected_dir.stat().st_mode & 0o777 == 0o700
+    assert stored.stat().st_mode & 0o777 == 0o600
+    assert pages[1] not in stored.read_bytes() and base64.b64encode(pages[1]) not in stored.read_bytes()
+    assert preview_cache.set.call_args.kwargs["ex"] == 60
+    preview_cache.get.return_value = preview_cache.set.call_args.args[1].encode()
+    viewer: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    with pytest.raises(HTTPException) as denied:
+        await ui_view_image_comparison(identifier, viewer)
+    assert denied.value.status_code == 403
+    preview_cache.get.assert_not_called()
+    response: Final = await ui_view_image_comparison(identifier, admin)
+    assert response.body == pages[1]
+    assert response.headers["content-type"] == "image/png"
+    assert "no-store" in response.headers["cache-control"]
+    stored.write_bytes(stored.read_bytes()[:-1] + bytes([stored.read_bytes()[-1] ^ 1]))
+    with pytest.raises(HTTPException) as damaged:
+        await ui_view_image_comparison(identifier, admin)
+    assert damaged.value.status_code == 404
+    monkeypatch.setattr(time, "time", lambda: 9_999_999_999)
+    rejected_images.recover_expirations()
+    assert not stored.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["archive_off", "directory_unset", "public_directory", "redis_unavailable"])
+async def test_archive_failure_never_unblocks_or_logs_an_image(
+    rejected_dir: Path, preview_cache: MagicMock, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import vision_pixels
+
+    rejected_dir.mkdir(mode=0o700)
+    if failure == "archive_off":
+        monkeypatch.setenv("LITELLM_ARCHIVE_REJECTED_UPLOADS", "0")
+    elif failure == "directory_unset":
+        monkeypatch.delenv("LITELLM_PII_REJECTED_IMAGE_DIR")
+    elif failure == "public_directory":
+        rejected_dir.chmod(0o755)
+    else:
+        preview_cache.set.side_effect = OSError()
+    monkeypatch.setattr(vision_pixels, "_engine", lambda: lambda *_args, **_kwargs: ((), None))
+    page: Final = image_url(encode(Image.new("RGB", (64, 64), "white")))
+    data: Final[dict[str, object]] = {
+        "input": [{"type": "input_image", "image_url": page}],
+        "metadata": {"pii_compare_images": True},
+    }
+    guard: Final = _guard(_config(comparison_ttl_seconds=60), _TextAnalyzer())
+    with pytest.raises(HTTPException, match="no_image_text"):
+        await guard.async_pre_call_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), call_type="responses")
+    assert page not in str(data) and "image_comparison_id" not in str(data)
+    assert not tuple(rejected_dir.iterdir())
+
+
+@pytest.mark.usefixtures("fips_mode", "rejected_dir")
+def test_fips_rejected_file_needs_its_unexpired_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid4().hex)
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000)
+    identifier: Final = uuid4()
+    key: Final = ssl.RAND_bytes(32)
+    png: Final = encode(Image.new("RGB", (12, 12), "blue"))
+    expires: Final = 1_700_000_060
+    rejected_images.write(identifier, expires, key, png)
+    assert rejected_images.read(identifier, expires, key) == png
+    assert not rejected_images.read(identifier, expires, ssl.RAND_bytes(32))
+    monkeypatch.setattr(time, "time", lambda: expires)
+    assert not rejected_images.read(identifier, expires, key)
+
+
+def test_comparison_requires_opt_in_and_respects_privacy_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setitem(proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    config: Final = _config(comparison_ttl_seconds=60)
+    auth: Final = UserAPIKeyAuth()
+    request: Final = {"metadata": {"pii_compare_images": True}}
+    assert comparison_for(config, request, auth) is not None
+    assert comparison_for(_config(), request, auth) is None
+    assert comparison_for(config, {}, auth) is None
+    assert comparison_for(config, {"metadata": {"pii_compare_images": "true"}}, auth) is None
+    assert comparison_for(config, request, auth, {"x-litellm-enable-message-redaction": "true"}) is None
+    assert comparison_for(config, request, UserAPIKeyAuth(metadata={"store_prompts_in_spend_logs": False})) is None
+    assert comparison_for(config, request, UserAPIKeyAuth(metadata={"retention_policy": "no_retention"})) is None
+    restricted: Final = replace(config, allow_ui_restore=False)
+    assert comparison_for(restricted, request, auth) is None
+    for flag in ("local_only", "no_retention", "turn_off_message_logging"):
+        assert comparison_for(config, {"metadata": {"pii_compare_images": True, flag: True}}, auth) is None
+    monkeypatch.setitem(proxy_server.general_settings, "store_prompts_in_spend_logs", False)
+    assert comparison_for(config, request, auth) is None
 
 
 @pytest.mark.parametrize(("text", "reason"), [("   ", "no_image_text"), ("bad\x00text", "invalid_image_text")])

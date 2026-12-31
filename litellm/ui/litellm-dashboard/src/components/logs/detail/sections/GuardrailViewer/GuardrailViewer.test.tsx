@@ -251,6 +251,34 @@ describe("GuardrailViewer", () => {
     expect(untimedRow.queryByText(/^T\+/)).not.toBeInTheDocument();
   });
 
+  it("separates detector usage from cache hits and omits unreported metrics", async () => {
+    const user = userEvent.setup();
+    const data = makeGuardrailInformation({
+      guardrail_provider: "local_presidio",
+      guardrail_response: "",
+      guardrail_usage: {
+        llm_calls: 2,
+        llm_failures: 0,
+        llm_latency_ms: 135,
+        llm_total_tokens: 246,
+        onnx_cache_hits: 3,
+        other: 999,
+      },
+    });
+    renderWithProviders(<GuardrailViewer data={data} />);
+    await user.click(screen.getByText("pii-rail"));
+
+    const llm = within(screen.getByRole("region", { name: "LLM" }));
+    expect(llm.getByText("0")).toBeInTheDocument();
+    expect(llm.getByText("135")).toBeInTheDocument();
+    expect(llm.getByText("246")).toBeInTheDocument();
+    expect(llm.queryByText("Input tokens")).not.toBeInTheDocument();
+    const onnx = within(screen.getByRole("region", { name: "ONNX" }));
+    expect(onnx.getByText("Cache hits")).toBeInTheDocument();
+    expect(onnx.queryByText("Calls")).not.toBeInTheDocument();
+    expect(screen.queryByText("999")).not.toBeInTheDocument();
+  });
+
   it("calculates and displays masked entity totals", async () => {
     const user = userEvent.setup();
     const data = makeGuardrailInformation({

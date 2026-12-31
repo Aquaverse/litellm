@@ -42,6 +42,7 @@ from .analysis_cache import AnalysisCache
 from .attachment_vision import text_endpoint
 from .config import LocalPresidioConfig
 from .contact_checks import hide_check_results, requested_checks
+from .detector_metrics import DetectorMetrics, collect_metrics, is_policy_block
 from .dual_check import (
     DualCheckEngine,
     enforce_local_only_boundaries,
@@ -56,6 +57,7 @@ from .errors import (
     RecipientPolicyViolationFailure,
     raise_guardrail_blocked,
 )
+from .image_comparison import comparison_for
 from .image_redactor import (
     OcrManager,
     add_ocr_table_person_spans,
@@ -131,6 +133,7 @@ from .recognizers import (
     overlaps_ranges,
     remote_analysis_budget,
 )
+from .rejected_images import recover_expirations
 from .reply_fields import ReplyFields, contact_fields, direct_mailbox_role
 from .restorer import (
     TextRestorer,
@@ -468,6 +471,38 @@ def _scrub_logging_payload(kwargs: dict[str, object]) -> None:  # mutable-ok: re
         litellm_params.pop("served_output_texts", None)
 
 
+def scrub_rejection(data: object) -> None:
+    if not is_str_keyed_dict(data):
+        return
+    _ensure_no_payload_logging_controls(data)
+    logger: Final = data.get("litellm_logging_obj")
+    details: Final = as_str_mapping(getattr(logger, "model_call_details", None)) or {}
+    for bucket in (
+        data,
+        data.get("litellm_params"),
+        getattr(logger, "litellm_params", None),
+        details,
+        details.get("litellm_params"),
+    ):
+        if not is_str_keyed_dict(bucket):
+            continue
+        request = bucket.get("proxy_server_request")
+        if is_str_keyed_dict(request):
+            request.pop("body", None)
+        for key in (
+            "messages",
+            "input",
+            "instructions",
+            "prompt",
+            "system",
+            "tools",
+            "files",
+            "input_image",
+            "input_file",
+        ):
+            bucket.pop(key, None)
+
+
 class LocalPresidioGuardrail(CustomGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
@@ -493,6 +528,8 @@ class LocalPresidioGuardrail(CustomGuardrail):
         deps: Final = dependencies or LocalPresidioDependencies()
         resolved_cfg: Final = config or LocalPresidioConfig.from_env()
         self._config: Final = resolved_cfg
+        if resolved_cfg.attachment_vision:
+            recover_expirations()
         self._gender_detector: Final = deps.gender_detector
         self._public_persons: Final = load_public_persons(resolved_cfg.public_persons_path)
         self._detector: Final = PiiDetector(
@@ -1146,9 +1183,20 @@ class LocalPresidioGuardrail(CustomGuardrail):
             return data
 
         try:
-            return await self._protect_request(data, user_api_key_dict, cache, call_type)
+            with collect_metrics(self, data) as metrics:
+                metrics.images = comparison_for(self._config, data, user_api_key_dict)
+                try:
+                    result: Final = await self._protect_request(data, user_api_key_dict, cache, call_type, metrics)
+                except HTTPException as exc:
+                    if is_policy_block(exc):
+                        await metrics.save_text(data, blocked=True)
+                    await metrics.save_images(rejected=True)
+                    raise
+                await metrics.save_text(data, blocked=False)
+                await metrics.save_images()
+                return result
         except (Exception, asyncio.CancelledError):
-            _ensure_no_payload_logging_controls(data)
+            scrub_rejection(data)
             raise
 
     async def _protect_request(
@@ -1157,6 +1205,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         user_api_key_dict: UserAPIKeyAuth | None,
         cache: DualCache | None,
         call_type: CallTypesLiteral,
+        metrics: DetectorMetrics,
     ) -> dict[str, object]:  # mutable-ok: returns the request to the proxy hook
         t_total_start: Final = time.perf_counter()
         cfg: Final = self._config
@@ -1175,8 +1224,6 @@ class LocalPresidioGuardrail(CustomGuardrail):
             _ensure_no_retention_cache_controls(data)
 
         call_str: Final = str(call_type) if call_type else None
-        redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
-
         choices: Final = (
             session_choices(as_str_mapping(data.get("metadata")))
             if not policy.enabled
@@ -1186,8 +1233,11 @@ class LocalPresidioGuardrail(CustomGuardrail):
         )
         opted_out: Final = choices == (False, False) or not self._pii_replace_enabled(data)
         bypass: Final = not policy.enabled and (managed or opted_out)
+        if not (managed or is_internal_call or bypass or constraints.no_retention or constraints.local_only):
+            metrics.capture_text(data, cfg, user_api_key_dict)
+        redacted_secrets: Final = redact_and_verify_l4_secrets(data, cfg, call_type=call_str)
         protected_only: Final = not managed and (
-            not cfg.retain_business_payload_in_logs or cfg.attachment_vision is not None
+            not cfg.retain_business_payload_in_logs or cfg.attachment_vision is not None or cfg.text_llm is not None
         )
         if not managed and bypass:
             # A bypass has no protected provider copy, even when business payload logging is enabled.
@@ -1289,7 +1339,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         dialogue: Final = tuple(seg for seg in text_segments if seg.role != "system") if instructions else text_segments
         history: Final = (
             self._analysis_history(data, user_api_key_dict, cache, constraints)
-            if dialogue and cfg.remote_analyzer_url
+            if dialogue and (cfg.remote_analyzer_url or cfg.text_llm)
             else None
         )
         dialogue_counts: Final = (
@@ -1298,7 +1348,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
                 payload_version=payload_version,
                 is_internal_call=is_internal_call,
                 history=history,
-                qwen=None if is_internal_call else text_endpoint(cfg, constraints, policy),
+                endpoint=None if is_internal_call or managed else text_endpoint(cfg, constraints, policy),
             )
             if dialogue
             else (0, 0, 0, 0)
@@ -1581,18 +1631,22 @@ class LocalPresidioGuardrail(CustomGuardrail):
             []
         )
         cfg: Final = self._config
+        internal: Final = verify_internal_context_or_raise(request_data, cfg)
         policy: Final = evaluate_policy_intersection(request_data, cfg)
         constraints: Final = self._merge_policy_constraints(request_data, policy)
         enforce_local_only_boundaries(
             request_data, cfg, local_only=constraints.local_only, has_external_model_provider=False
         )
-        with remote_analysis_budget(cfg, qwen=text_endpoint(cfg, constraints, policy)):
+        with (
+            collect_metrics(self, request_data),
+            remote_analysis_budget(cfg, endpoint=None if internal else text_endpoint(cfg, constraints, policy)),
+        ):
             for txt in texts:
                 cleaned_txt, _ = await asyncio.to_thread(self._redact_and_detect_single, txt)
                 lang, spans, _ = await asyncio.to_thread(
                     self._detector.detect_pii_spans,
                     cleaned_txt,
-                    use_local_cache=not (cfg.qwen_text_enabled or constraints.no_retention),
+                    use_local_cache=not (cfg.text_llm or cfg.qwen_text_enabled or constraints.no_retention),
                 )
                 ensure_credentials_isolated(cleaned_txt, spans)
                 analyzed.append((cleaned_txt, lang, spans))

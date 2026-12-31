@@ -2401,6 +2401,51 @@ async def test_detector_timeout_is_traceable_and_retry_keeps_input(monkeypatch: 
 
 
 @pytest.mark.asyncio
+async def test_managed_admission_attaches_detector_usage_after_request_sanitization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import secrets
+
+    import respx
+
+    import litellm
+    from litellm.integrations.custom_guardrail import guardrail_log_entries
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio import LocalPresidioConfig, LocalPresidioGuardrail
+
+    endpoint: Final = "https://detector.example.org/v1"
+    route: Final = {
+        "enabled": True,
+        "allow_external_text": True,
+        "base_url": endpoint,
+        "model": "private-detector",
+        "api_key": secrets.token_hex(),
+    }
+    guard: Final = LocalPresidioGuardrail(config=LocalPresidioConfig.from_env({"text_llm": route}))
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    chat: Final = Chat.model_validate(
+        {"model": "demo", "max_tokens": 10, "messages": [{"role": "user", "content": "mail@example.org"}]}
+    )
+    store: Final = _admission_store(None, [], monkeypatch)
+    with respx.mock as provider:
+        provider.post(endpoint + "/chat/completions").respond(
+            json={
+                "model": "private-detector",
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": '{"items":[["EMAIL","mail@example.org"]]}'}}
+                ],
+                "usage": {"total_tokens": 17},
+            }
+        )
+        admitted: Final = await gateway_runtime.admit(store, "org", "bound", chat, "context")
+    data: Final = dict(admitted.sanitized())
+    admitted.publish_detector_metrics(data)
+    (entry,) = guardrail_log_entries(data)
+    assert entry["detection_method"] == "llm:private-detector"
+    assert (entry["guardrail_usage"] or {})["llm_total_tokens"] == 17
+    assert "mail@example.org" not in str(data)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [None, "privacy", "models", "providers", "preferences", "identity", "pricing"])
 async def test_admission_checks_protected_text_before_lock_and_rejects_stale_settings(
     changed: str | None, monkeypatch: pytest.MonkeyPatch

@@ -519,6 +519,41 @@ describe("TTFT column", () => {
 });
 
 describe("Request outcome", () => {
+  it("shows an explicit policy block separately from a failed detector and a successful redaction", () => {
+    const block = { guardrail_status: "guardrail_intervened", guardrail_action: "BLOCK" };
+    renderRows([
+      logEntry({ request_id: "rejected", status: "failure", metadata: { guardrail_information: [block] } }),
+      logEntry({
+        request_id: "timeout",
+        status: "failure",
+        metadata: { guardrail_information: [{ ...block, guardrail_status: "guardrail_failed_to_respond" }] },
+      }),
+      logEntry({ request_id: "redacted", status: "success", metadata: { guardrail_information: [block] } }),
+    ]);
+    expect(screen.getByText("Blocked")).toHaveClass("text-warning");
+    expect(screen.getByText("Failure")).toHaveClass("text-destructive");
+    expect(screen.getByText("Success")).toBeInTheDocument();
+  });
+
+  it("recognizes an older credential rejection with no guardrail event", async () => {
+    const user = userEvent.setup();
+    renderRows([
+      logEntry({
+        status: "failure",
+        metadata: {
+          applied_guardrails: ["local-pii"],
+          error_information: {
+            error_code: "422",
+            error_message: "attachment_credential",
+            error_class: "HTTPException",
+          },
+        },
+      }),
+    ]);
+    await user.hover(screen.getByText("Blocked"));
+    expect(await screen.findByText("Blocked by PII protection")).toBeInTheDocument();
+  });
+
   it("shows a failed agent outcome even when metadata has no status", () => {
     renderRows([logEntry({ call_type: "asend_message", status: "failure", session_total_count: 4 })]);
     expect(screen.getByText("Failure")).toBeInTheDocument();

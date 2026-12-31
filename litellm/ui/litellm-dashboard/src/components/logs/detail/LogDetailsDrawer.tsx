@@ -16,7 +16,13 @@ import { LogDetailContent, GuardrailJumpLink } from "./LogDetailContent";
 import { sessionSpendLogsCall } from "../../networking";
 import { useQuery } from "@tanstack/react-query";
 import { getSpendString } from "@/utils/dataUtils";
-import { normalizeGuardrailEntries, readMetaString, sortSessionLogs, SessionLogSortMode } from "./utils";
+import {
+  getRequestOutcome,
+  normalizeGuardrailEntries,
+  readMetaString,
+  sortSessionLogs,
+  SessionLogSortMode,
+} from "./utils";
 import { useLogDetails } from "@/app/(dashboard)/hooks/logDetails/useLogDetails";
 import { useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
@@ -266,8 +272,11 @@ export function LogDetailsDrawer({
   const metadata = currentLog?.metadata || {};
 
   // Status display values
-  const statusLabel = metadata.status === "failure" ? t("logs.detail.drawer.failure") : t("logs.detail.drawer.success");
-  const statusColor = metadata.status === "failure" ? ("error" as const) : ("success" as const);
+  const outcome = getRequestOutcome(currentLog ?? {});
+  const statusLabel = outcome.credentialBlock
+    ? t("logs.detail.content.credentialBlock.title")
+    : t(`logs.request.columns.${outcome.status}`);
+  const statusColor = ({ success: "success", failure: "error", blocked: "warning" } as const)[outcome.status];
   const environment = metadata?.user_api_key_team_alias || "default";
 
   const totalSessionCost = sessionLogs.reduce((sum, row) => sum + (row.spend || 0), 0);

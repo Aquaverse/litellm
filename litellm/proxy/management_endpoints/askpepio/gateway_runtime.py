@@ -45,6 +45,8 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat import (
     protect_chat,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.detector_metrics import DetectorMetrics, collect_metrics
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.image_comparison import ImageComparison, comparison_for
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.input_sources import session_choices
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     Hit,
@@ -54,6 +56,7 @@ from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     Protection,
     Source,
     gateway_detector,
+    gateway_guardrail,
     managed_pages,
 )
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.reply_fields import ReplyFields
@@ -225,6 +228,11 @@ class Managed:
     fallback_model: str | None = None
     context_id: str | None = field(default=None, repr=False)
     output_limit: int | None = None
+    detector_metrics: DetectorMetrics | None = field(default=None, repr=False, compare=False)
+
+    def publish_detector_metrics(self, data: object) -> None:
+        if self.detector_metrics is not None:
+            self.detector_metrics.publish(gateway_guardrail(), data)
 
     def observe(self, org: str) -> ChatAttempts:
         return ChatAttempts(
@@ -433,6 +441,9 @@ async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
         chat,
         request.headers.get("x-askpepio-context"),
         layout=layout,
+        comparison=comparison_for(gateway_detector().config, fields, auth, request.headers)
+        if layout and layout.attachments
+        else None,
         cache=proxy_server.hook_cache if proxy_server.hook_cache.redis_cache is not None else None,
     )
     request.state.enterprise_admission = result  # rebind-ok: retain request-local restore map
@@ -738,6 +749,7 @@ async def admit(
     *,
     layout: Layout | None = None,
     cache: DualCache | None = None,
+    comparison: ImageComparison | None = None,
 ) -> Managed:
     call_id: Final = str(uuid4())
     start: Final = time.monotonic()
@@ -792,11 +804,10 @@ async def admit(
     options: Final[tuple[Source, ...]] = ("body", "attachment")
     effective: Final = tuple(src for src in options if privacy.enabled(src, prefs))
     pool: Final = _PRIVACY_POOL if effective or privacy.requires_attachment_scan(prefs) else None
-    ctx: Final = copy_context()
 
     def check_for_admission() -> _Checked:
         try:
-            return ctx.run(_check, chat, layout, access, org, cache, (privacy, prefs))
+            return _check(chat, layout, access, org, cache, (privacy, prefs))
         except PrivacyBlocked as exc:
             # Vision stops before classification and reports distinct reasons, not individual text spans.
             hits: Final = tuple(
@@ -805,7 +816,9 @@ async def admit(
             )
             return _Checked(Protection((), hits, {}, True, block_reasons=exc.reasons), (), None)
 
-    checked: Final = await asyncio.get_running_loop().run_in_executor(pool, check_for_admission)
+    with collect_metrics() as detector_metrics:
+        detector_metrics.images = comparison
+        checked: Final = await asyncio.get_running_loop().run_in_executor(pool, copy_context().run, check_for_admission)
     protected, messages, tools = checked.protected, checked.messages, checked.tools
     elapsed: Final = round((time.monotonic() - start) * 1000)
     outcome: Final = "replaced" if protected.hits else "no_match" if effective else "disabled"
@@ -898,6 +911,7 @@ async def admit(
         raise HTTPException(429 if reason in ("budget_exceeded", "daily_limit") else 403, reason, headers=headers)
     metadata: Final = chat.metadata or {}
     permits_logging: Final = not metadata.get("turn_off_message_logging") and not _no_retention(metadata)
+    await detector_metrics.save_images(allowed=permits_logging and protected.allow_message_logging)
     return Managed(
         call_id,
         chat.model,
@@ -919,6 +933,7 @@ async def admit(
         ),
         context_id=context_id,
         output_limit=bound,
+        detector_metrics=detector_metrics,
         hidden_checks=protected.hidden_checks,
         reply_fields=protected.reply_fields,
         allow_message_logging=protected.allow_message_logging and permits_logging,

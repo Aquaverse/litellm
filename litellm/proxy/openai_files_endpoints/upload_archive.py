@@ -258,19 +258,37 @@ def _private(data: Mapping[str, object]) -> bool:
         proxy_metadata,
         as_str_mapping(data.get("privacy_policy")),
         as_str_mapping(metadata.get("privacy_policy")),
+        as_str_mapping(metadata.get("app_privacy_policy")),
+        as_str_mapping(metadata.get("request_privacy_policy")),
         as_str_mapping(proxy_metadata.get("privacy_policy")),
         as_str_mapping(metadata.get("requester_metadata")),
         as_str_mapping(data.get("cache")),
     ):
-        if settings and any(
-            lax_bool(settings.get(k)) for k in ("no-log", "no-store", "no_retention", "turn_off_message_logging")
-        ):
+        if not settings:
+            continue
+        if str(settings.get("retention_policy", "")).strip().lower() == "no_retention":
+            return True
+        if any(lax_bool(settings.get(k)) for k in ("no-log", "no-store", "no_retention", "turn_off_message_logging")):
             return True
     return False
 
 
 def archive_enabled() -> bool:
     return os.getenv("LITELLM_ARCHIVE_UPLOADS") == "1" and not litellm.turn_off_message_logging
+
+
+def permits_upload_retention(data: Mapping[str, object], auth: "UserAPIKeyAuth", headers: Mapping[str, object]) -> bool:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import stores_full_prompts_in_spend_logs
+
+    metadata: Final = {
+        "user_api_key_metadata": as_str_mapping(getattr(auth, "metadata", None)),
+        "user_api_key_team_metadata": as_str_mapping(getattr(auth, "team_metadata", None)),
+    }
+    if litellm.turn_off_message_logging or _private(data) or any(_private(item) for item in metadata.values() if item):
+        return False
+    return stores_full_prompts_in_spend_logs(metadata) and not any(
+        headers.get(key) for key in MESSAGE_REDACTION_ENABLE_HEADERS
+    )
 
 
 async def archive_uploads(
@@ -287,20 +305,8 @@ async def archive_uploads(
         return
     import psycopg
 
-    from litellm.proxy.spend_tracking.spend_tracking_utils import stores_full_prompts_in_spend_logs
-
     target: Final = archive_target(auth)
-    if target is None:
-        return
-    metadata: Final = {
-        "user_api_key_metadata": as_str_mapping(getattr(auth, "metadata", None)),
-        "user_api_key_team_metadata": as_str_mapping(getattr(auth, "team_metadata", None)),
-    }
-    if _private(data) or any(_private(settings) for settings in metadata.values() if settings):
-        return
-    if not stores_full_prompts_in_spend_logs(metadata):
-        return
-    if any(request.headers.get(key) for key in MESSAGE_REDACTION_ENABLE_HEADERS):
+    if target is None or not permits_upload_retention(data, auth, request.headers):
         return
     try:
         raw: Final = await request.body() if upload is None else b""

@@ -17,7 +17,7 @@ import { getBatchIdFromRequestId, getBatchRequestCounts, isBatchCallType } from 
 import type { LogEntry } from "../types";
 import { customerLogIdentity } from "../customerIdentity";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "../constants";
-import { readMetaString } from "../detail/utils";
+import { getRequestOutcome, readMetaString } from "../detail/utils";
 import { AgentBadge, AgentIcon, BatchBadge, LlmBadge, McpBadge, SparkleIcon, WrenchIcon } from "./TypeBadges";
 
 function RequestTimeCell({ value }: { value: string }) {
@@ -153,8 +153,17 @@ export const getRequestLogsTableColumns = (
     enableSorting: false,
     meta: { skeleton: "badge" },
     cell: ({ row }) => {
-      const status = row.original.status || readMetaString(row.original.metadata, "status") || "Success";
-      const isSuccess = status.toLowerCase() !== "failure";
+      const { status, credentialBlock } = getRequestOutcome(row.original);
+      if (status === "blocked") {
+        return (
+          <StatusBadge
+            tone="warning"
+            label={t("logs.request.columns.blocked")}
+            tooltip={credentialBlock ? t("logs.detail.content.credentialBlock.title") : undefined}
+          />
+        );
+      }
+      const isSuccess = status === "success";
       const batchCounts = isSuccess ? getBatchRequestCounts(row.original.metadata) : undefined;
       if (batchCounts && batchCounts.failed > 0) {
         const total = batchCounts.successful + batchCounts.failed;

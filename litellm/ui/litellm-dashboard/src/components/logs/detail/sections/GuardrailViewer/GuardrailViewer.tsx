@@ -8,6 +8,8 @@ import BedrockGuardrailDetails, {
 } from "@/components/logs/detail/sections/GuardrailViewer/BedrockGuardrailDetails";
 import ContentFilterDetails from "./ContentFilterDetails";
 import CompliancePanel from "./CompliancePanel";
+import DetectorUsage from "./DetectorUsage";
+import ImageComparison from "./ImageComparison";
 import { getSpendString } from "@/utils/dataUtils";
 
 // ── Interfaces ──────────────────────────────────────────────────────────────
@@ -59,12 +61,14 @@ interface GuardrailInformation {
   alert_recipients?: string[];
   risk_score?: number;
   guardrail_usage?: Record<string, number>;
+  image_comparison_id?: string;
   guardrail_cost?: number;
   guardrail_cost_in_spend?: boolean;
 }
 
 interface GuardrailViewerProps {
   data: GuardrailInformation | GuardrailInformation[];
+  previewedImageId?: string;
   accessToken?: string | null;
   logEntry?: {
     request_id: string;
@@ -536,7 +540,7 @@ const formatGuardrailCost = (cost: number): string => {
   return getSpendString(cost, 8);
 };
 
-const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
+const EvaluationCard = ({ entry, previewedImageId }: { entry: GuardrailInformation; previewedImageId?: string }) => {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const outcome = getEntryOutcome(entry);
@@ -662,7 +666,10 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
         <div className="flex items-center gap-3 shrink-0">
           <span className="text-sm text-muted-foreground font-mono">{durationStr}</span>
           {entry.detection_method && (
-            <span className="px-2 py-0.5 bg-muted text-muted-foreground border border-border rounded-sm text-[11px] font-medium">
+            <span
+              className="max-w-48 truncate px-2 py-0.5 bg-muted text-muted-foreground border border-border rounded-sm text-[11px] font-medium"
+              title={entry.detection_method}
+            >
               {entry.detection_method.split(",")[0].trim()}
             </span>
           )}
@@ -673,6 +680,18 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
       {/* Expanded details */}
       {expanded && (
         <div className="border-t border-border px-4 py-3">
+          {guardrailProvider === "local_presidio" && entry.guardrail_usage && (
+            <DetectorUsage usage={entry.guardrail_usage} />
+          )}
+          {guardrailProvider === "local_presidio" &&
+            entry.image_comparison_id &&
+            entry.image_comparison_id !== previewedImageId && (
+              <ImageComparison
+                key={entry.image_comparison_id}
+                identifier={entry.image_comparison_id}
+                blocked={entry.guardrail_status === "guardrail_intervened"}
+              />
+            )}
           {/* Classification details for llm-judge */}
           {classification && (
             <div className="mb-3 bg-muted rounded-lg p-3 space-y-1">
@@ -764,7 +783,7 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
 
 // ── Main Component ──────────────────────────────────────────────────────────
 
-const GuardrailViewer = ({ data, accessToken, logEntry }: GuardrailViewerProps) => {
+const GuardrailViewer = ({ data, accessToken, logEntry, previewedImageId }: GuardrailViewerProps) => {
   const { t } = useTranslation();
   const guardrailEntries = useMemo(() => {
     return Array.isArray(data)
@@ -886,7 +905,11 @@ const GuardrailViewer = ({ data, accessToken, logEntry }: GuardrailViewerProps) 
           </h4>
           <div className="space-y-3">
             {guardrailEntries.map((entry, index) => (
-              <EvaluationCard key={`${entry.guardrail_name ?? "guardrail"}-${index}`} entry={entry} />
+              <EvaluationCard
+                key={`${entry.guardrail_name ?? "guardrail"}-${index}`}
+                entry={entry}
+                previewedImageId={previewedImageId}
+              />
             ))}
           </div>
         </div>

@@ -133,8 +133,8 @@ def extract_privacy_constraints(
     top_policy: Final = as_str_mapping(data.get("privacy_policy"))
     sources: Final = (meta_policy, top_policy, meta, req_meta, data)
 
-    local_only: Final = bool(_pick_flag("local_only", sources, config.local_only))
-    no_retention: Final = bool(_pick_flag("no_retention", sources, config.default_no_retention))
+    local_only: Final = config.local_only or any(_pick_flag("local_only", (source,)) for source in sources)
+    no_retention: Final = config.default_no_retention or any(_infer_no_retention((source,)) for source in sources)
     explicit_auth: Final = bool(_pick_flag("require_privacy_authorization", sources, False))
     allowed_recipients: Final = _pick_str_set("allowed_recipients", sources, config.allowed_recipients, lower=True)
     allowed_regions: Final = _pick_str_set("allowed_regions", sources, config.allowed_regions, lower=True)

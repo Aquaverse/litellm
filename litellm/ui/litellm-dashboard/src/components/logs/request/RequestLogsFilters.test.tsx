@@ -271,7 +271,7 @@ describe("RequestLogsFilters", () => {
   it.each([
     ["", "All Statuses"],
     ["success", "Success"],
-    ["failure", "Failure"],
+    ["failure", "Failure or blocked"],
   ])("shows the human label on the Status trigger for %s", async (status, label) => {
     renderFilters(status === "" ? {} : { [LOG_FILTER_IDS.STATUS]: status });
 

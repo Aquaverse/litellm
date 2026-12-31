@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from litellm.caching.dual_cache import DualCache
 
 from .analysis_cache import AnalysisCache, OnnxAnalysis
+from .detector_metrics import cache_hit
 from .input_sources import InputRanges
 from .models import DetectedEntity, SpanTuple
 from .recognizers import (
@@ -158,6 +159,7 @@ def dialogue_analyses(
     results: Final[dict[str, OnnxAnalysis]] = {  # mutable-ok: add successful cold scans to prior message hits
         text: OnnxAnalysis(cached=hits[key]) for text, key in keys.items() if key in hits
     }
+    cache_hit("onnx", count=len(results))
     for text, key in standalone.items():
         if text not in results and key in hits:
             results[text] = OnnxAnalysis(chunks=history, prefetched=(key, hits[key]))

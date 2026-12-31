@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { LogEntry } from "../types";
-import { AutoRouterTag } from "@/components/shared/table_cells";
+import { AutoRouterTag, StatusBadge, type StatusTone } from "@/components/shared/table_cells";
 import { ClassifyTag } from "./ClassifyTag";
 import { SidebarToggle } from "./SidebarToggle";
 import { getProviderLogoAndName } from "../../provider_info_helpers";
@@ -20,7 +20,7 @@ interface DrawerHeaderProps {
   onPrevious: () => void;
   onNext: () => void;
   statusLabel: string;
-  statusColor: "error" | "success";
+  statusColor: StatusTone;
   environment: string;
   isSidebarCollapsed: boolean;
   onToggleSidebar: () => void;
@@ -217,7 +217,7 @@ function StatusBar({
 }: {
   log: LogEntry;
   statusLabel: string;
-  statusColor: "error" | "success";
+  statusColor: StatusTone;
   environment: string;
 }) {
   const { t, i18n } = useTranslation();
@@ -225,7 +225,7 @@ function StatusBar({
   const zone = useRequestLogTimeZone();
   return (
     <div className="flex items-center gap-3">
-      <Badge variant={statusColor === "error" ? "destructive" : "secondary"}>{statusLabel}</Badge>
+      <StatusBadge tone={statusColor} label={statusLabel} />
       <Badge variant="outline">{t("logs.detail.header.environment", { environment })}</Badge>
       <div className="flex items-center gap-2">
         <span className="text-[13px] text-muted-foreground">

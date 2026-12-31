@@ -6,6 +6,10 @@ import { GuardrailJumpLink, LogDetailContent } from "./LogDetailContent";
 import type { LogEntry } from "../types";
 import { toast } from "@/lib/toast";
 
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ userRole: "Admin", isViewOnly: false, accessToken: "<API_KEY>" }),
+}));
+
 vi.mock("./sections/GuardrailViewer/GuardrailViewer", () => ({
   default: ({ data }: { data: unknown }) => <div data-testid="guardrail-viewer">{JSON.stringify(data)}</div>,
 }));
@@ -79,6 +83,86 @@ describe("LogDetailContent", () => {
     render(<LogDetailContent logEntry={createLogEntry({ user: undefined })} />);
 
     expect(screen.queryByText("User")).not.toBeInTheDocument();
+  });
+
+  it("shows a credential intervention and the admin preview instead of a provider error", () => {
+    const logEntry = createLogEntry({
+      metadata: {
+        status: "failure",
+        error_information: {
+          error_code: "422",
+          error_message: "422: attachment_credential",
+          error_class: "HTTPException",
+        },
+        guardrail_information: [
+          {
+            guardrail_provider: "local_presidio",
+            guardrail_mode: "pre_call",
+            guardrail_status: "guardrail_intervened",
+            detection_method: "local_ocr",
+            guardrail_action: "BLOCK",
+            violation_categories: ["PASSWORD"],
+            original_text_id: "80bb8b7f-b14c-4769-a3dc-1bc4815fd877",
+            image_comparison_id: "96735427-c86c-4e48-b345-88c50bbef976",
+          },
+        ],
+      },
+    });
+    render(<LogDetailContent logEntry={logEntry} />);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Blocked by PII protection");
+    expect(alert).toHaveTextContent("Local OCR");
+    expect(alert).toHaveTextContent("PASSWORD");
+    expect(alert).toHaveTextContent("Not called");
+    expect(within(alert).getByRole("button", { name: /View blocked image/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /View original text/ })).toBeInTheDocument();
+    expect(screen.queryByText("Request Failed")).not.toBeInTheDocument();
+  });
+
+  it("hides the legacy inline request and does not invent a category, OCR source or preview", async () => {
+    const user = userEvent.setup();
+    const logEntry = createLogEntry({
+      proxy_server_request: { messages: [{ role: "user", content: "legacy-image-payload" }] },
+      metadata: {
+        status: "failure",
+        error_information: {
+          error_code: "422",
+          error_message: "422: attachment_credential",
+          error_class: "HTTPException",
+        },
+        guardrail_information: [],
+        applied_guardrails: ["local-pii"],
+      },
+    });
+    render(<LogDetailContent logEntry={logEntry} />);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Sensitive credentials");
+    expect(alert).toHaveTextContent("Local attachment check");
+    expect(alert).not.toHaveTextContent("PASSWORD");
+    expect(screen.queryByRole("button", { name: /View blocked image/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /View original text/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "JSON", exact: true }));
+    expect(screen.getByText(/The original request is hidden/)).toBeInTheDocument();
+    expect(screen.queryByText(/legacy-image-payload/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Response", exact: true }));
+    expect(screen.getByRole("tabpanel", { name: "Response" })).toHaveTextContent("422: attachment_credential");
+  });
+
+  it("keeps the rejection reason without labeling an explicit block as a model failure", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          status: "failure",
+          metadata: {
+            guardrail_information: [{ guardrail_status: "guardrail_intervened", guardrail_action: "BLOCK" }],
+            error_information: { error_code: 403, error_message: "Rejected by policy" },
+          },
+        })}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Request blocked by a guardrail");
+    expect(screen.getByRole("alert")).toHaveTextContent("Rejected by policy");
+    expect(screen.queryByText("Request Failed")).not.toBeInTheDocument();
   });
 
   it("should display error alert when request has failed", () => {

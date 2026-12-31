@@ -3866,6 +3866,8 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "guardrail_id",
         "policy_template",
         "detection_method",
+        "image_comparison_id",
+        "original_text_id",
         "confidence_score",
         "patterns_checked",
         "alert_recipients",
@@ -3911,6 +3913,9 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
 
     detection_method: str | None
     """How detection was performed: 'regex', 'keyword', 'llm-judge', 'presidio', etc."""
+
+    image_comparison_id: ReadOnly[str]
+    original_text_id: ReadOnly[str]
 
     confidence_score: float | None
     """For LLM-judge guardrails: confidence score 0.0-1.0"""
@@ -4001,6 +4006,8 @@ class GuardrailTracingDetail(TypedDict, total=False):
     guardrail_id: str | None
     policy_template: str | None
     detection_method: str | None
+    image_comparison_id: ReadOnly[str]
+    original_text_id: ReadOnly[str]
     confidence_score: float | None
     classification: dict | None
     match_details: list[dict] | None

@@ -1,4 +1,5 @@
 import type { TFunction } from "i18next";
+import type { LogEntry } from "../types";
 
 export const readMetaString = (metadata: Record<string, unknown> | undefined, key: string): string | undefined => {
   const value = metadata?.[key];
@@ -71,6 +72,68 @@ export function normalizeGuardrailEntries(guardrailInfo: any): any[] {
   if (Array.isArray(guardrailInfo)) return guardrailInfo;
   if (guardrailInfo) return [guardrailInfo];
   return [];
+}
+
+const credentialCategories = new Set([
+  "LOGIN_ACCOUNT",
+  "PUBLIC_KEY",
+  "PRIVATE_KEY",
+  "PASSWORD",
+  "API_KEY",
+  "SECRET",
+  "JWT",
+  "OTP",
+  "CVV_CVC",
+  "PIN",
+  "RECOVERY_CODE",
+]);
+
+export function getCredentialBlock(metadata: LogEntry["metadata"], status = readMetaString(metadata, "status")) {
+  if (!metadata || (status !== "failure" && status !== "blocked")) return null;
+  const error = metadata.error_information;
+  if (error?.error_code !== "422" && error?.error_code !== 422) return null;
+  if (error.error_message !== "422: attachment_credential" && error.error_message !== "attachment_credential")
+    return null;
+
+  const entries = normalizeGuardrailEntries(metadata.guardrail_information);
+  const block = entries.find(
+    (entry) =>
+      entry?.guardrail_provider === "local_presidio" &&
+      entry.guardrail_mode === "pre_call" &&
+      entry.guardrail_status === "guardrail_intervened",
+  );
+  const legacy =
+    entries.length === 0 &&
+    error.error_class === "HTTPException" &&
+    Array.isArray(metadata.applied_guardrails) &&
+    metadata.applied_guardrails.includes("local-pii");
+  if (!block && !legacy) return null;
+
+  const categories: unknown[] = Array.isArray(block?.violation_categories) ? block.violation_categories : [];
+  const method = readMetaString(block, "detection_method");
+  return {
+    localOcr: method?.split("+").includes("local_ocr") ?? false,
+    categories: categories.filter(
+      (value): value is string => typeof value === "string" && credentialCategories.has(value),
+    ),
+    imageId: readMetaString(block, "image_comparison_id"),
+  };
+}
+
+export type CredentialBlock = NonNullable<ReturnType<typeof getCredentialBlock>>;
+
+export function getRequestOutcome(log: Pick<LogEntry, "status" | "metadata">) {
+  const status = (log.status || readMetaString(log.metadata, "status"))?.toLowerCase();
+  if (status !== "failure" && status !== "blocked") return { status: "success", credentialBlock: null } as const;
+
+  const credentialBlock = getCredentialBlock(log.metadata, status);
+  const blocked =
+    status === "blocked" ||
+    credentialBlock !== null ||
+    normalizeGuardrailEntries(log.metadata?.guardrail_information).some(
+      (entry) => entry?.guardrail_status === "guardrail_intervened" && entry.guardrail_action === "BLOCK",
+    );
+  return { status: blocked ? "blocked" : "failure", credentialBlock } as const;
 }
 
 /**
