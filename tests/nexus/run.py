@@ -262,6 +262,7 @@ def main() -> int:
         return subprocess.run(
             [
                 sys.executable,
+                "-I",
                 "-m",
                 "tests.e2e.management.disclosure",
                 str(args.regression.resolve()),
