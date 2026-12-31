@@ -10,6 +10,8 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from itertools import chain, groupby, islice
+from queue import Empty, SimpleQueue
+from threading import Event
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self, TypeAlias
 
@@ -782,12 +784,30 @@ def _detect_fields(
     if len(pending) < 2 or not cfg.remote_analyzer_url or not parallel:
         return detect(tuple(needed))
 
-    # Keep independent model inputs and share the request deadline, cancellation event and analyzer semaphore.
+    queue: Final = SimpleQueue[str]()
+    for field_text in pending:
+        queue.put(field_text)
+    stopped: Final = Event()
+
+    def fields() -> Iterator[str]:
+        while not stopped.is_set():
+            try:
+                yield queue.get_nowait()
+            except Empty:
+                return
+
+    def drain() -> Mapping[str, tuple[Match, ...]]:
+        try:
+            return {text: _detected(text, needed[text], detector, analyses[text]) for text in fields()}
+        except BaseException:
+            stopped.set()
+            raise
+
+    cached: Final = tuple(text for text, analysis in analyses.items() if not analysis.pending)
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="presidio-fields") as worker:
-        other: Final = worker.submit(copy_context().run, detect, pending[1::2])
-        first: Final = detect(pending[::2])
-        cached: Final = detect(tuple(text for text, analysis in analyses.items() if not analysis.pending))
-        return {**first, **other.result(), **cached}
+        other: Final = worker.submit(copy_context().run, drain)
+        first: Final = drain()
+        return {**first, **other.result(), **detect(cached)}
 
 
 def _analyze_fields(

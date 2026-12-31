@@ -1070,6 +1070,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         auth: UserAPIKeyAuth | None,
         cache: DualCache | None,
         constraints: RequestPrivacyConstraints,
+        join_scope: str,
     ) -> AnalysisCache | None:
         cfg: Final = self._config
         if constraints.no_retention or cfg.session_map_ttl_seconds <= 0:
@@ -1078,7 +1079,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         if not scope and auth is not None:
             return None
         shared: Final = (cache or self._shared_analysis_cache) if scope and not constraints.local_only else None
-        return AnalysisCache(shared or self._local_analysis_cache, cfg, scope)
+        return AnalysisCache(shared or self._local_analysis_cache, cfg, scope, join_scope=join_scope if auth else "")
 
     async def _collect_image_segments(
         self,
@@ -1338,7 +1339,7 @@ class LocalPresidioGuardrail(CustomGuardrail):
         instructions: Final = tuple(seg for seg in text_segments if seg.role == "system")
         dialogue: Final = tuple(seg for seg in text_segments if seg.role != "system") if instructions else text_segments
         history: Final = (
-            self._analysis_history(data, user_api_key_dict, cache, constraints)
+            self._analysis_history(data, user_api_key_dict, cache, constraints, raw_session_key)
             if dialogue and (cfg.remote_analyzer_url or cfg.text_llm)
             else None
         )

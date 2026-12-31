@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import date
 from functools import lru_cache
 from types import MappingProxyType
@@ -17,9 +17,10 @@ from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 
 from .analysis_cache import AnalysisCache
 from .config import AttachmentVision, TextEndpoint
-from .detector_metrics import cache_hit, detector_call
+from .detector_metrics import DetectorTrace, cache_hit, detector_call, detector_phase
 from .errors import DetectorExecutionError
 from .models import DetectedEntity
+from .qwen_scheduling import DetectorSlots, qwen_slots, share_detection
 
 _BIRTH: Final = re.compile(
     r"(?<![发产学先男女考医])生于|出生(?:日期|时间|年月|在)|(?<![发产])生日(?!志|期)|生辰|"
@@ -93,7 +94,7 @@ class _Content(BaseModel):
 
 
 @lru_cache(maxsize=16)
-def qwen_slots(limit: int, pool: str = "vision") -> threading.BoundedSemaphore:
+def _external_slots(limit: int, pool: str) -> threading.BoundedSemaphore:
     return threading.BoundedSemaphore(limit)
 
 
@@ -113,6 +114,67 @@ def _align(text: str, result: DetectorResult, tags: Mapping[str, str], detector:
                 raise DetectorExecutionError("Too many text matches", detector=detector)
             rows.append(DetectedEntity(match.start(), match.end(), tags[tag], 1.0, context_validated=True))
     return tuple(sorted(rows, key=lambda row: row.start))
+
+
+def _request(
+    text: str,
+    endpoint: TextEndpoint,
+    tags: Mapping[str, str],
+    cancelled: threading.Event,
+    remaining: Callable[[], float],
+) -> tuple[DetectedEntity, ...]:
+    legacy: Final = isinstance(endpoint, AttachmentVision)
+    detector: Final = "qwen_text" if legacy else "text_llm"
+    model: Final = endpoint.model if legacy else ""
+    prompt: Final = _PROMPT + ", ".join(tags)
+    slots: Final = (
+        qwen_slots(endpoint.concurrency) if legacy else _external_slots(endpoint.concurrency, endpoint.base_url)
+    )
+    with detector_phase("llm", model, "queue"):
+        acquired: Final = (
+            slots.acquire(timeout=remaining(), cancelled=cancelled.is_set)
+            if isinstance(slots, DetectorSlots)
+            else slots.acquire(timeout=remaining())
+        )
+    if not acquired:
+        raise DetectorExecutionError("Text queue timeout", code="detector_timeout", detector=detector)
+    try:
+        client: Final = _client(endpoint.base_url)
+        timeout: Final = remaining()
+        with detector_call("llm", endpoint.model) as attempt:
+            with detector_phase("llm", model, "http"):
+                response: Final = client.post(
+                    endpoint.base_url.rstrip("/") + "/chat/completions",
+                    headers={"Authorization": "Bearer " + endpoint.api_key.get_secret_value()},
+                    timeout=timeout,
+                    extensions={"trace": DetectorTrace("llm", model)} if legacy else None,
+                    json={
+                        "model": endpoint.model,
+                        "messages": (
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": text},
+                        ),
+                        "temperature": 0,
+                        **({"enable_thinking": False} if legacy else {}),
+                        "max_tokens": 2048,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+            with detector_phase("llm", model, "parse"):
+                response.raise_for_status()
+                result: Final = DetectorResult.model_validate_json(response.content)
+                attempt.usage = result.usage
+                if result.model != endpoint.model:
+                    raise DetectorExecutionError("Unexpected detector model", detector=detector)
+                aligned: Final = _align(text, result, tags, detector)
+                remaining()
+                return aligned
+    except httpx.TimeoutException:
+        raise DetectorExecutionError("Text analysis timeout", code="detector_timeout", detector=detector) from None
+    except (httpx.HTTPError, ValidationError, ValueError, OSError):
+        raise DetectorExecutionError("Text analysis failed", detector=detector) from None
+    finally:
+        slots.release()
 
 
 def analyze_text(
@@ -136,47 +198,23 @@ def analyze_text(
     if not tags or not text.strip():
         return ()
     remaining()
+    model: Final = endpoint.model if legacy else ""
     key: Final = history.llm_key(text, endpoint.base_url, endpoint.model, detector) if history else ""
-    cached: Final = history.load_chunk(key) if history else None
-    if cached is not None:
-        cache_hit("llm", endpoint.model)
-        return cached
-    slots: Final = qwen_slots(endpoint.concurrency) if legacy else qwen_slots(endpoint.concurrency, endpoint.base_url)
-    if not slots.acquire(timeout=remaining()):
-        raise DetectorExecutionError("Text queue timeout", code="detector_timeout", detector=detector)
-    try:
-        client: Final = _client(endpoint.base_url)
-        timeout: Final = remaining()
-        with detector_call("llm", endpoint.model) as attempt:
-            response: Final = client.post(
-                endpoint.base_url.rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + endpoint.api_key.get_secret_value()},
-                timeout=timeout,
-                json={
-                    "model": endpoint.model,
-                    "messages": (
-                        {"role": "system", "content": _PROMPT + ", ".join(tags)},
-                        {"role": "user", "content": text},
-                    ),
-                    "temperature": 0,
-                    **({"enable_thinking": False} if legacy else {}),
-                    "max_tokens": 2048,
-                    "response_format": {"type": "json_object"},
-                },
-            )
-            response.raise_for_status()
-            result: Final = DetectorResult.model_validate_json(response.content)
-            attempt.usage = result.usage
-            if result.model != endpoint.model:
-                raise DetectorExecutionError("Unexpected detector model", detector=detector)
-            rows: Final = _align(text, result, tags, detector)
+
+    def resolve() -> tuple[DetectedEntity, ...]:
+        if history:
+            with detector_phase("llm", model, "cache_read"):
+                cached: Final = history.load_chunk(key)
             remaining()
-    except httpx.TimeoutException:
-        raise DetectorExecutionError("Text analysis timeout", code="detector_timeout", detector=detector) from None
-    except (httpx.HTTPError, ValidationError, ValueError, OSError):
-        raise DetectorExecutionError("Text analysis failed", detector=detector) from None
-    finally:
-        slots.release()
-    if history and len(rows) <= 128:
-        history.save_chunk(key, rows)
-    return rows
+            if cached is not None:
+                cache_hit("llm", endpoint.model)
+                return cached
+        rows: Final = _request(text, endpoint, tags, cancelled, remaining)
+        if history and len(rows) <= 128:
+            history.save_chunk(key, rows)
+        return rows
+
+    if legacy and history and history.join_scope:
+        flight_key: Final = f"{key}:{history.join_scope}:{id(endpoint)}:{tuple(tags.items())}"
+        return share_detection(flight_key, model, resolve, remaining)
+    return resolve()

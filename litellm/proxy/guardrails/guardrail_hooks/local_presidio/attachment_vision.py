@@ -18,9 +18,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 
 from .config import AttachmentVision, LocalPresidioConfig, TextEndpoint, TextLLM
-from .detector_metrics import capture_credential_block, capture_image, capture_rejection, detector_call
+from .detector_metrics import (
+    DetectorTrace,
+    capture_credential_block,
+    capture_image,
+    capture_rejection,
+    detector_call,
+    detector_phase,
+)
 from .models import DetectedEntity, ReplacementEdit, SpanTuple
-from .qwen_text import DetectorResult, qwen_slots
+from .qwen_scheduling import qwen_slots
+from .qwen_text import DetectorResult
 from .recipient_policy import RequestPrivacyConstraints
 from .recognizers import find_execution_secrets, iter_execution_secret_candidates
 from .tiered_policy import EffectiveRequestPolicy
@@ -228,8 +236,9 @@ def _extract(
     )
     content: Final = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url(png)}}]
     slots: Final = qwen_slots(cfg.concurrency)
-    if not slots.acquire(timeout=remaining(deadline)):
-        raise HTTPException(504, "attachment_timeout")
+    with detector_phase("vision", cfg.model, "queue"):
+        if not slots.acquire(timeout=remaining(deadline), vision=True):
+            raise HTTPException(504, "attachment_timeout")
     try:
         start: Final = time.monotonic()
         stop: Final = min(deadline, start + cfg.page_timeout_seconds)
@@ -237,29 +246,32 @@ def _extract(
             DefaultHttpxClient(follow_redirects=False, trust_env=False, timeout=remaining(stop)) as client,
             detector_call("vision", cfg.model) as attempt,
         ):
-            response: Final = client.post(
-                cfg.base_url.rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + cfg.api_key.get_secret_value()},
-                json={
-                    "model": cfg.model,
-                    "messages": [{"role": "user", "content": content}],
-                    "enable_thinking": False,
-                    "temperature": 0,
-                    "max_tokens": 4096,
-                    "stream": False,
-                    "response_format": {"type": "json_object"},
-                },
-            )
-            response.raise_for_status()
-            result: Final = DetectorResult.model_validate_json(response.content)
-            attempt.usage = result.usage
-            remaining(stop)
-            if result.model != cfg.model:
-                raise HTTPException(502, "unexpected_attachment_model")
-            entities: Final = _Content.model_validate_json(result.content).entities
-            if any(item.category not in categories or not compact(item.value) for item in entities):
-                raise HTTPException(502, "invalid_attachment_entities")
-            return entities
+            with detector_phase("vision", cfg.model, "http"):
+                response: Final = client.post(
+                    cfg.base_url.rstrip("/") + "/chat/completions",
+                    extensions={"trace": DetectorTrace("vision", cfg.model)},
+                    headers={"Authorization": "Bearer " + cfg.api_key.get_secret_value()},
+                    json={
+                        "model": cfg.model,
+                        "messages": [{"role": "user", "content": content}],
+                        "enable_thinking": False,
+                        "temperature": 0,
+                        "max_tokens": 4096,
+                        "stream": False,
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+            with detector_phase("vision", cfg.model, "parse"):
+                response.raise_for_status()
+                result: Final = DetectorResult.model_validate_json(response.content)
+                attempt.usage = result.usage
+                remaining(stop)
+                if result.model != cfg.model:
+                    raise HTTPException(502, "unexpected_attachment_model")
+                entities: Final = _Content.model_validate_json(result.content).entities
+                if any(item.category not in categories or not compact(item.value) for item in entities):
+                    raise HTTPException(502, "invalid_attachment_entities")
+                return entities
     finally:
         slots.release()
 

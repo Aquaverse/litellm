@@ -5,6 +5,7 @@ import json
 import secrets
 from collections.abc import Mapping
 from dataclasses import replace
+from threading import Event
 from typing import Final
 
 import httpx
@@ -18,7 +19,10 @@ from litellm.integrations.custom_guardrail import guardrail_log_entries
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio import _extract_config_overrides
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.chat_analysis import ManagedSession, ScanContext
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.config import LocalPresidioConfig
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.detector_metrics import collect_metrics
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.dual_check import DualCheckEngine
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import LocalPresidioGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import TextSegment
 from litellm.proxy.guardrails.guardrail_hooks.local_presidio.privacy import (
     Preferences,
     Privacy,
@@ -397,3 +401,35 @@ async def test_proxy_route_replaces_birthdates_but_keeps_the_system_prompt_local
         assert route.call_count == 1
         assert _DATE not in data["messages"][1]["content"]
         assert json.loads(route.calls[0].request.content)["messages"][-1]["content"] == _TEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [True, False])
+async def test_new_fields_start_before_a_slow_peer_finishes_and_results_stay_in_order(managed: bool) -> None:
+    cfg: Final = _config()
+    detector: Final = PiiDetector(cfg)
+    texts: Final = tuple(f"记录{i}，出生日期为1990年5月{i}日。" for i in range(1, 7))
+    fifth: Final = Event()
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        text: Final = json.loads(request.content)["messages"][-1]["content"]
+        if text == texts[0]:
+            assert fifth.wait(5), "A slow field held up unrelated work"
+        if text == texts[4]:
+            fifth.set()
+        return _reply(("DATE_OF_BIRTH", text.split("为")[1][:-1]))
+
+    with respx.mock as provider, collect_metrics() as metrics:
+        route: Final = provider.post(_QWEN + "/chat/completions").mock(side_effect=reply)
+        if managed:
+            output: Final = protect(tuple(("body", t) for t in texts), _POLICY, Preferences(), detector=detector)
+            matches = tuple(tuple(t[a:b] for a, b, _ in edits) for t, edits in zip(texts, output.edits, strict=True))
+        else:
+            segments: Final = tuple(TextSegment("user", t, None, True) for t in texts)
+            await DualCheckEngine(cfg, detector).inspect_segments(
+                segments=segments, payload_version="test", is_internal_call=False, endpoint=cfg.attachment_vision
+            )
+            matches = tuple(tuple(s.text[a:b] for a, b, _, _ in s.spans) for s in segments)
+        assert matches == tuple((f"1990年5月{i}日",) for i in range(1, 7))
+        assert route.call_count == metrics._usage["llm_calls"] == len(texts)
+        assert {"llm_preprocess_ms", "llm_queue_ms", "llm_http_ms", "llm_parse_ms"} <= metrics._usage.keys()

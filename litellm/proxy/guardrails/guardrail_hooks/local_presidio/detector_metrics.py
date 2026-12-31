@@ -153,6 +153,54 @@ def cache_hit(backend: Literal["llm", "onnx"], model: str = "", *, count: int = 
         metrics.add(f"{backend}:{model}" if model else backend, {f"{backend}_cache_hits": count})
 
 
+@contextmanager
+def detector_phase(
+    backend: Literal["llm", "vision"], model: str, phase: str, *, joined: bool = False
+) -> Generator[None, None, None]:
+    metrics: Final = _METRICS.get()
+    if metrics is None or not model:
+        yield
+        return
+    started: Final = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed: Final = round((time.monotonic() - started) * 1000)
+        metrics.add(
+            f"{backend}:{model}",
+            {f"{backend}_{phase}_ms": elapsed, **({"llm_coalesced": 1} if joined else {})},
+        )
+
+
+class DetectorTrace:
+    """Record transport events without storing headers, URLs, or request content."""
+
+    def __init__(self, backend: Literal["llm", "vision"], model: str) -> None:
+        self._method: Final = f"{backend}:{model}"
+        self._backend: Final = backend
+        self._start: Final = time.monotonic()
+        self._phase_start = self._start
+
+    def __call__(self, event: str, _info: object) -> None:
+        metrics: Final = _METRICS.get()
+        if not metrics:
+            return
+        prefix, _, state = event.rpartition(".")
+        phase: Final = prefix.rpartition(".")[2]
+        if state == "started":
+            self._phase_start = time.monotonic()
+            return
+        name: Final = {
+            "connect_tcp": "tcp",
+            "start_tls": "tls",
+            "receive_response_headers": "headers",
+            "receive_response_body": "body",
+        }.get(phase)
+        if name and state == "complete":
+            start: Final = self._start if name == "headers" else self._phase_start
+            metrics.add(self._method, {f"{self._backend}_{name}_ms": round((time.monotonic() - start) * 1000)})
+
+
 @dataclass(slots=True)
 class _Attempt:
     usage: Mapping[str, object] | None = None

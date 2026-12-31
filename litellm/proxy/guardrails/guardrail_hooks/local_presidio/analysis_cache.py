@@ -63,12 +63,16 @@ class OnnxAnalysis:
 
 
 class AnalysisCache:
-    def __init__(self, cache: DualCache, config: LocalPresidioConfig, scope: str) -> None:
+    def __init__(
+        self, cache: DualCache, config: LocalPresidioConfig, scope: str, *, join_scope: str | None = None
+    ) -> None:
         self._backend: Final = cache
         self._config: Final = config
         self._scope: Final = scope
         self._cache: Final = require_attributes(cache, _BatchCache, "async_batch_get_cache", "async_set_cache")
         self._ttl: Final = config.session_map_ttl_seconds
+        identity: Final = scope if join_scope is None else join_scope
+        self.join_scope: Final = identity if scope and self._ttl > 0 and not config.default_no_retention else ""
         context: Final = json.dumps(
             (
                 scope,

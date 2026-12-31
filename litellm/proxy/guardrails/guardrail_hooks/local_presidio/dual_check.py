@@ -734,16 +734,20 @@ class DualCheckEngine:
             packed: Final[Mapping[str, OnnxAnalysis]] = (
                 await asyncio.to_thread(pack_short_dialogue, cold, self._detector) if len(cold) > 1 else {}
             )
-            for start in range(0, len(unique_texts), _SEGMENT_INSPECT_CONCURRENCY):
-                batch = unique_texts[start : start + _SEGMENT_INSPECT_CONCURRENCY]
-                tasks = tuple(asyncio.create_task(_run_one(txt)) for txt in batch)
-                try:
-                    results.update(await asyncio.gather(*tasks))
-                finally:
-                    # gather propagates a peer's exception without cancelling pending segments.
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
+            pending: Final = iter(unique_texts)
+
+            async def drain() -> None:
+                for text in pending:
+                    name, result = await _run_one(text)
+                    results[name] = result
+
+            width: Final = min(_SEGMENT_INSPECT_CONCURRENCY, len(unique_texts))
+            tasks: Final = tuple(asyncio.create_task(drain()) for _ in range(width))
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
         except DetectorExecutionError as err:
             if err.code == "detector_timeout":
                 raise_guardrail_blocked(DetectorTimeoutFailure(str(err), err.detector))

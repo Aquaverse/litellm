@@ -90,6 +90,25 @@ Credentials and excluded content are hidden before the request. Qwen returns ver
 rule checks, and replacement. A timeout, truncated reply, or unaligned result fails the analysis.
 Set `qwen_text_enabled` to false and reload the proxy to restore ONNX routing.
 
+### Scheduling and timing
+
+Within a worker, eligible text and pages share the configured Qwen concurrency limit. Either can use all
+idle slots. When both queues have work, the next free slot alternates between them in arrival order within
+each queue. Active pages run to completion. Field workers take another field as soon as they finish one.
+The gateway still requires every mandatory check before forwarding a request.
+
+Concurrent requests for exactly the same detector input can share a single in-flight Qwen lookup within
+an authorized session, policy, detector configuration, and worker. Only the validated entity offsets and
+types are shared. Each request applies its own replacement policy and deadline. A waiter can stop without
+cancelling its peer. If the shared lookup fails, all remaining waiters fail closed. A later request can retry.
+
+In `guardrail_usage`, `llm_coalesced` counts waiters and `llm_join_ms` counts their wait time. The request
+making the call owns its usage. `llm_preprocess_ms` and `llm_cache_read_ms` measure text preparation and
+signed cache reads. Both `llm_` and `vision_` report `queue_ms`, `http_ms`, and `parse_ms`. Transport traces
+provide `tcp_ms` and `tls_ms` for new connections, `headers_ms` for elapsed time to response headers, and
+`body_ms` for reading the response. These measurements overlap. Headers do not measure model time to
+first token. Timings sum across fields in each request. Use guardrail duration for wall time.
+
 ## Opt-in Chat Completions privacy log
 
 OpenClaw and managed AskPepio requests keep assistant text free of privacy logs. Set `metadata.pii_show_replacements` to the boolean `true` for a client-only log. This preference is separate from the redaction switches and the legacy standalone `show_replacements` Markdown option. It grants no restoration rights.

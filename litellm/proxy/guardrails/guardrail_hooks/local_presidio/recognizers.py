@@ -41,11 +41,12 @@ from .config import (
     DEFAULT_REMOTE_ANALYZER_CHUNK_CHARS,
     DEFAULT_REMOTE_ANALYZER_CONCURRENCY,
     DEFAULT_REMOTE_ANALYZER_DEADLINE_SECONDS,
+    AttachmentVision,
     LocalPresidioConfig,
     TextEndpoint,
     TextLLM,
 )
-from .detector_metrics import cache_hit, detector_call
+from .detector_metrics import cache_hit, detector_call, detector_phase
 from .errors import DetectorExecutionError
 from .input_sources import InputRanges, without_ranges
 from .lexicons import (
@@ -1283,10 +1284,12 @@ class TextLLMAdapter:
     def analyze(self, text: str, entities: Sequence[str], analysis: OnnxAnalysis | None) -> tuple[DetectedEntity, ...]:
         if analysis is not None and analysis.cached is not None:
             return analysis.cached
-        excluded: Final = analysis.excluded if analysis else ()
-        secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
-        intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
-        sample: Final = _masked_intervals(text, intervals)
+        model: Final = self.endpoint.model if isinstance(self.endpoint, AttachmentVision) else ""
+        with detector_phase("llm", model, "preprocess"):
+            excluded: Final = analysis.excluded if analysis else ()
+            secrets: Final = tuple((hit.start, hit.end) for hit in find_execution_secrets(text))
+            intervals: Final = _active_text_intervals(text, skip_metadata=True, excluded=(*excluded, *secrets))
+            sample: Final = _masked_intervals(text, intervals)
         rows: Final = analyze_text(
             sample, self.endpoint, entities, analysis.chunks if analysis else None, self.deadline, self.cancelled
         )
