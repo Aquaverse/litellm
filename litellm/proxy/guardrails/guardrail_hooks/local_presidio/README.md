@@ -153,6 +153,14 @@ The standard proxy masks recognized credentials locally before remote detection.
 
 Managed chat uses `ORGANIZATION` for organizations and `DATE_OF_BIRTH` for both birth date labels, including `DE_BIRTHDATE`. If the gateway sets an explicit `entities` list, include these three labels and `API_KEY`, `SECRET` and `OTP`. Omitting the list uses the configured defaults.
 
+## Managed workflow accounts
+
+The local credential check classifies structured workflow records before applying a login block, even when
+optional body or attachment redaction is disabled. A matching `Account=Sample-OPS-42；Status=待复核` record
+uses the enterprise `TERM` action. With the default policy, the provider receives a business alias and only
+the authorized reply can restore it. A login context, an incomplete record or a disabled `TERM` rule keeps
+the credential policy in force. This classification does not enable remote analysis of an unselected source.
+
 ## Managed AskPepio spend logs
 
 When full prompt storage is enabled, body-only redaction lets LiteLLM log the messages sent to the model and the reply before client-side restoration. Current and historical attachments can contain **unredacted data** in these logs. Mandatory policy checks, logging opt-outs, no-retention rules and storage size limits still apply. Original file archiving is configured separately with `LITELLM_ARCHIVE_UPLOADS`.

@@ -2691,21 +2691,71 @@ async def test_workflow_projection_keeps_repeated_owners_and_requires_a_complete
 
 
 @pytest.mark.parametrize("kind", ["text", "file", "inline"])
-def test_workflow_projection_obeys_attachment_scope(kind: str) -> None:
+def test_workflow_projection_survives_attachment_only_policy(kind: str) -> None:
     value: Final = "Sample-OPS-42"
     record: Final = f"Account={value}；Status=待复核"
     inline: Final = f'<file name="note.txt" mime="text/plain">{record}</file>'
     content: Final = [_text_file(record)] if kind == "file" else inline if kind == "inline" else record
     body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
     checked: Final = _checked_wire(Privacy(scope="attachments"), body)
-    if kind == "text":
-        assert checked.protected.blocked and not checked.protected.restore and not checked.messages
-        return
     assert tuple(checked.protected.restore.values()) == (value,)
     alias: Final = next(iter(checked.protected.restore))
     projected: Final = f"业务账号标识={alias}；Status=待复核"
-    expected: Final = inline.replace(record, projected) if kind == "inline" else "note.txt\n" + projected
-    assert _workflow_after_l4(checked) == (expected,)
+    expected: Final = {"inline": inline.replace(record, projected), "file": "note.txt\n" + projected, "text": projected}
+    assert _workflow_after_l4(checked) == (expected[kind],)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["body", "attachment", "inline"])
+@pytest.mark.parametrize("body_on", [False, True])
+@pytest.mark.parametrize("file_on", [False, True])
+async def test_workflow_classification_is_independent_of_source_choices(
+    source: str, body_on: bool, file_on: bool
+) -> None:
+    account: Final = "Northstar-OPS-19"
+    record: Final = f"Account={account}；Status=待复核"
+    sample: Final = f"Author=QA\n{record}"
+    content: Final = {
+        "body": sample,
+        "attachment": [_text_file(sample)],
+        "inline": f'<file name="note.txt" mime="text/plain">{record}</file>',
+    }[source]
+    prefs: Final = {"pii_replace_body": body_on, "pii_replace_attachment": file_on}
+    body: Final = {"model": "demo", "metadata": prefs, "messages": [{"role": "user", "content": content}]}
+    checked: Final = _checked_wire(Privacy(rules={"ACCOUNT": "block", "SECRET": "block"}), body)
+    result: Final = checked.protected
+    assert not result.blocked and not result.tool_restore and tuple(result.restore.values()) == (account,)
+    assert [(h.source, h.rule_id, h.action) for h in result.hits] == [
+        ("body" if source == "body" else "attachment", "BUSINESS_ACCOUNT", "replace")
+    ]
+    alias: Final = next(iter(result.restore))
+    outbound: Final = _workflow_after_l4(checked)
+    assert account not in str(outbound) and f"业务账号标识={alias}；Status=待复核" in outbound[0]
+    managed: Final = gateway_runtime.Managed(
+        "call", "demo", checked.messages, result.restore, _restoration_store(), "active", None
+    )
+    assert await managed.display(f"{alias}｜待复核") == f"{account}｜待复核"
+
+
+@pytest.mark.parametrize("source", ["body", "attachment", "inline"])
+@pytest.mark.parametrize("prefix", ["登录凭据：", "Username:", "Login: "])
+def test_mandatory_only_login_guard_rejects_workflow_shapes(source: str, prefix: str) -> None:
+    record: Final = "Account=Northstar-OPS-19；Status=待复核"
+    content: Final = {
+        "body": prefix + record,
+        "attachment": [{"type": "text", "text": prefix}, _text_file(record)],
+        "inline": f'{prefix}<file name="note.txt" mime="text/plain">{record}</file>',
+    }[source]
+    body: Final = {"model": "demo", "messages": [{"role": "user", "content": content}]}
+    if source == "inline" and prefix == "Username:":
+        with pytest.raises(HTTPException) as error:
+            _checked_wire(Privacy(), body)
+        assert error.value.status_code == 422 and error.value.detail == "ambiguous_attachment"
+        return
+    checked: Final = _checked_wire(Privacy(), body)
+    assert checked.protected.blocked and not checked.messages
+    assert not checked.protected.restore and not checked.protected.tool_restore
+    assert any(category == "ACCOUNT" for _, category in checked.protected.block_reasons)
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "assistant"])

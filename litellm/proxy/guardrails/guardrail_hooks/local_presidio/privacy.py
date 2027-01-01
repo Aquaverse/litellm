@@ -612,12 +612,11 @@ def _workflow_category(text: str, login_context: bool) -> Category | None:
 
 
 def _workflow_accounts(
-    text: str, credentials: tuple[DetectedEntity, ...], enabled: bool, inline: InputRanges
+    text: str, credentials: tuple[DetectedEntity, ...], inline: InputRanges
 ) -> Iterator[tuple[int, int]]:
     if not credentials or any(c.entity_type not in ("LOGIN_ACCOUNT", "SECRET_ECHO") for c in credentials):
         return
-    if enabled:
-        yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
+    yield from (m.span("account") for m in _WORKFLOW_ACCOUNT.finditer(text))
     # Evaluate the same record boundaries as the attachment scan before a whole-message
     # credential block can win. Keep the full message for authentication context.
     for start, end in inline:
@@ -647,7 +646,7 @@ def _matches(
         workflow: Final = _workflow_category(text, login_context)
         yield from _business_fields(text, policy, enabled, ranges, workflow)
         accounts: Final[frozenset[tuple[int, int]]] = (
-            frozenset(_workflow_accounts(text, credentials, enabled, inline)) if workflow == "TERM" else frozenset()
+            frozenset(_workflow_accounts(text, credentials, inline)) if workflow == "TERM" else frozenset()
         )
         for item in credentials:
             if (
@@ -1682,7 +1681,7 @@ def _scan_with_files(
     inline: Final = {
         i: tuple(block.span(2) for _, block in group)
         for i, group in groupby(blocks, key=lambda item: item[0])
-        if scan_files and policy.enabled("attachment", prefs)
+        if scan_files
     }
     spans: Final = _scan(
         parts + extra, policy, prefs, detector, context, tier, windows, model_windows, word_breaks, inline
