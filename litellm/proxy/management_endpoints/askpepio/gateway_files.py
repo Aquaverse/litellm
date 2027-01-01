@@ -409,15 +409,11 @@ def _parts(index: int, message: Incoming) -> Iterator[Segment]:
     if isinstance(message.content, str):
         yield Segment(index, message.content, False)
         return
-    if not 1 <= len(message.content) <= 64:
-        raise HTTPException(422, "invalid_parts")
     adjacent: Final[list[str]] = []  # mutable-ok: merge split text before matching keywords
     for item in message.content:
         if isinstance(item, Text):
             adjacent.append(item.text)
             continue
-        if message.role != "user":
-            raise HTTPException(422, "attachment_requires_user_message")
         if adjacent:
             yield Segment(index, "".join(adjacent), False)
             adjacent.clear()
@@ -449,6 +445,31 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
     messages: Final = TypeAdapter(tuple[Incoming, ...]).validate_python(body.get("messages"))
     if not 1 <= len(messages) <= 512:
         raise HTTPException(422, "invalid_message_count")
+    # Reject before decoding images or rendering PDF pages. Keep the expanded segment limit below.
+    attachments = 0
+    segments = 0
+    for message in messages:
+        if not isinstance(message.content, tuple):
+            segments += 1
+            continue
+        if not 1 <= len(message.content) <= 64:
+            raise HTTPException(422, "invalid_parts")
+        in_text = False
+        for item in message.content:
+            if isinstance(item, Text):
+                if not in_text:
+                    segments += 1
+                in_text = True
+            else:
+                if message.role != "user":
+                    raise HTTPException(422, "attachment_requires_user_message")
+                in_text = False
+                segments += 1
+                attachments += 1
+                if attachments > 8:
+                    raise HTTPException(422, "too_many_parts")
+    if segments > 512:
+        raise HTTPException(422, "too_many_parts")
     digest: Final = hashlib.sha256(
         json.dumps(body["messages"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -456,7 +477,7 @@ def expand(raw: bytes) -> tuple[Mapping[str, object], Layout]:
     for index, msg in enumerate(messages):
         for part in _parts(index, msg):
             parts.append(part)
-            if len(parts) > 512 or sum(p.attachment and (not p.image or p.image.page <= 1) for p in parts) > 8:
+            if len(parts) > 512:
                 raise HTTPException(422, "too_many_parts")
     layout: Final = Layout(
         digest,

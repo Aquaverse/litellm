@@ -380,12 +380,20 @@ async def prepare(request: Request, auth: UserAPIKeyAuth) -> Managed | None:
         return None
     if current(request):
         raise HTTPException(403, "managed_routing_retry")
+    started: Final = time.monotonic()
     try:
         return await _prepare_managed(request, auth)
     except HTTPException as exc:
+        if exc.status_code == 503 and exc.detail in ("attachment_analysis_failed", "privacy_detector_unavailable"):
+            exc.headers = {**(exc.headers or {}), "x-should-retry": "false"}
         if exc.detail in EARLY_FAILURES and auth.org_id:
             trace: Final = (exc.headers or {}).get("X-Request-ID") or str(uuid4())
-            verbose_proxy_logger.warning("event=managed_chat_denied request_id=%s reason=%s", trace, exc.detail)
+            verbose_proxy_logger.warning(
+                "event=managed_chat_denied request_id=%s reason=%s elapsed_ms=%d",
+                trace,
+                exc.detail,
+                (time.monotonic() - started) * 1000,
+            )
             exc.headers = {**(exc.headers or {}), "X-Request-ID": trace}
             try:
                 audit: Final = _record_denial(auth.org_id, auth.api_key or auth.token or "", trace, exc.detail)
@@ -428,7 +436,13 @@ async def _prepare_managed(request: Request, auth: UserAPIKeyAuth) -> Managed:
         raw: Final = await request.body()
         if len(raw) > 12_000_000:
             raise HTTPException(413, "managed_payload_too_large")
-        fields, layout = await asyncio.to_thread(expand, raw)
+        expanding: Final = time.monotonic()
+        try:
+            fields, layout = await asyncio.to_thread(expand, raw)
+        finally:
+            verbose_proxy_logger.info(
+                "event=managed_expand bytes=%d elapsed_ms=%d", len(raw), (time.monotonic() - expanding) * 1000
+            )
         chat: Final = Chat.model_validate(fields)
     except ValidationError as exc:
         _log_rejection(exc)
@@ -811,7 +825,15 @@ async def admit(
 
     def check_for_admission() -> _Checked:
         try:
-            return _check(chat, layout, access, org, cache, (privacy, prefs))
+            checking: Final = time.monotonic()
+            try:
+                return _check(chat, layout, access, org, cache, (privacy, prefs))
+            finally:
+                verbose_proxy_logger.info(
+                    "event=managed_check attachment_parts=%d elapsed_ms=%d",
+                    len(layout.attachments) if layout else 0,
+                    (time.monotonic() - checking) * 1000,
+                )
         except PrivacyBlocked as exc:
             # Vision stops before classification and reports distinct reasons, not individual text spans.
             hits: Final = tuple(

@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from openai import DefaultHttpxClient
 from pydantic import BaseModel, ConfigDict, Field
 
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 
 from .analysis_cache import AnalysisCache
@@ -440,12 +441,16 @@ def require_readable(scans: tuple[_Scanned | None, ...]) -> tuple[_Scanned, ...]
 
 
 @contextmanager
-def _page_errors() -> Generator[None, None, None]:
+def _page_errors(stage: str) -> Generator[None, None, None]:
+    started: Final = time.monotonic()
     try:
         yield
     except HTTPException:
         raise
     except httpx.TimeoutException:
+        verbose_proxy_logger.warning(
+            "event=vision_timeout stage=%s elapsed_ms=%d", stage, (time.monotonic() - started) * 1000
+        )
         raise HTTPException(504, "attachment_timeout") from None
     except (
         httpx.HTTPError,
@@ -457,7 +462,14 @@ def _page_errors() -> Generator[None, None, None]:
         IndexError,
         KeyError,
         TypeError,
-    ):
+    ) as exc:
+        verbose_proxy_logger.warning(
+            "event=vision_failed stage=%s cause=%s status=%s elapsed_ms=%d",
+            stage,
+            type(exc).__name__,
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "-",
+            (time.monotonic() - started) * 1000,
+        )
         # Native decoders, validation errors and provider bodies may include raw values.
         raise HTTPException(503, "attachment_analysis_failed") from None
 
@@ -494,7 +506,7 @@ class PageBatch:
 
     @cached_property
     def classified(self) -> tuple[Page, ...]:
-        with _page_errors():
+        with _page_errors("classify"):
             remaining(self.deadline)
             if not self.categories:
                 return self.pages
@@ -541,7 +553,7 @@ def prepare_pages(
 ) -> PageBatch:
     if restricted and cfg.endpoint_scope == "external" and categories:
         raise HTTPException(403, "external_attachment_forbidden")
-    with _page_errors():
+    with _page_errors("prepare"):
         if len(inputs) > 32 or sum(len(raw) for raw, _ in inputs) > 64 * 1024 * 1024:
             raise HTTPException(422, "attachment_limit")
         # Managed requests collect only distinct kinds across local scans. Other callers reject immediately.

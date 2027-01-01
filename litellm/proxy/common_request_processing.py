@@ -4151,6 +4151,8 @@ class ProxyBaseLLMRequestProcessing:
             from litellm.proxy.guardrails.guardrail_hooks.local_presidio.guardrail import scrub_rejection
 
             scrub_rejection(original)
+            if is_str_keyed_dict(original):
+                original["start_time"] = start_time
             raise
         if admission is not None:
             if not is_str_keyed_dict(original):
