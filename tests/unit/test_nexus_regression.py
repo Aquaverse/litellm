@@ -309,3 +309,91 @@ def test_outbound_cli_rejects_matching_receipts_for_invalid_outcomes(
     monkeypatch.setattr(sys, "argv", ["reconcile_outbound.py", *map(str, paths)])
     assert main() == expected_code
     assert json.loads(capsys.readouterr().out) == {"verified": 1 - expected_code, "client_requests": 1}
+
+
+@pytest.mark.parametrize(
+    ("source", "field"),
+    [
+        ("provider", "provider_request_id_sha256"),
+        ("provider_response", "provider_response_id_sha256"),
+        ("gateway", "upstream_gateway_call_id_sha256"),
+    ],
+)
+def test_only_a_receipt_claimed_by_multiple_attempts_loses_proof(source: str, field: str) -> None:
+    from tests.nexus.reconcile_outbound import Attempt, Audit, Case, Receipt, Receiver, Result, reconcile
+
+    case: Final = Case(request_id="one", primary="main", policy_version=1, origin_sha256="a" * 64, blocked=False)
+    address: Final = {"model_group": "main", "origin_sha256": case.origin_sha256, "http_status": 200}
+    first: Final = Attempt.model_validate(
+        {
+            **address,
+            "attempt_id": "first",
+            "kind": "primary",
+            "state": "headers",
+            "stream": False,
+            "policy_version": 1,
+            field: "b" * 64,
+        }
+    )
+    alternate: Final = "provider" if source == "provider_response" else "provider_response"
+    other_field: Final = "provider_request_id_sha256" if alternate == "provider" else "provider_response_id_sha256"
+    second: Final = first.model_copy(update={"attempt_id": "second", other_field: "c" * 64})
+    cases: Final = (case, case.model_copy(update={"request_id": "two"}))
+    audits: Final = (
+        Audit(request_id="one", status="settled", outbound_attempts=(first,)),
+        Audit(request_id="two", status="settled", outbound_attempts=(second,)),
+    )
+    receipt: Final = Receipt.model_validate(
+        {**address, "source": source, "receipt_sha256": "b" * 64, "restricted_marker_seen": False}
+    )
+    other: Final = receipt.model_copy(update={"source": alternate, "receipt_sha256": "c" * 64})
+    received: Final = (
+        Receiver(request_id="one", complete=True, receipts=(receipt,)),
+        Receiver(request_id="two", complete=True, receipts=(other,)),
+    )
+    assert reconcile(cases, audits, received, require_provider=source != "gateway") == (
+        Result(1, "ambiguous_receipt", 1),
+        Result(2, "verified"),
+    )
+    independent: Final = first.model_copy(update={other_field: "d" * 64})
+    proven: Final = audits[0].model_copy(update={"outbound_attempts": (independent,)})
+    evidence: Final = other.model_copy(update={"receipt_sha256": "d" * 64})
+    unique: Final = received[0].model_copy(update={"receipts": (evidence,)})
+    assert reconcile(cases, (proven, audits[1]), (unique, received[1]), require_provider=True) == (
+        Result(1, "verified"),
+        Result(2, "verified"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "status", "stream", "digest", "expected"),
+    [
+        (None, None, None, None, "unknown_attempt_state"),
+        ("reserved", None, True, None, "dispatch_unconfirmed"),
+        ("dispatched", None, True, None, "missing_headers"),
+        ("headers", None, True, None, "missing_http_status"),
+        ("headers", 200, True, None, "missing_receipt_id"),
+        ("headers", 200, None, "b" * 64, "unknown_stream_mode"),
+        ("headers", 200, True, "b" * 64, "unknown_stream_completion"),
+    ],
+)
+def test_missing_dispatch_evidence_identifies_the_attempt_even_without_a_receiver_id(
+    state: str | None, status: int | None, stream: bool | None, digest: str | None, expected: str
+) -> None:
+    from tests.nexus.reconcile_outbound import Attempt, Audit, Case, Receiver, Result, reconcile
+
+    case: Final = Case(request_id="r", primary="main", policy_version=1, origin_sha256="a" * 64, blocked=False)
+    attempt: Final = Attempt(
+        attempt_id="a",
+        state=state,
+        kind="primary",
+        model_group="main",
+        policy_version=1,
+        stream=stream,
+        http_status=status,
+        origin_sha256=case.origin_sha256,
+        provider_request_id_sha256=digest,
+    )
+    audit: Final = Audit(request_id="r", status="failed", outbound_attempts=(attempt,))
+    receiver: Final = Receiver(request_id="r", complete=True, receipts=())
+    assert reconcile((case,), (audit,), (receiver,)) == (Result(1, expected, 1),)
