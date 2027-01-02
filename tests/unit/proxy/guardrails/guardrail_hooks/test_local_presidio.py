@@ -4743,3 +4743,92 @@ def test_large_restore_map_keeps_json_ids_and_field_protection_independent() -> 
     assert changed and hits == 5
     assert fields == ["😀original11 original1", '{"id":"alias1","text":"original2"}', "中Alice é", "original1"]
     assert restore_sensitive_text("alias1 alias2", mapping, protected_ranges=((0, 6),)) == "alias1 original2"
+
+
+def test_split_sse_bytes_restore_per_request() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    alias = "alias@example.org"
+    frame = ('data: {"choices":[{"index":0,"delta":{"content":"测试🙂 ' + alias + '!"}}]}\r\n\r\n').encode()
+    for i in range(1, len(frame)):
+        first = StreamRestoreState(RestoreMap({alias: "one@example.org"}))
+        second = StreamRestoreState(RestoreMap({alias: "two@example.org"}))
+        left, _ = first.process_chunk(frame[:i])
+        other, _ = second.process_chunk(frame)
+        right, finished = first.process_chunk(frame[i:] + b"data: [DONE]\n\n")
+        assert isinstance(left, bytes) and isinstance(right, bytes)
+        assert isinstance(other, bytes) and b"two@example.org" in other
+        result = left + right
+        assert finished and result.endswith(b"data: [DONE]\n\n")
+        assert json.loads(result.splitlines()[0][6:])["choices"][0]["delta"]["content"] == "测试🙂 one@example.org!"
+        assert first.flush_remaining() == ()
+
+
+def test_split_raw_utf8_and_truncated_eof() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    state = StreamRestoreState(RestoreMap({"alias": "test"}))
+    data = "试".encode()
+    assert state.process_chunk(data[:2]) == (b"", False)
+    assert state.process_chunk(data[2:]) == (data, False)
+    state.process_chunk(data[:2])
+    with pytest.raises(UnicodeDecodeError):
+        state.flush_remaining()
+
+
+@pytest.mark.asyncio
+async def test_managed_restore_split_and_coalesced_bytes() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.response import restore_stream
+
+    async def allowed() -> bool:
+        return True
+
+    async def source() -> AsyncGenerator[bytes, None]:
+        frame = 'data: {"choices":[{"index":0,"delta":{"content":"测试🙂"}}]}\n\n'.encode()
+        offset = frame.index("试".encode()) + 1
+        yield frame[:offset]
+        yield frame[offset:] + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+    result = "".join(
+        [
+            part
+            async for part in restore_stream(
+                source(), restore={}, tool_restore={}, phone_tail_requested=False, allowed=allowed
+            )
+        ]
+    )
+    choices = [json.loads(line[6:])["choices"][0] for line in result.splitlines() if line.startswith("data: {")]
+    assert "".join(choice["delta"].get("content", "") for choice in choices) == "测试🙂"
+    assert choices[-1]["finish_reason"] == "stop"
+    assert result.count("[DONE]") == 1
+
+
+def test_spend_projection_keeps_only_known_completion_reasons() -> None:
+    from litellm.litellm_core_utils.served_output_texts import MASKED_SPEND_TEXTS_KEY
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.spend_masking import Privacy, _mask
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _spend_kwargs
+
+    response = {
+        "choices": [
+            {"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": "one"}},
+            {"index": 1, "finish_reason": "private string", "message": {"role": "assistant", "content": "two"}},
+        ]
+    }
+    masked = _mask((), Privacy(), PiiDetector(LocalPresidioConfig(), analyzer=_StubAnalyzer()), response)
+    projected = _spend_kwargs({MASKED_SPEND_TEXTS_KEY: masked})
+    assert masked.finish_reasons == ("length", None)
+    assert '"finish_reason": "length"' in json.dumps(projected["standard_logging_object"])
+    assert "private string" not in str(projected)
+
+
+def test_finish_before_transport_end() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.models import RestoreMap
+    from litellm.proxy.guardrails.guardrail_hooks.local_presidio.restorer import StreamRestoreState
+
+    state = StreamRestoreState(RestoreMap({"alias": "private"}))
+    result, _ = state.process_chunk(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DO')
+    assert result and state.flush_remaining(eof=False) == ()
+    assert state.process_chunk("NE]\n\n") == ("data: [DONE]\n\n", True)
+    assert state.flush_remaining() == ()

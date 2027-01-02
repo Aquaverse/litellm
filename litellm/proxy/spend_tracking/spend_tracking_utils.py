@@ -727,7 +727,16 @@ def _spend_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     dynamic: Final = as_str_mapping(kwargs.get("standard_callback_dynamic_params")) or {}
     messages: Final = [{"role": role, "content": text} for role, text in masked.messages]
     choices: Final = [
-        {"index": i, "message": {"role": "assistant", "content": text}} for i, text in enumerate(masked.outputs)
+        {
+            "index": i,
+            "message": {"role": "assistant", "content": text},
+            **(
+                {"finish_reason": masked.finish_reasons[i]}
+                if i < len(masked.finish_reasons) and masked.finish_reasons[i]
+                else {}
+            ),
+        }
+        for i, text in enumerate(masked.outputs)
     ]
     return {
         **kwargs,

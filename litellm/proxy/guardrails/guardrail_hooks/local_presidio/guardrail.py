@@ -1614,11 +1614,12 @@ class LocalPresidioGuardrail(CustomGuardrail):
             async for chunk in plain_reply_chunks(response, state.restore_map.reply_filter):
                 restored_chunk, finished = state.process_chunk(chunk)
                 if finished and not completed:
-                    for tail_chunk in state.flush_remaining():
+                    for tail_chunk in state.flush_remaining(eof=False):
                         yield tail_chunk
                     self._state_store.complete_stream_state(request_key)
                     completed = True
-                yield restored_chunk
+                if not isinstance(restored_chunk, (bytes, str)) or restored_chunk:
+                    yield restored_chunk
             for tail_chunk in state.flush_remaining():
                 yield tail_chunk
         finally:

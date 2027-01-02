@@ -28,6 +28,7 @@ class _OutputSource(str, Enum):
 class MaskedSpendTexts:
     messages: tuple[tuple[str, str], ...] = ()
     outputs: tuple[str, ...] = ()
+    finish_reasons: tuple[str | None, ...] = ()
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import HTTPException
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -29,6 +30,7 @@ from .models import MAX_CHAT_CHARS
 from .privacy import Privacy, gateway_detector, mask_spend_texts
 from .recipient_policy import extract_privacy_constraints
 from .recognizers import PiiDetector
+from .restorer import get_container_field
 from .tiered_policy import evaluate_policy_intersection
 
 if TYPE_CHECKING:
@@ -70,7 +72,24 @@ def _mask(
     masked: Final = mask_spend_texts(texts, policy, _local_detector(detector))
     if len(masked) != len(texts):
         return MaskedSpendTexts()
-    return MaskedSpendTexts(tuple((role, masked[i]) for i, (role, _) in enumerate(messages)), masked[len(messages) :])
+    before: Final = sum(text.count("\ufffd") for text in outputs)
+    after: Final = sum(text.count("\ufffd") for text in masked[len(messages) :])
+    if before or after:
+        verbose_proxy_logger.warning("stream_utf8 stage=spend before_mask=%d after_mask=%d", before, after)
+    choices: Final = as_object_list(get_container_field(result, "choices")) or ()
+    reasons: Final = tuple(_safe_finish_reason(choice) for choice in choices)
+    return MaskedSpendTexts(
+        tuple((role, masked[i]) for i, (role, _) in enumerate(messages)),
+        masked[len(messages) :],
+        reasons if len(reasons) == len(outputs) else (),
+    )
+
+
+def _safe_finish_reason(choice: object) -> str | None:
+    reason: Final = get_container_field(choice, "finish_reason")
+    if isinstance(reason, str) and reason in {"stop", "length", "content_filter", "tool_calls", "function_call"}:
+        return reason
+    return None
 
 
 def _allows_retention(data: Mapping[str, object], detector: PiiDetector) -> bool:

@@ -20,6 +20,7 @@ from litellm.rust_bridge import _rust
 from .models import MAX_ARGUMENT_CHARS, MAX_CHAT_CHARS, MAX_TOOL_CALLS, PrivacyPolicyReceipt, RestoreMap
 from .recognizers import EMAIL_PATTERN, PHONE_PATTERN, json_value_ranges, overlaps_ranges
 from .reply_fields import MAX_REPLY_CHARS
+from .stream_bytes import StreamBytes
 from .surrogates import (
     LATIN_LOWER_TOKEN_CHAR_CLASS,
     is_latin_token_char,
@@ -1045,6 +1046,7 @@ class StreamRestoreState:
     changed_chunks: int = 0
     responses_tool_indexes: dict[str, int] = field(default_factory=dict)  # mutable-ok: Responses API tool index map
     responses_argument_streamed: set[str] = field(default_factory=set)  # mutable-ok: tracks streamed tool keys
+    byte_stream: StreamBytes = field(default_factory=StreamBytes, init=False, repr=False)
     last_chunk_kind: str = ""
     tool_buffers: dict[int, ChatToolBuffer] = field(default_factory=dict)  # mutable-ok: isolate streaming choices
 
@@ -1097,9 +1099,11 @@ class StreamRestoreState:
         self._chat_tools(choices)
         if not self.restore_map.allow_ui_restore:
             return self._passthrough_chunk(chunk)
-        if isinstance(chunk, bytes):
-            self.last_chunk_kind = "bytes"
-            decoded: Final = chunk.decode("utf-8", errors="replace")
+        if isinstance(chunk, (bytes, str)):
+            self.last_chunk_kind = "bytes" if isinstance(chunk, bytes) else "str"
+            decoded: Final = self.byte_stream.feed(chunk if isinstance(chunk, bytes) else chunk.encode())
+            if not decoded:
+                return chunk[:0], False
             restored_str, b_hits, b_changed, b_fin = _restore_raw_sse_or_json_str(
                 decoded,
                 self.restore_map,
@@ -1111,21 +1115,14 @@ class StreamRestoreState:
             self.hits += b_hits
             if b_changed:
                 self.changed_chunks += 1
-            return restored_str.encode("utf-8"), b_fin
-        if isinstance(chunk, str):
-            self.last_chunk_kind = "str"
-            restored_s, s_hits, s_changed, s_fin = _restore_raw_sse_or_json_str(
-                chunk,
-                self.restore_map,
-                kernel=self.kernel,
-                flush=False,
-                state=self,
-            )
-            self.chunks += 1
-            self.hits += s_hits
-            if s_changed:
-                self.changed_chunks += 1
-            return restored_s, s_fin
+            if "\ufffd" in decoded or "\ufffd" in restored_str:
+                verbose_proxy_logger.warning(
+                    "stream_utf8 before_restore=%d after_restore=%d chunk=%d",
+                    decoded.count("\ufffd"),
+                    restored_str.count("\ufffd"),
+                    self.chunks,
+                )
+            return (restored_str.encode("utf-8") if isinstance(chunk, bytes) else restored_str), b_fin
 
         if choices:
             self.last_chunk_kind = "chat"
@@ -1162,10 +1159,19 @@ class StreamRestoreState:
             append_notice_to_stream_chunk(chunk, self.restore_map)
         return chunk, finished
 
-    def flush_remaining(self) -> tuple[object, ...]:
-        if not self.kernel.pending() and not self.tool_buffers:
-            return ()
+    def flush_remaining(self, *, eof: bool = True) -> tuple[object, ...]:
         emitted: Final[list[object]] = []  # mutable-ok: builds tail delta chunks on stream end
+        # A finish_reason may precede a split usage or DONE event.
+        if eof and self.restore_map.allow_ui_restore:
+            tail = self.byte_stream.feed(b"", final=True)
+            if tail:
+                value, hits, _, _ = _restore_raw_sse_or_json_str(
+                    tail, self.restore_map, kernel=self.kernel, flush=True, state=self
+                )
+                self.hits += hits
+                emitted.append(value.encode("utf-8") if self.last_chunk_kind == "bytes" else value)
+        if not self.kernel.pending() and not self.tool_buffers:
+            return tuple(emitted)
         for index, buffer in self.tool_buffers.items():
             _, arguments = buffer.finish(self.restore_map)
             if arguments:

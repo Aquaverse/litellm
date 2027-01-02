@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from typing import Final
 
+from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.rust_bridge import _rust
@@ -22,6 +23,7 @@ from .restorer import (
     set_container_field,
     stream_restorer,
 )
+from .stream_bytes import provider_lines
 
 
 async def display(
@@ -135,8 +137,7 @@ def _event(event: Mapping[str, object], choice: Mapping[str, object]) -> str:
     return "data: " + json.dumps({**event, "choices": [choice]}) + "\n\n"
 
 
-def _provider_event(chunk: str | bytes) -> tuple[str, Mapping[str, object] | None]:
-    line: Final = chunk.decode() if isinstance(chunk, bytes) else chunk
+def _provider_event(line: str) -> tuple[str, Mapping[str, object] | None]:
     event: Final = loads_json_object(line[5:]) if line.startswith("data:") else None
     if event and _discard_provider_notices(event):
         return "data: " + json.dumps(event) + "\n\n", event
@@ -285,7 +286,7 @@ async def restore_stream(
     failed = False  # rebind-ok: an error frame invalidates any subsequent synthetic end marker
     done = False  # rebind-ok: cancellation may end iteration before the first frame
     try:
-        async for chunk in source:
+        async for chunk in provider_lines(source):
             line, event = _provider_event(chunk)
             choices = object_items(event.get("choices")) if event else ()
             choice = as_str_mapping(choices[0]) if len(choices) == 1 else None
@@ -313,6 +314,12 @@ async def restore_stream(
                     set_container_field(delta, "content", unchanged)
                 else:
                     set_container_field(delta, "content", candidate)
+                if "\ufffd" in content or "\ufffd" in candidate:
+                    verbose_proxy_logger.warning(
+                        "stream_utf8 stage=managed before_restore=%d after_restore=%d",
+                        content.count("\ufffd"),
+                        candidate.count("\ufffd"),
+                    )
             if choice.get("finish_reason") is not None:
                 finished = True
                 failed = failed or _failed_finish(choice)
